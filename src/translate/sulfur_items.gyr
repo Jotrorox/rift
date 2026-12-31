@@ -1,0 +1,84 @@
+// Canonicalize component IDs independently from their on-wire IDs. Most
+// payloads can use existing codecs. 26.x-only shapes use IDs above 100.
+fn sulfur_component(r: &mut Reader, pos: usize, raw: i32) -> i32 {
+    if raw < 0 || raw >= (if r.source == 775 { 110 } else if r.source == 776 { 111 } else { 122 }) {
+        r.bad = true
+        return 0
+    }
+    let common = if r.source == 777 {
+        if raw == 41 || raw == 43 || raw == 44 || raw >= 84 && raw < 88 || raw >= 117 {
+            return -300 - raw
+        }
+        raw - (if raw >= 88 { 6 } else if raw >= 48 { 2 } else if raw >= 45 { 3 } else if raw == 42 { 1 } else { 0 })
+    } else if r.source == 775 && raw >= 78 { raw + 1 } else { raw }
+    if r.target == 775 && common == 78 { return -78 }
+    if r.target == 777 && common == 45 { return -345 }
+    let id = if common > 78 { common - 1 } else { common }
+    let target = if r.target == 777 {
+        common + (if common >= 82 { 6 } else if common >= 46 { 2 } else if common >= 42 { 3 } else if common == 41 { 1 } else { 0 })
+    } else if r.target == 775 { id } else { common }
+    replace_id(r, pos, target)
+    if common == 78 { return 278 }
+    sulfur_shape(id)
+}
+
+fn sulfur_shape(id: i32) -> i32 {
+    match id {
+        5 | 7 | 8 | 30 | 38 | 39 | 40 | 41 | 43 | 94 | 96 | 98 | 99 | 106 => { return 100 + id }
+        _ => {}
+    }
+    let base = sulfur_base(id)
+    base - (if base >= 95 { 8 } else if base >= 41 { 7 } else if base >= 31 { 4 } else if base >= 9 { 3 } else if base == 6 { 1 } else { 0 })
+}
+
+fn sulfur_base(id: i32) -> i32 {
+    id - (if id > 106 { 6 } else if id > 98 { 5 } else if id > 96 { 4 } else if id > 94 { 3 } else if id > 43 { 2 } else if id > 41 { 1 } else { 0 })
+}
+
+fn sulfur_value(r: &mut Reader, kind: i32) {
+    match kind {
+        5 | 7 | 30 | 38 | 39 | 40 => weapon_component(r, kind),
+        _ => { let _ = vint(r) }
+    }
+}
+
+// Templates always contain a stack. They reverse the usual order of
+// the count and the item ID, and carry a normal undelimited patch.
+#[recursive(max_depth = 144)]
+fn stack_template(r: &mut Reader, depth: usize) {
+    if depth >= 32 || r.bad {
+        r.bad = true
+        return
+    }
+    item_id(r)
+    let _ = vint(r)
+    components(r, true, false, depth)
+}
+
+fn sulfur_filter(r: &mut Reader) {
+    let pos = r.at
+    let size = count(r, 64)
+    let prefix = reserve(r, pos)
+    var kept: usize = 0
+    for _i in 0..size {
+        let start = r.at
+        var keep = true
+        if flag(r) {
+            let kind = vint(r)
+            if kind < 0 || kind >= (if r.source == 774 { 14 } else { 15 }) { r.bad = true }
+            if kind == 14 && r.target == 774 { keep = false }
+        } else { keep = component_id(r) >= 0 }
+        nbt(r)
+        if r.bad { return }
+        if keep { kept += 1 } else { replace(r, start, &[]) }
+    }
+    finish_count(r, prefix, kept)
+}
+
+fn sulfur_attribute(source: i32, id: i32) -> i32 {
+    if source == 775 {
+        return id + (if id >= 23 { 5 } else if id >= 14 { 4 } else if id >= 7 { 3 } else if id >= 5 { 2 } else { 1 })
+    }
+    if id == 0 || id == 6 || id == 9 || id == 17 || id == 27 { return -1 }
+    id - (if id > 27 { 5 } else if id > 17 { 4 } else if id > 9 { 3 } else if id > 6 { 2 } else { 1 })
+}

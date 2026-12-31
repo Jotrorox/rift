@@ -1,0 +1,188 @@
+use link.Fault
+use str
+use wire
+
+const CLOCKS_DEFAULTS: [u8] = comptime io.read_bytes("data/translation/clocks.nbt")
+static CLOCKS_REGISTRIES: [&[u8]; 5] = [
+    "minecraft:cat_sound_variant", "minecraft:chicken_sound_variant", "minecraft:cow_sound_variant", "minecraft:pig_sound_variant", "minecraft:world_clock",
+]
+
+fn clocks_group(key: &[u8]) -> u8 {
+    for i in 0..CLOCKS_REGISTRIES.len() {
+        if str.eq(key, CLOCKS_REGISTRIES[i]) { return 1 << (i as u8) }
+    }
+    0
+}
+
+fn clocks_config(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if !down { out.extend(packet); return Ok(()) }
+    if to == 775 && (id == 3 || id == 13) {
+        for i in 0..CLOCKS_REGISTRIES.len() {
+            if (t.registries & (1 << (i as u8))) == 0 {
+                if !registry_default(out, CLOCKS_REGISTRIES[i], false, &CLOCKS_DEFAULTS) { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+                if i == 4 { t.slots[0] = 0; t.slots[1] = 0 }
+            }
+        }
+        t.registries = 31
+    }
+    if id == 3 { t.registries = 0 }
+    if id != 7 && id != 13 {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    if id == 7 {
+        let reg = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+        let group = clocks_group(reg)
+        t.registries |= group
+        let remove = to == 774 && group != 0
+        if !remove { out.push(7) }
+        clocks_registry(t, &mut r, reg)
+        if remove {
+            if !done(&r) { return Err(Fault.Invalid) }
+            return Ok(())
+        }
+    } else {
+        out.push(13)
+        clocks_tags(&mut r)
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn clocks_tags(r: &mut Reader) {
+    let start = r.at
+    let groups = count(r)
+    let prefix = reserve(r, start)
+    var kept: usize = 0
+    var potions = false
+    for _i in 0..groups {
+        let pos = r.at
+        let reg = string(r)
+        if r.target == 774 && clocks_group(reg) != 0 {
+            r.suppress = true
+            tag_list(r, reg, &[])
+            r.suppress = false
+            if r.bad { return }
+            replace(r, pos, &[])
+            continue
+        }
+        if str.eq(reg, "minecraft:potion") { potions = true }
+        if str.eq(reg, "minecraft:block") {
+            if r.target == 775 { tag_list(r, reg, &CLOCKS_TAGS_BLOCK_775) } else { tag_list(r, reg, &CLOCKS_TAGS_BLOCK_774) }
+        } else if r.target == 775 { tag_list(r, reg, &CLOCKS_TAGS_775) } else { tag_list(r, reg, &CLOCKS_TAGS_774) }
+        if r.bad { return }
+        kept += 1
+    }
+    // The tradeable tag is the first vanilla potion tag, so older
+    // backends usually do not send a group for this registry.
+    if r.target == 775 && !potions {
+        flush_to(r, r.at)
+        for i in 0..CLOCKS_TAGS_775.len() {
+            let tag = &CLOCKS_TAGS_775[i]
+            if !str.eq(tag.registry, "minecraft:potion") { continue }
+            wire.put_string(r.out, tag.registry)
+            r.out.push(1)
+            wire.put_string(r.out, tag.key)
+            wire.put_varint(r.out, tag.entries.len() as i32)
+            for j in 0..tag.entries.len() { wire.put_varint(r.out, tag.entries[j]) }
+            kept += 1
+            break
+        }
+    }
+    finish_count(r, prefix, kept)
+}
+
+fn clocks_registry(t: &mut State, r: &mut Reader, reg: &[u8]) {
+    let range = if r.source == 774 { clocks_range(t, reg) } else { CLOCKS_RANGES.len() }
+    let clock = str.eq(reg, "minecraft:world_clock")
+    let dimension = str.eq(reg, "minecraft:dimension_type")
+    let timeline = str.eq(reg, "minecraft:timeline")
+    let biome = str.eq(reg, "minecraft:worldgen/biome")
+    let wolf = str.eq(reg, "minecraft:wolf_variant")
+    let sounds = str.eq(reg, "minecraft:wolf_sound_variant")
+    let animal = str.eq(reg, "minecraft:cat_variant") || str.eq(reg, "minecraft:pig_variant") || str.eq(reg, "minecraft:chicken_variant") || str.eq(reg, "minecraft:cow_variant")
+    if clock { t.slots[0] = 0; t.slots[1] = 0 }
+    for i in 0..count(r) {
+        let key = string(r)
+        if r.bad { return }
+        clocks_save(t, range, key, i)
+        if clock {
+            if str.eq(key, "minecraft:overworld") { t.slots[0] = i as i32 }
+            if str.eq(key, "minecraft:the_end") { t.slots[1] = i as i32 - 1 }
+        }
+        if !flag(r) { continue }
+        if !dimension && !timeline && !biome && !wolf && !sounds && !animal { nbt(r); continue }
+        if byte(r) != 10 { r.bad = true; return }
+        let start = r.at
+        var root: Fields = []
+        fields(r, &mut root)
+        if r.bad { return }
+        flush_to(r, start)
+        if sounds { clocks_sounds(r, &root) } else {
+            for j in 0..root.len() {
+                let f = root[j]
+                let name = field_key(r, f)
+                if r.target == 774 {
+                    if dimension && (str.eq(name, "has_ender_dragon_fight") || str.eq(name, "default_clock")) { continue }
+                    if timeline && (str.eq(name, "clock") || str.eq(name, "time_markers")) { continue }
+                    if wolf && str.eq(name, "baby_assets") || animal && str.eq(name, "baby_asset_id") { continue }
+                    if f.kind == 10 && ((dimension || biome) && str.eq(name, "attributes") || timeline && str.eq(name, "tracks")) {
+                        clocks_attributes(r, f)
+                        continue
+                    }
+                }
+                r.out.extend(&r.bytes[f.start..f.stop])
+            }
+            if r.target == 775 {
+                if dimension {
+                    let effects = effects_name(r, &root, key)
+                    if field(r, &root, "has_ender_dragon_fight").kind == 0 { put_flag(r.out, "has_ender_dragon_fight", str.eq(effects, "minecraft:the_end")) }
+                    if !str.eq(effects, "minecraft:the_nether") && field(r, &root, "default_clock").kind == 0 { name_field(r.out, "default_clock", effects) }
+                }
+                if timeline && field(r, &root, "clock").kind == 0 { name_field(r.out, "clock", "minecraft:overworld") }
+                if wolf && field(r, &root, "baby_assets").kind == 0 { copy_field(r, field(r, &root, "assets"), "baby_assets") }
+                if animal && field(r, &root, "baby_asset_id").kind == 0 { copy_field(r, field(r, &root, "asset_id"), "baby_asset_id") }
+            }
+        }
+        r.out.push(0)
+        r.mark = r.at
+        if r.bad { return }
+    }
+}
+
+fn clocks_sounds(r: &mut Reader, root: &[Field]) {
+    if r.target == 775 {
+        for i in 0..2 {
+            tag_name(r.out, 10, if i == 0 { "adult_sounds" } else { "baby_sounds" })
+            for j in 0..root.len() { r.out.extend(&r.bytes[root[j].start..root[j].stop]) }
+            if field(r, root, "step_sound").kind == 0 { name_field(r.out, "step_sound", "minecraft:entity.wolf.step") }
+            r.out.push(0)
+        }
+        return
+    }
+    var adult: Fields = []
+    let sounds = field(r, root, "adult_sounds")
+    if sounds.kind != 10 { r.bad = true; return }
+    children(r, sounds, &mut adult)
+    for i in 0..adult.len() {
+        let f = adult[i]
+        if !str.eq(field_key(r, f), "step_sound") { r.out.extend(&r.bytes[f.start..f.stop]) }
+    }
+}
+
+fn clocks_attributes(r: &mut Reader, root: Field) {
+    var values: Fields = []
+    children(r, root, &mut values)
+    r.out.extend(&r.bytes[root.start..root.value])
+    for i in 0..values.len() {
+        let f = values[i]
+        let key = field_key(r, f)
+        if str.eq(key, "minecraft:visual/block_light_tint") || str.eq(key, "minecraft:visual/night_vision_color") || str.eq(key, "minecraft:visual/ambient_light_color") { continue }
+        r.out.extend(&r.bytes[f.start..f.stop])
+    }
+    r.out.push(0)
+}

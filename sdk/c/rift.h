@@ -63,8 +63,7 @@ typedef exports_rift_plugin_handler_result_list_u8_string_t rift_job_outcome_t;
 // ---------------------------------------------------------------------------
 // Allocation
 
-// Aborts on allocation failure: a guest has no better recovery, and the host
-// turns the trap into the manifest's `on_failure` policy.
+// Allocation failure traps the current guest call.
 static inline void *rift_alloc(size_t size) {
   void *ptr = malloc(size ? size : 1);
   if (!ptr) abort();
@@ -230,10 +229,8 @@ static inline void rift_job_outcome_free(rift_job_outcome_t *outcome) {
 // ---------------------------------------------------------------------------
 // Text
 //
-// Everything a player reads is a `text`: plain (1..=1024 bytes, shown exactly
-// as written) or a JSON text component (at most 32 KiB, for colours, line
-// breaks, hover text and click events; see the text builders below and
-// docs/text.md).
+// Use plain text or a JSON component. Decision text is limited to 1024
+// encoded bytes. See docs/text.md for formatting and the message catalogue.
 //
 // `rift_text_plain` and `rift_text_json` are borrowed views, like `rift_str`.
 // Pass them to host imports and to the helpers in this header, which copy
@@ -431,7 +428,7 @@ static inline void rift_decision_free(rift_decision_t *decision) {
 // - `rift_mini` writes Rift markup as `{"mini": "...", "args": {...}}`; Rift
 //   turns it into a component (see docs/text.md for the tags).
 // - `rift_legacy` writes `&c` codes as `{"legacy": "...", "marker": "&"}`.
-// - `rift_msg` names a message from the plugin's `messages.toml` as
+// - `rift_msg` names a message from the proxy's `text.messages` as
 //   `{"message": "...", "args": {...}}`; Rift renders it in the player's
 //   language. (`rift_message` sends a player text.)
 // - `rift_component` builds a JSON text component field by field, with the
@@ -611,10 +608,8 @@ static inline char *rift__args_finish(const char *head, rift_text_buf_t *quoted,
 
 static inline char *rift_mini_finish(rift_mini_t *m) { return rift__args_finish("{\"mini\":", &m->markup, &m->args); }
 
-// A message from the plugin's `messages.toml`, by key. A key with `:` names
-// another catalog, such as "party:invited" or "rift:queue.full". Rift renders
-// it in the recipient's language and checks the key and the arguments at the
-// call. Start with `rift_msg`, add arguments, then `rift_msg_finish` returns
+// A message from the proxy's text catalogue, by key. Rift renders it
+// in the recipient's language. Add arguments before rift_msg_finish returns
 // the JSON and releases the builder:
 //
 //   rift_msg_t m = rift_msg("invited");
@@ -1003,8 +998,7 @@ static inline void rift_registration_init(rift_registration_t *reg) {
   memset(reg, 0, sizeof *reg);
 }
 
-// An empty hook list delivers every hook except `chat` and `kick`; those two
-// are delivered only when listed.
+// Chat, kick, HTTP and generic events require explicit registration.
 static inline void rift_registration_add_hook(rift_registration_t *reg, rift_hook_t hook) {
   reg->hooks.ptr = (rift_hook_t *)rift_realloc(reg->hooks.ptr, (reg->hooks.len + 1) * sizeof(rift_hook_t));
   reg->hooks.ptr[reg->hooks.len++] = hook;
@@ -1079,6 +1073,23 @@ static inline void rift_log(rift_level_t level, const char *fmt, ...) {
 static inline void rift__host_error(const char *function, rift_string_t *err) {
   rift_log(RIFT_WARN, "%s failed: " RIFT_STR_FMT, function, RIFT_STR_ARG(*err));
   rift_string_free(err);
+}
+
+// Report an owned error to the caller, or log and release it.
+static inline bool rift__result(const char *function, bool ok, rift_string_t failure, rift_string_t *err) {
+  if (err) {
+    *err = failure;
+  } else if (!ok) {
+    rift__host_error(function, &failure);
+  }
+  return ok;
+}
+
+// The Rift release version, distinct from the version of the WIT package.
+static inline rift_string_t rift_version(void) {
+  rift_string_t version;
+  rift_plugin_meta_version(&version);
+  return version;
 }
 
 // Sends `text` to `target`. Returns whether the player was online.
@@ -1265,11 +1276,10 @@ static inline bool rift_player_search(const char *prefix, uint32_t limit, rift_p
   return true;
 }
 
-// Sets the language Rift's own messages use for a player, online or not: a
-// tag of 2..=16 bytes of `a-z0-9_` such as "de" or "de_de"; NULL goes back to
-// the client's locale. `target` is a UUID or a name Rift has seen. The
-// language is remembered across sessions and shows up as `ctx->language`
-// from `login` on. Returns whether the player is known.
+// Sets the preferred language for a known player, including offline players.
+// Tags accept up to 32 ASCII letters, digits, hyphens and underscores.
+// NULL or an empty tag restores the client locale. Pass a UUID or name
+// in `target`. Returns false for an unknown player or a host error.
 static inline bool rift_set_language(const rift_string_t *target, const char *language) {
   rift_string_t t = *target, lang = rift_str(language), err = {NULL, 0};
   bool known = false;
@@ -1281,11 +1291,144 @@ static inline bool rift_set_language(const rift_string_t *target, const char *la
 }
 
 // ---------------------------------------------------------------------------
+// Permissions
+//
+// The UUID is borrowed, for example &ctx->uuid. An expiry of zero is
+// permanent. The mutation helpers log host errors and return false.
+
+// Set a global permission, or pass NULL for value to remove the node.
+static inline bool rift_set_permission(const rift_string_t *uuid, const char *node, const bool *value) {
+  rift_string_t u = *uuid, key = rift_str(node), err = {NULL, 0};
+  bool grant = value && *value;
+  if (!rift_plugin_permissions_set(&u, &key, value ? &grant : NULL, &err)) {
+    rift__host_error("permissions.set", &err);
+    return false;
+  }
+  return true;
+}
+
+// Return whether membership changed. expires_at is in Unix seconds.
+static inline bool rift_add_group(const rift_string_t *uuid, const char *group, uint64_t expires_at) {
+  rift_string_t u = *uuid, g = rift_str(group), err = {NULL, 0};
+  bool changed = false;
+  if (!rift_plugin_permissions_add_group(&u, &g, expires_at ? &expires_at : NULL, &changed, &err)) {
+    rift__host_error("permissions.add-group", &err);
+    return false;
+  }
+  return changed;
+}
+
+static inline bool rift_remove_group(const rift_string_t *uuid, const char *group) {
+  rift_string_t u = *uuid, g = rift_str(group), err = {NULL, 0};
+  bool changed = false;
+  if (!rift_plugin_permissions_remove_group(&u, &g, &changed, &err)) {
+    rift__host_error("permissions.remove-group", &err);
+    return false;
+  }
+  return changed;
+}
+
+// Owned group names, including inherited memberships. Use rift_string_list_free.
+static inline rift_string_list_t rift_groups(const rift_string_t *uuid) {
+  rift_string_t u = *uuid;
+  rift_string_list_t groups;
+  rift_plugin_permissions_groups(&u, &groups);
+  return groups;
+}
+
+// An owned JSON group directory. Use rift_string_free.
+static inline rift_string_t rift_list_groups(void) {
+  rift_string_t groups;
+  rift_plugin_permissions_list_groups(&groups);
+  return groups;
+}
+
+// NULL removes the value. NULL contexts select the global scope.
+// Return whether the metadata changed.
+static inline bool rift_set_meta(const rift_string_t *uuid, const char *key, const char *value,
+                                 const char *contexts_json, uint64_t expires_at) {
+  rift_string_t u = *uuid, k = rift_str(key), v = rift_str(value), ctx = rift_str(contexts_json), err = {NULL, 0};
+  bool changed = false;
+  if (!rift_plugin_permissions_set_meta(&u, &k, value ? &v : NULL, contexts_json ? &ctx : NULL,
+                                         expires_at ? &expires_at : NULL, &changed, &err)) {
+    rift__host_error("permissions.set-meta", &err);
+    return false;
+  }
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Managed servers
+//
+// Each operation writes an owned reply to out. On error, out is empty and
+// err receives an owned explanation. Pass NULL for err to log it instead.
+
+static inline bool rift__server_call(bool (*call)(rift_string_t *, rift_string_t *, rift_string_t *),
+                                     const char *function, const char *name, rift_string_t *out, rift_string_t *err) {
+  rift_string_t target = rift_str(name), failure = {NULL, 0};
+  *out = rift_str(NULL);
+  bool ok = call(&target, out, &failure);
+  return rift__result(function, ok, failure, err);
+}
+
+static inline bool rift_server_create(const char *group, rift_string_t *out, rift_string_t *err) {
+  return rift__server_call(rift_plugin_servers_create, "servers.create", group, out, err);
+}
+
+static inline bool rift_server_remove(const char *name, rift_string_t *out, rift_string_t *err) {
+  return rift__server_call(rift_plugin_servers_remove, "servers.remove", name, out, err);
+}
+
+static inline bool rift_server_start(const char *name, rift_string_t *out, rift_string_t *err) {
+  return rift__server_call(rift_plugin_servers_start, "servers.start", name, out, err);
+}
+
+static inline bool rift_server_stop(const char *name, rift_string_t *out, rift_string_t *err) {
+  return rift__server_call(rift_plugin_servers_stop, "servers.stop", name, out, err);
+}
+
+static inline bool rift_server_download(const char *template_name, rift_string_t *out, rift_string_t *err) {
+  return rift__server_call(rift_plugin_servers_download, "servers.download", template_name, out, err);
+}
+
+// Requires servers.control. Listing nodes from a console or HTTP callback
+// also requires the operator's servers permission.
+static inline bool rift_server_control(const char *operation, const char *payload_json,
+                                       rift_string_t *out, rift_string_t *err) {
+  rift_string_t op = rift_str(operation), payload = rift_str(payload_json ? payload_json : "{}"), failure = {NULL, 0};
+  *out = rift_str(NULL);
+  bool ok = rift_plugin_servers_control(&op, &payload, out, &failure);
+  return rift__result("servers.control", ok, failure, err);
+}
+
+// ---------------------------------------------------------------------------
+// Binary bus requests and retained publications. The payload is borrowed.
+// Requests accept 1 through 60000 ms, subject to the hook or job deadline.
+// On failure err receives an owned string, or NULL logs the failure.
+
+static inline bool rift_bus_request(const char *subject, const void *payload, size_t len, uint32_t timeout_ms,
+                                    rift_bytes_t *out, rift_string_t *err) {
+  rift_string_t name = rift_str(subject), failure = {NULL, 0};
+  rift_bytes_t bytes = rift_bytes_view(payload, len);
+  *out = rift_bytes_view(NULL, 0);
+  bool ok = rift_plugin_bus_request(&name, &bytes, timeout_ms, out, &failure);
+  return rift__result("bus.request", ok, failure, err);
+}
+
+static inline bool rift_bus_stream_publish(const char *subject, const void *payload, size_t len,
+                                           uint64_t *sequence, rift_string_t *err) {
+  rift_string_t name = rift_str(subject), failure = {NULL, 0};
+  rift_bytes_t bytes = rift_bytes_view(payload, len);
+  *sequence = 0;
+  bool ok = rift_plugin_bus_stream_publish(&name, &bytes, sequence, &failure);
+  return rift__result("bus.stream-publish", ok, failure, err);
+}
+
+// ---------------------------------------------------------------------------
 // Text conversions
 //
 // What `rift.text` does in Lua: Rift converts `text` (borrowed) with markup,
-// legacy codes and messages resolved, the plugin's own messages by
-// unqualified key, in `language` ("de", "de_de"; NULL for the default). On
+// legacy codes and catalogue messages resolved in `language` ("de", "de_de"; NULL for the default). On
 // success `*out` holds the result, owned by you (free it with
 // `rift_string_free`), and the function returns true. On failure it returns
 // false with `*out` empty; the host's error goes to `*err`, owned by you,
@@ -1341,55 +1484,14 @@ static inline bool rift_text_to_legacy(rift_text_t text, const char *language, r
   return rift__text_call(rift_plugin_text_to_legacy, "text.to-legacy", text, language, out, err);
 }
 
-// Markup that writes `text`; plain text comes back escaped.
+// The same text expressed as Rift mini markup.
 static inline bool rift_text_to_mini(rift_text_t text, const char *language, rift_string_t *out,
                                      rift_string_t *err) {
   return rift__text_call(rift_plugin_text_to_mini, "text.to-mini", text, language, out, err);
 }
 
-// ---------------------------------------------------------------------------
-// Permissions
-
-// Adds the user to `group`, until `expires_at` Unix seconds (replacing an
-// earlier expiry); 0 means for good. Returns whether anything changed.
-static inline bool rift_add_group(const rift_string_t *uuid, const char *group, uint64_t expires_at) {
-  rift_string_t u = *uuid, g = rift_str(group), err = {NULL, 0};
-  bool changed = false;
-  if (!rift_plugin_permissions_add_group(&u, &g, expires_at ? &expires_at : NULL, &changed, &err)) {
-    rift__host_error("permissions.add-group", &err);
-    return false;
-  }
-  return changed;
-}
-
-// ---------------------------------------------------------------------------
-// Background work
-//
-// A plugin runs one call at a time, so a slow lookup in `login` would keep
-// every other hook waiting. Instead the hook defers its answer, queues a job
-// and returns; a background worker runs the job, and the answer follows from
-// `job_done`:
-//
-// 1. In `login`, `initial_server`, `before_transfer`, `command`, `chat` or
-//    `kick`, call `rift_background_defer(&ticket)`. What the hook writes into
-//    `ret` is then ignored (still write `rift_decision_continue(ret)`).
-// 2. `rift_background_run(payload, len, &handle)` queues the job. Remember
-//    which ticket belongs to the handle.
-// 3. A worker calls `exports_rift_plugin_handler_work(payload, ret, err)`. It
-//    may block. A worker is another instance of the component with its own
-//    memory and globals: it never sees `init` or any hook, only
-//    `exports_rift_plugin_handler_work_init` once, with the configuration,
-//    and then jobs. Return the result with `rift_bytes_dup`.
-// 4. The main instance gets `exports_rift_plugin_handler_job_done(handle,
-//    outcome)` and answers with `rift_background_resolve(ticket, &decision)`.
-//
-// The hook's deadline keeps running while the job does: an answer after it
-// counts as a missed deadline. Workers need `[background] workers = N` in
-// plugin.toml; a job may take 30 s unless the manifest sets `deadlines.work`.
-
-// Defers the answer of the decision hook that is running and writes the
-// ticket for `rift_background_resolve`. False outside a decision hook or
-// when the call was deferred already.
+// Defer the current decision. A ticket identifies the outstanding hook,
+// independently of the handle returned by rift_background_run.
 static inline bool rift_background_defer(uint64_t *ticket) {
   rift_string_t err = {NULL, 0};
   *ticket = 0;
@@ -1400,9 +1502,8 @@ static inline bool rift_background_defer(uint64_t *ticket) {
   return true;
 }
 
-// Answers a deferred hook with `decision` and frees the decision, which is
-// `continue` afterwards. Returns false when nobody waits for the ticket any
-// more: the deadline passed, or it was answered.
+// Always consume the decision, leaving it at continue. False means that
+// the ticket was no longer waiting or the host rejected the answer.
 static inline bool rift_background_resolve(uint64_t ticket, rift_decision_t *decision) {
   rift_string_t err = {NULL, 0};
   bool waiting = false;
@@ -1415,9 +1516,9 @@ static inline bool rift_background_resolve(uint64_t ticket, rift_decision_t *dec
   return waiting;
 }
 
-// Queues `len` bytes of `payload` (borrowed) for a background worker and
-// writes the handle `job_done` is called with. False without workers in the
-// manifest or when 1024 jobs wait already.
+// A separate component instance processes background jobs when enabled
+// in the component configuration. The primary receives the result and
+// handle in job_done. The host can have eight outstanding jobs per plugin.
 static inline bool rift_background_run(const void *payload, size_t len, uint64_t *handle) {
   rift_bytes_t bytes = rift_bytes_view(payload, len);
   rift_string_t err = {NULL, 0};
@@ -1435,7 +1536,7 @@ static inline bool rift_background_is_worker(void) { return rift_plugin_backgrou
 // ---------------------------------------------------------------------------
 // JSON configuration
 //
-// `init` and `reload` receive the plugin configuration as a JSON object.
+// Parse the JSON object passed to init or work_init.
 // `rift_json_get_string(&config, "key", &out)` validates the whole document
 // and reads one string member of the top-level object:
 //

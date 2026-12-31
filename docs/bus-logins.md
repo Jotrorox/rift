@@ -1,80 +1,194 @@
-# Bus logins for servers
+# Messaging logins
 
-A backend plugin that talks to Rift's [message bus](messaging.md), such as
-[RiftPerms](riftperms.md), needs a principal and a token. Listing
-`server.lobby-1`, `server.lobby-2`, … under `messaging.principals` cannot
-follow scaling, and one shared login per group would let any lobby speak for
-any other. A `messaging` block makes Rift issue every instance its own login:
+Use a distinct principal for each service. The principal name determines
+stream consumer ownership. The authenticated name also binds a backend
+to its players, context reports and [server state](messaging.md#built-in-requests).
+Keep tokens out of configuration files, logs and support bundles.
+
+## Manual principals
+
+For a fixed backend called `lobby` and a separate worker, set two different
+secrets in the proxy's environment. Supply each client with only its own
+secret and the certificate or CA it should trust.
 
 ```lua
-rift.config.messaging = {
-    listen = "0.0.0.0:7443",
-    advertise = "10.0.0.2:7443", -- what instances connect to; optional for local ones
-    certificate = "certs/messaging.pem",
-    private_key = "certs/messaging-key.pem",
-}
-rift.config.service_groups.lobby = {
-    template = "lobby",
-    port_range = { 25600, 25649 },
-    messaging = { preset = "backend" }, -- plus publish = {...}, subscribe = {...} if needed
-}
+messaging = {
+  listen = "127.0.0.1:7443",
+  certificate = "broker.pem",
+  private_key = "broker.key",
+  principals = {
+    { name = "server.lobby", token_env = "RIFT_LOBBY_TOKEN", preset = "backend" },
+    { name = "billing", token_env = "RIFT_BILLING_TOKEN",
+      publish = { "billing.receipts", "_INBOX.>" },
+      subscribe = { "billing.orders", "_INBOX.billing.>" } },
+  },
+},
 ```
 
-Each instance authenticates as `server.<instance>` with these grants:
+Names are case-sensitive, 1–64 ASCII letters, digits, dots, underscores or
+hyphens. Tokens must be distinct, 32–1,024 bytes each, with no control
+characters. Generate them with a cryptographically secure random source,
+for example `openssl rand -hex 32`. The broker supports 1,024 manual principals
+and 1,024 distinct grants in each direction per principal after preset
+expansion. Repeated grants are collapsed. Restart the broker to change the
+manual principals, their grants or environment tokens.
 
-- the `publish` and `subscribe` subjects of the block;
-- with `preset = "backend"`, the
-  [permission replica's subjects](messaging.md#backend-permission-principals)
-  and the [network API](messaging-subjects.md#network-api), with which an
-  instance lists servers and moves its own players;
-- always, publish access to `_INBOX.>` to answer requests, and to
-  `rift.server.state` to report its own
-  [state, properties and drain](messaging-subjects.md#server-state);
-- always, subscribe access to `_INBOX.server.<instance>.>` only, never to
-  `_INBOX.>`. REQUEST uses a private broker inbox and needs no grant; manual
-  reply subjects must sit in the instance's own namespace.
+## Backend preset
 
-Rift sets these variables for the server process, last, so `env` cannot
-override them:
+The preset requires a `server.NAME` principal. Add application subjects in
+`publish` or `subscribe` as needed. The preset itself includes these grants.
+
+| Direction | Subjects |
+| --- | --- |
+| Publish | `rift.perms.revision`, `rift.perms.hello`, `rift.perms.subject.get`, `rift.perms.subject.batch`, `rift.perms.groups.get`, `rift.perms.group.get` |
+| Publish | `rift.perms.context`, `rift.perms.register`, `rift.perms.command`, `rift.perms.apply`, `rift.network.*`, `rift.server.state` |
+| Subscribe | `rift.perms.update`, `rift.perms.update.>`, `rift.events.permissions`, `rift.perms.changes` |
+
+The preset does not turn on `players` or `control`. A backend can report
+its own state, request a transfer for a player currently on that backend
+and submit a permission action as an authorized player there. It cannot
+act as the permission console or force a global resynchronization.
+[Permission replicas](permissions-backends.md) use the update subscriptions
+and the [retained feed](messaging-storage.md#permission-change-feed) to
+keep their local views current.
+
+## Supervised instances
+
+Enable a broker listener on the proxy and add `messaging` to a managed
+server or service group. A group shares one policy, and each instance gets
+a separate identity. You can omit `principals` when all clients are issued
+by the supervisor. For example, inside a working proxy configuration, use
+the following entries with a configured game template and certificate.
+
+```lua
+messaging = {
+  listen = "127.0.0.1:7443",
+  certificate = "broker.pem", private_key = "broker.key",
+},
+service_groups = {
+  arena = {
+    instances = 2,
+    port_range = { 25601, 25602 },
+    template = "game",
+    command = { "java", "-jar", "server.jar", "nogui" },
+    messaging = {
+      preset = "backend",
+      publish = { "game.arena.score" },
+      subscribe = { "game.arena.round" },
+    },
+  },
+},
+```
+
+The two logins are `server.arena` and `server.arena-2`. A launch policy
+accepts `preset`, `publish` and `subscribe` only. Even `messaging = {}` gives
+each launched game permission to publish `rift.server.state` and
+`_INBOX.>` and subscribe to `_INBOX.server.NAME.>`. Additional inbox
+subscriptions must remain under that instance's prefix. A manual principal
+of the same name is a configuration error. Omit the launch policy entirely
+if the game needs no broker login.
+
+[`permissions = true`](managed-servers.md#install-permissions) on the server
+implies the backend preset. It also starts a private loopback broker when
+`messaging` has no `listen` setting.
+
+Each launch gets a fresh token. On release the supervisor withdraws that
+identity and closes its sessions. A restart issues a different token.
+Changing grants on reload disconnects existing clients, which can reconnect
+using the current launch token. A supervisor reattaching to a surviving
+game preserves the game's login. The broker retains a verifier of the
+token. The game receives the secret in its own environment.
 
 | Variable | Value |
 | --- | --- |
-| `RIFT_SERVER_NAME` | The instance (or managed server) name, such as `lobby-3`; set for every managed server |
-| `RIFT_SERVER_GROUP` | Its service group, such as `lobby` |
-| `RIFT_BUS_ADDRESS` | On a [cluster](clustering.md) peer its own bus address (`bus_address` in its `cluster.toml`, else its `advertise` host with the listener's port); otherwise `messaging.advertise`, else `127.0.0.1` and the listener's bound port |
-| `RIFT_BUS_ADDRESSES` | Set only when the bus has several addresses (the peers of a [cluster](clustering.md)): all of them, `RIFT_BUS_ADDRESS` first, as `host:port` entries separated by commas. The Java client prefers it; clients that read only `RIFT_BUS_ADDRESS` keep working against the first peer |
-| `RIFT_BUS_SERVER_NAME` | `messaging.advertise_server_name`, else (on a cluster peer) the host of its `bus_address`, else the host of `advertise`, else (on a cluster peer) the host of its bus address, else `localhost` |
-| `RIFT_BUS_CERT` | An absolute path to `rift-bus.pem` in the server directory: the messaging certificate, written at creation and refreshed on every start |
-| `RIFT_BUS_TOKEN` | The instance's token |
+| `RIFT_SERVER_NAME` | Actual instance name |
+| `RIFT_SERVER_GROUP` | Group name, or an empty string for a standalone managed game |
+| `RIFT_SERVER_PORT` | Game port in decimal |
+| `RIFT_BUS_ADDRESS` | `messaging.advertise` or the bound broker endpoint. An unspecified bind address uses loopback |
+| `RIFT_BUS_ADDRESSES` | Comma-separated list starting with the local broker, provided when failover endpoints are configured |
+| `RIFT_BUS_SERVER_NAME` | TLS name from `advertise_server_name`, the advertised host or `localhost` |
+| `RIFT_BUS_CERT` | Path to `rift-bus.pem` in the game's working directory, containing public certificate blocks from `messaging.ca` or the broker certificate |
+| `RIFT_BUS_TOKEN` | Secret scoped to this launch |
 
-RiftPerms, the Pumpkin adapter and the Rust client fall back to these
-variables when `server`, the bus address, certificate or token are unset. They
-fill the `group` [permission context](permissions.md#the-model) from
-`RIFT_SERVER_GROUP`, so one template configuration serves every instance. Java
-services can use `MessagingClient.builder().fromEnvironment()`.
+The three `RIFT_SERVER_` variables are available even without a bus login.
+Reserved values cannot be overridden by a game `env` table. Protect the
+process environment and never copy the broker's private key into a game
+directory.
 
-## Tokens
+## Failover brokers
 
-A token is `ri1.<name>.<generation>.<HMAC>`, keyed by `local/instance-key`
-beside the configuration (32 random bytes, mode 0600, created on first use).
-Keep that file out of templates and backups you share.
+On the owner, add up to 30 additional endpoints in `messaging.failover`.
+Configure a common TLS identity using `advertise_server_name` and a CA
+bundle that can verify every endpoint. For example, these fields go in the
+owner's `messaging` table.
 
-- The generation increases each time an instance of that name is created and
-  is kept in the instance database; named managed servers have generation 0.
-  A recreated instance never inherits its predecessor's token.
-- Rift stores no tokens. The bus verifies the HMAC and that the instance is
-  still registered at that generation, so tokens survive proxy restarts.
-- Removing an instance withdraws its login and closes its open bus connections
-  at once.
+```lua
+advertise = "owner.internal:7443",
+advertise_server_name = "bus.internal",
+ca = "bus-ca.pem",
+failover = { "peer-b.internal:7443", "peer-c.internal:7443" },
+```
 
-Changes and nodes:
+For a plain backend that runs as a managed game on another peer, set
+`cluster.services.owners = { lobby = "owner" }` on the alternate and give
+it the same effective login policy with
+`messaging.delegated = { lobby = { preset = "backend" } }`. For a distributed
+service group or movable named server, configure the same launch policy on
+every eligible host. On an ingress-only proxy, use `messaging.delegated`
+with each backend name that should accept failover connections. For example,
+these two entries follow their respective owners through moves.
 
-- Grants come from the definition when an instance registers. A reload that
-  changes them applies to new connections.
-- A `messaging` block needs `messaging.listen`. The first block added to a
-  running Rift takes effect after a restart, like other messaging changes.
-- Servers on [nodes](nodes.md#security) get their token in each start command.
-  They need `messaging.advertise` set to an address the nodes reach; `rift
-  check` warns otherwise.
-- `rift check` also warns when a group's template ships RiftPerms but the group
-  has no `messaging` block.
+```lua
+delegated = {
+    arena = { preset = "backend" },
+    ["arena-2"] = { preset = "backend" },
+},
+```
+
+Grant names and order must agree. Each entry requires a remote service
+owner. A peer with a launch definition for the game sets its grants in
+that definition, even when another host currently runs the game.
+
+The owner supplies a verifier for the current launch over the authenticated
+peer link. An alternate must have received that verifier and have matching
+grants. A stopped or replaced game loses its sessions and its old token
+stops working.
+
+With `cluster.storage_path` and [`keep_running = true`](managed-servers.md),
+an alternate can keep an existing connection and accept a reconnect while
+the owner's proxy is down. The surviving peers need a Raft majority and
+the same active registration. If they lose quorum during the outage, the
+alternate pauses delivery and refuses new logins until quorum returns.
+After three seconds without a fresh confirmation, the alternate closes
+the sessions and needs the owner to supply the verifier again. Other
+launches and clusters without Raft still require a live link to the owner.
+
+An alternate that already knows a kept launch can also restart while the
+owner is down. It stores the verifier and the launch's probe key in
+encrypted `.rift-broker-logins` inside its private `cluster.storage_path`.
+The file contains no game tokens. It is local to this member and excluded
+from Raft snapshots and portable backups. Keep the directory out of game,
+template and backup trees. Never copy this file to a replacement member.
+
+On restart, the alternate consumes that file and refuses logins until it
+has a majority, the same committed registration and a fresh reply from
+the original keeper. A missing or unreadable file, a changed owner,
+endpoint or grant list, or a withdrawn delegation requires a new
+confirmation from the owner. Disabling the delegation and enabling it
+again also requires a new confirmation.
+
+Allow private UDP traffic from the alternate to the game host for this
+check. The keeper binds a separate ephemeral port on the configured game
+IP and answers authenticated challenges only while the same child is
+running. A challenge cannot control the game or extend `keep_timeout_ms`.
+The keeper's control socket remains on loopback. Games still running
+under an older keeper gain this protection at their next launch.
+Player admission, operations and self reports still require a service
+link to the owner. Never configure a permanent token with the same
+principal name to simulate failover.
+
+Broker failover gives clients another connection endpoint. A
+[local retained consumer](messaging-storage.md#consumer-state), including a
+permission change cursor, belongs to its original broker. Use [replicated
+streams](messaging.md#replicated-streams) to share user stream cursors
+between brokers.

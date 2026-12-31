@@ -1,0 +1,159 @@
+// Prometheus text format. Labels are backend and group names, never IPs or
+// player names. The same renderer serves the authenticated control API.
+use bus
+use cluster
+use config
+use control
+use exec.full.with_timeout
+use http
+use link
+use managed
+use mem
+use os.clock
+use os.socket.tcp
+use permissions
+use players
+use plugins
+use policy
+use queue
+use str
+use translate
+use wire
+
+pub static var CONNECTIONS: u64 = 0
+pub static var ACTIVE: u64 = 0
+pub static var LOGINS: u64 = 0
+pub static var FAILED_LOGINS: u64 = 0
+pub static var TRANSFERS: u64 = 0
+pub static var TRANSFER_FAILURES: u64 = 0
+pub static var SWITCHES: u64 = 0
+pub static var UP: u64 = 0
+pub static var DOWN: u64 = 0
+pub static var REJECTED: u64 = 0
+pub static var RATE_LIMITED: u64 = 0
+pub static var AUTH_FAILURES: u64 = 0
+pub static var BACKEND_FAILURES: u64 = 0
+pub static var RECOVERED: u64 = 0
+pub static var PINGS: u64 = 0
+pub static var HITS: u64 = 0
+pub static var MISSES: u64 = 0
+pub static var TRANSLATED: u64 = 0
+
+fn metric(out: &mut [u8; >..], name: &[u8], value: u64) {
+    out.extend(name)
+    out.push(32)
+    str.push_u64(out, value)
+    out.push(10)
+}
+
+fn backend(out: &mut [u8; >..], metric_name: &[u8], name: &[u8], value: u64) {
+    out.extend(metric_name)
+    out.extend("{backend=\"")
+    for c in name {
+        if c == 10 { out.extend("\\n"); continue }
+        if c == b'"' || c == b'\\' { out.push(b'\\') }
+        out.push(c)
+    }
+    out.extend("\"} ")
+    str.push_u64(out, value)
+    out.push(10)
+}
+
+pub fn render(out: &mut [u8; >..]) { render_for(out, &config.ALL_BACKENDS) }
+
+pub fn render_for(out: &mut [u8; >..], visible: &[bool; config.MAX_BACKENDS]) {
+    let now = clock.realtime_ns() / 1000000000
+    metric(out, "rift_uptime_seconds", if now >= control.STARTED { now - control.STARTED } else { 0 })
+    metric(out, "rift_config_revision", config.REVISION)
+    metric(out, "rift_reloads_total", config.RELOADS)
+    metric(out, "rift_reload_failures_total", config.RELOAD_FAILURES)
+    outcomes(out)
+    metric(out, "rift_connections_total", CONNECTIONS)
+    metric(out, "rift_connections_completed_total", CONNECTIONS - ACTIVE)
+    metric(out, "rift_connection_limit", policy.CURRENT.max_connections as u64)
+    metric(out, "rift_connections_active", ACTIVE)
+    metric(out, "rift_packet_buffer_bytes_released_total", link.TRIMMED)
+    metric(out, "rift_terrain_cached_columns", link.COLUMN_COUNT as u64)
+    metric(out, "rift_terrain_cache_hits_total", link.COLUMN_HITS)
+    metric(out, "rift_connections_rejected_total", REJECTED)
+    metric(out, "rift_rate_limited_total", RATE_LIMITED)
+    metric(out, "rift_authentication_failures_total", AUTH_FAILURES)
+    metric(out, "rift_backend_failures_total", BACKEND_FAILURES)
+    metric(out, "rift_logins_total", LOGINS)
+    metric(out, "rift_login_failures_total", FAILED_LOGINS)
+    login_metrics(out)
+    metric(out, "rift_player_limit", policy.maximum() as u64)
+    metric(out, "rift_players_online", players.count(config.NONE) as u64)
+    metric(out, "rift_players_active", players.count(config.NONE) as u64)
+    metric(out, "rift_players_reserved", players.RESERVED as u64)
+    metric(out, "rift_players_queued", queue.QUEUED)
+    metric(out, "rift_queue_expirations_total", queue.EXPIRED)
+    metric(out, "rift_capacity_rejections_total", queue.REJECTIONS)
+    metric(out, "rift_plugin_callbacks_total", config.CALLBACKS)
+    metric(out, "rift_plugin_failures_total", config.FAILURES)
+    metric(out, "rift_player_transfers_total", TRANSFERS)
+    metric(out, "rift_player_transfer_failures_total", TRANSFER_FAILURES)
+    metric(out, "rift_switches_total", SWITCHES)
+    metric(out, "rift_recoveries_total", RECOVERED)
+    metric(out, "rift_translated_sessions_total", TRANSLATED)
+    metric(out, "rift_translation_stages", translate.live_stages() as u64)
+    metric(out, "rift_translation_buffer_bytes", translate.retained_bytes() as u64)
+    metric(out, "rift_status_requests_total", PINGS)
+    metric(out, "rift_status_cache_hits_total", HITS)
+    metric(out, "rift_status_cache_misses_total", MISSES)
+    metric(out, "rift_bytes_total{direction=\"client_to_backend\"}", UP)
+    metric(out, "rift_bytes_total{direction=\"backend_to_client\"}", DOWN)
+    metric(out, "rift_maintenance_mode", if control.MAINTENANCE { 1 } else { 0 })
+    metric(out, "rift_maintenance", if control.MAINTENANCE { 1 } else { 0 })
+    metric(out, "rift_draining", if control.DRAINING { 1 } else { 0 })
+    managed.metrics(out, visible)
+    permissions.metrics(out)
+    plugins.metrics(out)
+    bus.metrics(out)
+    cluster.metrics(out)
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) || !visible[i] { continue }
+        // A shared queue keeps its group name even when its first slot is empty.
+        if managed.group_base(i) == i { backend(out, "rift_backend_waiting", &config.BACKENDS[i].name, queue.waiting(i) as u64) }
+        if !managed.registered(i) { continue }
+        let name = config.instance(i)
+        backend(out, "rift_backend_players_online", name, players.count(i) as u64)
+        backend(out, "rift_backend_up", name, if control.HEALTHY[i] { 1 } else { 0 })
+        backend(out, "rift_backend_players", name, players.count(i) as u64)
+        backend(out, "rift_backend_capacity", name, managed.admission_limit(i) as u64)
+        backend(out, "rift_backend_healthy", name, if control.HEALTHY[i] { 1 } else { 0 })
+        backend(out, "rift_backend_draining", name, if control.drained(i) { 1 } else { 0 })
+    }
+}
+
+pub async fn client(var conn: tcp.TcpStream) {
+    var page = mem.empty<u8>()
+    let _ = await with_timeout(2.s(), answer(&mut conn, &mut page))
+    let _ = mem.release(page)
+    conn.close()
+}
+
+fn snapshot(copy: &mut mem.Buffer<u8>) -> bool {
+    var page: [u8; >..] = []
+    render(&mut page)
+    mem.try_extend(copy, &page).is_ok()
+}
+
+async fn answer(conn: &mut tcp.TcpStream, page: &mut mem.Buffer<u8>) {
+    var buf: [u8; ..4096] = []
+    let req = await http.read_request(conn, &mut buf)
+    match req.method {
+        http.Method.Invalid => await http.refuse(conn, req.error),
+        http.Method.Get => {
+            if !wire.equal(req.path, "/metrics") && !wire.equal(req.path, "/") {
+                return await http.respond(conn, 404, "text/plain", "Not found\n")
+            }
+            if snapshot(page) {
+                await http.respond(conn, 200, "text/plain; version=0.0.4; charset=utf-8", mem.values(page))
+            } else {
+                await http.respond(conn, 503, "text/plain", "Metrics unavailable\n")
+            }
+        }
+        _ => await http.respond(conn, 405, "text/plain", "GET only\n", "Allow: GET\r\n"),
+    }
+}

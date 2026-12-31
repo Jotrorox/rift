@@ -1,0 +1,167 @@
+// Initial voters are a property of the cluster's birth, independent of
+// the current roles. Every voter, learner and witness opens the same pool
+// of one-based Raft slots. Retired identities remain in the durable ledger.
+use bus
+use lua
+use lua.HostValue
+use raft
+use str
+
+const SLOTS: usize = raft.MEMBERS_MAX
+struct Names { items: [[u8; ..64]; ..SLOTS], replaces: [usize; ..SLOTS] }
+const EMPTY_NAMES: Names = Names { items: [], replaces: [] }
+
+fn read_names(m: &mut lua.VM, t: HostValue, key: &[u8], list: &mut Names) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, key)?
+    if let HostValue.Nil = v { return Ok(true) }
+    var n: usize = 0
+    var prev = HostValue.Nil
+    while let Some((i, _)) = lua.table_next(m, v, prev)? {
+        prev = i
+        n += 1
+        if n > SLOTS { return Ok(bad("too many names in membership list")) }
+    }
+    for i in 0..n {
+        let item = lua.table_get(m, v, HostValue.Integer(i as i64 + 1))?
+        var copy: [u8; ..64] = []
+        var replaces: usize = 0
+        if let Ok(name) = lua.value_bytes(m, item) {
+            if !bus.valid_name(name) { return Ok(bad("invalid membership name")) }
+            copy.extend(name)
+        } else {
+            if !equal_bytes(key, "join") { return Ok(bad("learners and witnesses must be dense lists of names")) }
+            let allowed: [&[u8]; 2] = ["name", "replaces"]
+            if !bus.fields(m, item, &allowed, "cluster.join")? ||
+                !bus.setting(m, item, "name", &mut copy, false)? || !bus.valid_name(&copy) {
+                return Ok(bad("invalid join replacement name"))
+            }
+            if let HostValue.Integer(id) = lua.get_field(m, item, "replaces")? {
+                if id > 0 && id < SLOTS as i64 { replaces = id as usize }
+            }
+            if replaces == 0 { return Ok(bad("join replacement must identify the prior numeric slot")) }
+        }
+        if replaces == 0 && listed(list, &copy) { return Ok(bad("duplicate membership name")) }
+        list.items.push(copy)
+        list.replaces.push(replaces)
+    }
+    Ok(true)
+}
+
+fn listed(list: &Names, name: &[u8]) -> bool {
+    for i in 0..list.items.len() { if equal_bytes(name, &list.items[i]) { return true } }
+    false
+}
+
+fn founding_name(join: &Names, name: &[u8]) -> bool {
+    for i in 0..join.items.len() {
+        if equal_bytes(name, &join.items[i]) { return join.replaces[i] != 0 }
+    }
+    true
+}
+
+// First assign the sorted founding names, including the local name if
+// it used to be a founder. Then allocate the additions in order. Only
+// the latest occurrence of a name owns its configured network route.
+fn assign_slots(join: &Names, bound: usize) -> bool {
+    let remotes = NEXT.members.len()
+    let local_founder = founding_name(join, &NEXT.name)
+    var count: usize = 0
+    for i in 0..remotes {
+        let p = &mut NEXT.members[i]
+        if !founding_name(join, &p.name) { continue }
+        if local_founder && NEXT.id == 0 && str.less(&NEXT.name, &p.name) {
+            count += 1
+            NEXT.id = count
+        }
+        count += 1
+        p.id = count
+    }
+    if local_founder && NEXT.id == 0 { count += 1; NEXT.id = count }
+    if count != NEXT.founders { return bad("join names must be listed in peers") }
+    for j in 0..join.items.len() {
+        let name = &join.items[j]
+        let old = join.replaces[j]
+        let id = NEXT.founders + j + 1
+        if equal_bytes(name, &NEXT.name) {
+            if NEXT.id != old { return bad("join must replace the latest allocation of the local name") }
+            NEXT.id = id
+        } else {
+            var found = false
+            for i in 0..remotes {
+                if !equal_bytes(name, &NEXT.members[i].name) { continue }
+                if NEXT.members[i].id != old { return bad("join must replace the latest allocation of each peer") }
+                NEXT.members[i].id = id
+                found = true
+                break
+            }
+            if !found { return bad("join names must be listed in peers") }
+        }
+        // A missing address here is a hint, never a retirement decision.
+        // On replay a committed tombstone must validate each such hint.
+        if old != 0 { NEXT.members.push(Peer { id: old, name: join.items[j], address: [] }) }
+    }
+    if NEXT.members.len() + 1 != bound { return bad("invalid membership size") }
+    for i in 1..NEXT.members.len() {
+        let item = NEXT.members[i]
+        var j = i
+        while j > 0 && item.id < NEXT.members[j - 1].id {
+            NEXT.members[j] = NEXT.members[j - 1]
+            j -= 1
+        }
+        NEXT.members[j] = item
+    }
+    true
+}
+
+// A late entrant lists earlier additions followed by its own name.
+// This gives it a route to the current leader even if all the founding
+// members have since left. These hints never grant a seat in the group.
+fn founders(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    var join = EMPTY_NAMES
+    var learners = EMPTY_NAMES
+    var witnesses = EMPTY_NAMES
+    if !read_names(m, t, "join", &mut join)? || !read_names(m, t, "learners", &mut learners)? ||
+        !read_names(m, t, "witnesses", &mut witnesses)? { return Ok(false) }
+    var bound = NEXT.members.len() + 1
+    for old in &join.replaces { if old != 0 { bound += 1 } }
+    if bound > SLOTS { return Ok(bad("membership exceeds the allocation limit")) }
+    let n = join.items.len()
+    if NEXT.store.len() == 0 && (bound == 1 || n > 0 || learners.items.len() > 0 || witnesses.items.len() > 0) {
+        return Ok(bad("single-peer groups and membership roles require storage_path"))
+    }
+    if n >= bound || (n > 0 && !equal_bytes(&join.items[n - 1], &NEXT.name)) {
+        return Ok(bad("join must list later additions in allocation order and end with the local peer"))
+    }
+    NEXT.founders = bound - n
+    if !assign_slots(&join, bound) { return Ok(false) }
+    NEXT.voters = raft.prefix(NEXT.founders)
+    for i in 0..NEXT.members.len() {
+        let p = &NEXT.members[i]
+        if p.address.len() != 0 { continue }
+        if n == 0 { return Ok(bad("only a joining member can omit retired peer routes")) }
+        NEXT.omitted = raft.add(NEXT.omitted, p.id)
+    }
+    if n > 0 && raft.equal(NEXT.omitted, raft.prefix(bound - 1)) { return Ok(bad("joining requires at least one reachable seed route")) }
+    for name in &learners.items {
+        var id = if equal_bytes(&name, &NEXT.name) { NEXT.id } else { 0 }
+        for p in &NEXT.members {
+            if equal_bytes(&name, &p.name) { id = p.id; break }
+        }
+        if id == 0 || id > NEXT.founders { return Ok(bad("learners must name founding peers")) }
+        NEXT.voters = raft.remove(NEXT.voters, id)
+    }
+    for name in &witnesses.items {
+        var found = equal_bytes(&name, &NEXT.name)
+        if found { NEXT.witnesses = raft.add(NEXT.witnesses, NEXT.id) }
+        for p in &NEXT.members {
+            if !equal_bytes(&name, &p.name) { continue }
+            NEXT.witnesses = raft.add(NEXT.witnesses, p.id)
+            found = true
+        }
+        if !found { return Ok(bad("witnesses must name configured peers")) }
+    }
+    if raft.subset(NEXT.voters, NEXT.witnesses) { return Ok(bad("at least one voter must serve players")) }
+    Ok(true)
+}
+
+fn bootstrap_voters() -> raft.Members { LIVE.voters }

@@ -1,0 +1,61 @@
+use str
+use translate
+use wire
+
+fn check(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8]) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, translate.PLAY, &mut out).unwrap()
+    assert(str.eq(&out, expected))
+}
+
+fn reject(t: &mut translate.State, down: bool, packet: &[u8]) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    assert(translate.batch(t, packet, down, translate.PLAY, &mut out, &mut cuts).is_err())
+}
+
+fn size(out: &mut [u8; >..], n: usize) {
+    out.push((n >> 8) as u8)
+    out.push(n as u8)
+}
+
+fn num(out: &mut [u8; >..], n: i32) {
+    out.push((n >> 24) as u8)
+    out.push((n >> 16) as u8)
+    out.push((n >> 8) as u8)
+    out.push(n as u8)
+}
+
+fn nbt_s(out: &mut [u8; >..], s: &[u8]) {
+    size(out, s.len())
+    out.extend(s)
+}
+
+fn tag(out: &mut [u8; >..], kind: u8, name: &[u8]) {
+    out.push(kind)
+    nbt_s(out, name)
+}
+
+fn text_tag(out: &mut [u8; >..], name: &[u8], value: &[u8]) {
+    tag(out, 8, name)
+    nbt_s(out, value)
+}
+
+fn int_tag(out: &mut [u8; >..], name: &[u8], value: i32) {
+    tag(out, 3, name)
+    num(out, value)
+}
+
+fn item(out: &mut [u8; >..], id: i32) {
+    out.push(1)
+    wire.put_varint(out, id)
+    out.extend(&[1, 0])
+}
+
+fn settings(out: &mut [u8; >..], version: i32) {
+    out.push(5)
+    wire.put_string(out, "en_us")
+    out.extend(&[8, 0, 1, 127, 1])
+    if version >= 755 { out.push(0) }
+    if version >= 757 { out.push(1) }
+}

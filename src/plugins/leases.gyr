@@ -1,0 +1,57 @@
+// Each LuaJIT process owns one in-flight lease request. The high bit of
+// the request id distinguishes its acknowledgements from script callbacks.
+use bus
+use cluster
+use component_io as ipc
+use control
+use exec.event
+use os.clock
+use fmt
+
+static var NEXT_LEASE: u64 = 9223372036854775808
+
+async fn plugin_lease(channel: usize, r: &mut ipc.Reader, frame: &ipc.Frame) -> bool {
+    let owner = channel % MAX
+    let key = ipc.read(frame, r)
+    let token = ipc.read_wide(frame, r)
+    let ttl = ipc.read_number(frame, r)
+    if !ipc.done(frame, r) || !LIVE[owner].luajit { return false }
+    if !available(owner) || control.DRAINING || !cluster.can_lease() {
+        return reply(channel, false, 0, "leases unavailable")
+    }
+    // Delimit the plugin id by its length as well as a dot. Both plugin
+    // names and lease keys may themselves contain dots.
+    var name: [u8; ..64] = []
+    name.push(b'p')
+    name.extend(fmt.text(n = 4, "{}", LIVE[owner].name.len()).bytes())
+    name.push(b'.')
+    name.extend(&LIVE[owner].name)
+    name.push(b'.')
+    if !bus.valid_name(key) || name.len() + key.len() > bus.NAME {
+        return reply(channel, false, 0, "invalid or oversized lease name")
+    }
+    name.extend(key)
+    if token > 9007199254740991 || ((ttl < 100 || ttl > 3600000) && (ttl != 0 || token == 0)) {
+        return reply(channel, false, 0, "invalid lease token or duration")
+    }
+    let slot = cluster.LEASE_CALLS + channel
+    NEXT_LEASE += 1
+    let started = clock.monotonic_us()
+    if !cluster.request_lease(slot, NEXT_LEASE, &name, token, ttl) {
+        return reply(channel, false, 0, "lease request unavailable")
+    }
+    let limit = if ttl == 0 { 5000 } else { ttl.min(5000) }
+    let end = started + limit as u64 * 1000
+    loop {
+        let now = clock.monotonic_us()
+        if now >= end || !available(owner) { return reply(channel, false, 0, "lease timeout") }
+        if let Some(result) = cluster.lease_result(slot) {
+            if result == 0 || (ttl != 0 && !cluster.holds_lease(&name, result)) {
+                return reply(channel, true, 0, "")
+            }
+            return reply(channel, true, 1, fmt.text(n = 24, "{}", result).bytes())
+        }
+        event.schedule(event.now() +% (end - now) as u32)
+        await event.pending()
+    }
+}

@@ -1,0 +1,151 @@
+// The HTTP surface is a set of views and edit selectors over the same store.
+// Decode each path segment once. Context queries retain duplicate values.
+use encoding.json
+use encoding.url
+use fmt
+use http
+use str
+use str.utf8
+
+struct Resource { collection: Name, id: Name, action: Name, slot: [u8; ..1024] }
+const ROOT: Resource = Resource { collection: [], id: [], action: [], slot: [] }
+static var HTTP_TAPE: [json.Node; 65536] = [json.NODE; 65536]
+
+fn resource(path: &[u8]) -> Option<Resource> {
+    var p = ROOT
+    var segments = str.split(path, b'/')
+    var i: usize = 0
+    while let Some(segment) = segments.next() {
+        var buf: [u8; 1024] = [0; 1024]
+        let n = match url.decode(segment, &mut buf) { Ok(size) => size, Err(_) => return None }
+        let v = &buf[0..n]
+        if i >= 4 || n == 0 || !utf8.valid(v) || (i < 3 && !valid_name(v)) { return None }
+        if i == 0 { p.collection.extend(v) } else if i == 1 { p.id.extend(v) } else if i == 2 {
+            p.action.extend(v)
+        } else { p.slot.extend(v) }
+        i += 1
+    }
+    if i == 4 && !equal(&p.action, "nodes") { return None }
+    Some(p)
+}
+
+fn decoded(raw: &[u8]) -> Option<Text> {
+    var buf: [u8; MAX_TEXT] = [0; MAX_TEXT]
+    let n = match url.decode_form(raw, &mut buf) { Ok(n) => n, Err(_) => return None }
+    if !utf8.valid(&buf[0..n]) { return None }
+    var out: Text = []
+    out.extend(&buf[0..n])
+    Some(out)
+}
+
+struct Options {
+    query: Text, group: Text, subject: Text, actor: Text, exact: Text,
+    since: Option<u64>, limit: usize, search: Selection, flag: bool, strict: bool,
+}
+const DEFAULT_OPTIONS: Options = Options { query: [], group: [], subject: [], actor: [], exact: [],
+    since: None, limit: 100, search: ANY_NODE, flag: false, strict: false }
+
+fn options(query: &[u8], category: &[u8]) -> Option<Options> {
+    var o = DEFAULT_OPTIONS
+    if query.len() == 0 { return Some(o) }
+    var it = str.split(query, b'&')
+    while let Some(pair) = it.next() {
+        let (key, raw) = str.split_once(pair, b'=').unwrap_or((pair, "true"))
+        let v = match decoded(raw) { Some(value) => value, None => return None }
+        if equal(key, "limit") && (equal(category, "users") || equal(category, "audit") || equal(category, "search")) {
+            let n = str.parse_u32(&v).unwrap_or(0)
+            if n == 0 || n > 1000 { return None }
+            o.limit = n as usize
+        } else if equal(category, "users") {
+            if equal(key, "q") { o.query = lower_text(&v) } else if equal(key, "group") && valid_name(&v) { o.group = lower_text(&v) } else { return None }
+        } else if equal(category, "audit") {
+            if equal(key, "since") {
+                o.since = str.parse_u64(&v)
+                if o.since.is_none() { return None }
+            } else if equal(key, "actor") { o.actor = v } else if equal(key, "subject") { o.subject = v } else { return None }
+        } else if equal(category, "search") {
+            if equal(key, "node") { o.exact = lower_text(&v) } else if equal(key, "like") { o.search.pattern = v } else if equal(key, "kind") {
+                o.search.kind = match kind_of(&v) { Some(code) => code, None => return None }
+            } else if equal(key, "subjects") {
+                if !select_scope(&mut o.search, &v) { return None }
+            } else if equal(key, "source") && source_code(&v).is_some() { o.search.source = v } else { return None }
+        } else if equal(category, "export") && equal(key, "strict") {
+            if equal(&v, "1") || equal(&v, "true") { o.strict = true } else if equal(&v, "0") || equal(&v, "false") {
+                o.strict = false
+            } else { return None }
+        } else if (equal(category, "import") && equal(key, "replace")) || (equal(category, "export") && equal(key, "gzip")) {
+            if equal(&v, "1") || equal(&v, "true") { o.flag = true } else if equal(&v, "0") || equal(&v, "false") {
+                o.flag = false
+            } else { return None }
+        } else { return None }
+    }
+    Some(o)
+}
+
+fn query_context(query: &[u8], ctx: &mut Context) -> bool {
+    var it = str.split(query, b'&')
+    while let Some(pair) = it.next() {
+        let (k, v) = match str.split_once(pair, b'=') { Some(parts) => parts, None => return false }
+        let key = match decoded(k) { Some(name) => name, None => return false }
+        let value = match decoded(v) { Some(text) => text, None => return false }
+        if !add_context(ctx, &key, &value) { return false }
+    }
+    true
+}
+
+fn read_route(p: &Resource, query: &[u8], o: &Options, out: &mut [u8; >..]) -> u16 {
+    if equal(&p.collection, "groups") || equal(&p.collection, "users") || equal(&p.collection, "tracks") {
+        return subject_resource(p, query, o, out)
+    }
+    if p.id.len() != 0 { return 404 }
+    let collection: &[u8] = &p.collection
+    match collection {
+        "revision" => fmt.push(out, "{{\"revision\":{},\"resync\":{}}}", revision(), resync()),
+        "backends" => backend_directory(out),
+        "registered" => registered(out),
+        "search" => search_json(o, out),
+        "audit" => return audit_events(o, out),
+        "export" => return download(o.flag, o.strict, out),
+        "import" | "apply" | "sync" | "bulk" | "trace" => return 405,
+        _ => return 404,
+    }
+    200
+}
+
+pub fn http_request(method: http.Method, path: &[u8], query: &[u8], body: &[u8], actor: &[u8], out: &mut [u8; >..]) -> u16 {
+    if !ready() { return 503 }
+    let p = match resource(path) { Some(p) => p, None => return 400 }
+    let read = method == http.Get || method == http.Head
+    if query.len() > 0 && p.id.len() != 0 && (!read || !equal(&p.collection, "users") || !equal(&p.action, "compiled")) { return 400 }
+    let params = if p.id.len() > 0 { DEFAULT_OPTIONS } else {
+        match options(query, &p.collection) { Some(opts) => opts, None => return 400 }
+    }
+    if read { return read_route(&p, query, &params, out) }
+    var document: [u8; >..] = []
+    document.extend(body)
+    if method == http.Post && equal(&p.collection, "import") && p.id.len() == 0 {
+        return upload(&document, params.flag, actor, out)
+    }
+    if document.len() == 0 { document.extend("{}") }
+    let req = match json.parse(&document, &mut HTTP_TAPE) { Ok(v) => v, Err(_) => return 400 }
+    if !json.is_object(req) { return 400 }
+    if equal(&p.collection, "groups") || equal(&p.collection, "users") || equal(&p.collection, "tracks") {
+        return edit_resource(method, &p, req, actor, out)
+    }
+    if p.id.len() != 0 { return 404 }
+    if method != http.Post { return 405 }
+    let collection: &[u8] = &p.collection
+    match collection {
+        "apply" | "bulk" => {
+            if json.has(req, "actor") || json.has(req, "actor_uuid") { return 400 }
+            apply(req, "", "", actor, equal(&p.collection, "bulk"), MAX_FILE, out)
+        }
+        "sync" => {
+            if json.len(req) > 0 { return 400 }
+            force_sync(out)
+            200
+        }
+        "trace" => trace_json(req, out),
+        _ => 404,
+    }
+}

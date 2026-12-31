@@ -1,0 +1,175 @@
+// Reconstruct ingredient alternatives from nested displays. Item tags
+// already contain IDs of the old protocol in the connection cache.
+use presentation.catalog
+use str
+use wire
+
+fn trials_tag_items(r: &mut Reader, tag_end: usize, name: &[u8], items: &mut TrialsIngredient) {
+    if tag_end == 0 { return }
+    let raw = &r.out[0..tag_end]
+    var q = wire.reader()
+    let count = wire.varint(raw, &mut q)
+    for _i in 0..count {
+        let (a, b) = wire.string(raw, &mut q, 98301)
+        let key = &raw[a..b]
+        let same = trials_equal(name, key) || trials_equal(key, name)
+        let size = wire.varint(raw, &mut q)
+        for _j in 0..size {
+            let item = wire.varint(raw, &mut q)
+            if same { trials_append_item(items, item) }
+        }
+        if q.bad { r.bad = true; return }
+        if same { return }
+    }
+}
+
+fn trials_old_item(r: &mut Reader, raw: i32) -> i32 {
+    if raw < 0 || raw >= 1375 { r.bad = true; return -1 }
+    catalog.remap_item(768, 767, raw).unwrap_or(-1)
+}
+
+#[recursive(max_depth = 40)]
+fn trials_collect(r: &mut Reader, tag_end: usize, items: &mut TrialsIngredient, depth: usize) {
+    if r.bad || depth >= 32 { r.bad = true; return }
+    let kind = vint(r)
+    match kind {
+        0 | 1 => {}
+        2 => {
+            let id = vint(r)
+            trials_append_item(items, trials_old_item(r, id))
+        }
+        3 => {
+            let id = trials_peek_item(r)
+            trials_stack(r, 0)
+            trials_append_item(items, trials_old_item(r, id))
+        }
+        4 => {
+            let tag = string(r)
+            trials_tag_items(r, tag_end, tag, items)
+        }
+        5 => { for _i in 0..3 { trials_display(r, depth + 1) } }
+        6 => {
+            // A container returned after crafting is not an alternative.
+            trials_collect(r, tag_end, items, depth + 1)
+            trials_display(r, depth + 1)
+        }
+        7 => {
+            for _i in 0..count(r) {
+                trials_collect(r, tag_end, items, depth + 1)
+                if r.bad { return }
+            }
+        }
+        _ => { r.bad = true }
+    }
+}
+
+fn trials_plain(out: &mut [u8; >..], id: i32) {
+    out.push(1)
+    wire.put_varint(out, id)
+    out.extend(&[0, 0])
+}
+
+fn trials_down_ingredient(r: &mut Reader, tags: usize, holder: bool) {
+    var items = TRIALS_EMPTY_INGREDIENT
+    if holder {
+        let size = vint(r)
+        if size == 0 {
+            let tag = string(r)
+            trials_tag_items(r, tags, tag, &mut items)
+        } else {
+            if size < 0 || size as usize - 1 > r.end - r.at { r.bad = true; return }
+            for _i in 1..size {
+                let id = vint(r)
+                trials_append_item(&mut items, trials_old_item(r, id))
+                if r.bad { return }
+            }
+        }
+    } else {
+        r.suppress = true
+        trials_collect(r, tags, &mut items, 0)
+        r.suppress = false
+    }
+    wire.put_varint(r.out, items.ids.len() as i32)
+    for i in 0..items.ids.len() { trials_plain(r.out, items.ids[i] as i32) }
+}
+
+fn trials_down_result(r: &mut Reader, tags: usize) -> bool {
+    let p = r.at
+    if vint(r) == 3 {
+        let source = trials_peek_item(r)
+        let mapped = trials_old_item(r, source)
+        r.mark = r.at
+        trials_stack(r, 0)
+        flush_to(r, r.at)
+        return mapped >= 0 && !r.bad
+    }
+    r.at = p
+    var items = TRIALS_EMPTY_INGREDIENT
+    r.suppress = true
+    trials_collect(r, tags, &mut items, 0)
+    r.suppress = false
+    if items.ids.len() == 0 { return false }
+    trials_plain(r.out, items.ids[0] as i32)
+    true
+}
+
+fn trials_down_skip(r: &mut Reader) {
+    r.suppress = true
+    trials_display(r, 0)
+    r.suppress = false
+}
+
+fn trials_down_group(out: &mut [u8; >..], group: i32) {
+    if group == 0 { out.push(0) } else { trials_book_name(out, "rift:group/", (group - 1) as usize) }
+}
+
+fn trials_down_cooking(out: &mut [u8; >..], group: i32, category: i32) {
+    let serializer: u8 = match category { 7 | 8 => 16, 9 => 17, 12 => 18, _ => 15 }
+    let kind: u8 = match category { 4 | 9 | 12 => 0, 5 | 7 => 1, _ => 2 }
+    out.push(serializer)
+    trials_down_group(out, group)
+    out.push(kind)
+}
+
+fn trials_down_recipe(r: &mut Reader, tags: usize, group: i32, category: i32) -> bool {
+    let kind = vint(r)
+    if kind < 0 || kind > 4 || group < 0 { r.bad = true; return false }
+    let serializer = r.out.len()
+    var parts: usize = 1
+    if kind <= 1 {
+        r.out.push(if kind == 1 { 0 } else { 1 })
+        trials_down_group(r.out, group)
+        r.out.push(if category >= 0 && category < 3 { category as u8 } else { 3 })
+        if kind == 1 {
+            let w = vint(r)
+            let h = vint(r)
+            parts = count(r)
+            if w <= 0 || h <= 0 || (w as i64) * (h as i64) != parts as i64 { r.bad = true; return false }
+            wire.put_varint(r.out, w)
+            wire.put_varint(r.out, h)
+        } else {
+            parts = count(r)
+            wire.put_varint(r.out, parts as i32)
+        }
+    } else if kind == 2 { trials_down_cooking(r.out, group, category) } else if kind == 3 { r.out.push(19); trials_down_group(r.out, group) } else { r.out.push(20); parts = 3 }
+    for _i in 0..parts {
+        trials_down_ingredient(r, tags, false)
+        if r.bad || r.out.len() > 16777216 { r.bad = true; return false }
+    }
+    if kind == 2 { trials_down_skip(r) }
+    var available = true
+    if kind == 4 && r.at < r.end && r.bytes[r.at] == 5 {
+        // Smithing trims have no serialized result stack in 1.21.
+        r.out[serializer] = 21
+        trials_down_skip(r)
+    } else { available = trials_down_result(r, tags) }
+    trials_down_skip(r)
+    if kind == 1 { r.out.push(1) }
+    if kind == 2 {
+        let ticks = vint(r)
+        let xp = int32(r)
+        put_bits(r.out, xp as u32)
+        wire.put_varint(r.out, ticks)
+    }
+    available
+}

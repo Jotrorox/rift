@@ -1,0 +1,102 @@
+// The source transfers an immutable committed prefix in small blocks.
+// Check complete frames as they arrive. A staged file is never visible to
+// readers or a restart until the cursor names it, including after a crash.
+use encoding.json
+use os.path
+use raft.disk
+use str
+
+static var CHECKED_ARCHIVE: AuditCursor = EMPTY_AUDIT
+
+pub fn history_pending() -> bool { STATES[LIVE].replicated && PEER_MISSING }
+
+pub fn archive_epoch() -> u64 {
+    let s = &STATES[LIVE]
+    if !s.replicated || !s.loaded || PEER_MISSING || s.audit.end == 0 { return 0 }
+    PEER_EPOCH
+}
+
+pub fn archive_anchor() -> [u8; 32] { STATES[LIVE].backing }
+
+fn complete_tail(s: &State, through: u64) -> bool {
+    var last = through.max(1)
+    for i in 0..s.log.len() {
+        let a = &s.log[i]
+        if a.revision <= last { continue }
+        if a.revision - last != 1 || limited_event(a) { return false }
+        last = a.revision
+    }
+    last == s.revision
+}
+
+// Revision one is the initial policy. A legacy store may also include
+// an event for it. Inspect metadata and the bounded filter, never parse
+// all the operations of a large import into the API's JSON tape.
+fn complete_rows(rows: &[u8], previous: u64, through: u64) -> bool {
+    var pos: usize = 0
+    var last = previous
+    while pos < rows.len() {
+        let end = match str.find_from(rows, 10, pos) { Some(i) => i, None => return false }
+        let (meta, data) = match str.split_once(&rows[pos..end], 9) { Some(v) => v, None => return false }
+        let (index, event) = match str.split_once(data, 9) { Some(v) => v, None => return false }
+        let raw = match json.parse(meta, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+        let a = match read_change(raw) { Some(v) => v, None => return false }
+        if last == 0 && a.revision == 2 { last = 1 }
+        if a.revision <= last || a.revision - last != 1 { return false }
+        let filter = if index.len() > 0 { index } else { event }
+        let item = match json.parse(filter, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+        if item.get("revision").as_u64() != Some(a.revision) || !item.get("ops").is_array() ||
+            item.get("ops_truncated").as_bool().unwrap_or(false) || item.get("subjects_truncated").as_bool().unwrap_or(false) { return false }
+        if index.len() > 0 {
+            let at = match str.find_str(index, ",\"ops\":[") { Some(n) => n, None => return false }
+            if !str.starts_with(event, &index[0..at + 8]) { return false }
+        }
+        last = a.revision
+        pos = end + 1
+    }
+    last == through
+}
+
+fn check_staged(f: &Frame) -> bool {
+    var raw: [u8; >..] = []
+    var rows: [u8; >..] = []
+    let size = (f.end - f.start) as usize - FRAME_HEADER
+    read_archive_file(&PEER_OTHER, f.start + FRAME_HEADER as u64, size, &mut raw) &&
+        unpack_rows(&raw, &mut rows) && complete_rows(&rows, CHECKED_ARCHIVE.revision, f.revision)
+}
+
+pub fn stage_archive(offset: u64, data: &[u8], target: AuditCursor) -> bool {
+    if !history_pending() || offset >= target.end || target.end > 9223372036854775807 ||
+        data.len() as u64 > target.end - offset || data.len() == 0 { return false }
+    if offset == 0 {
+        // Confirm the last generation switch before reusing its file.
+        if disk.sync_directory(path.dirname(&PEER_OTHER)).is_err() { return false }
+        CHECKED_ARCHIVE = EMPTY_AUDIT
+    }
+    if offset < CHECKED_ARCHIVE.end || !write_archive_file(&PEER_OTHER, offset, data) { return false }
+    let end = offset + data.len() as u64
+    while end - CHECKED_ARCHIVE.end >= FRAME_HEADER as u64 {
+        var head: [u8; >..] = []
+        if !read_archive_file(&PEER_OTHER, CHECKED_ARCHIVE.end, FRAME_HEADER, &mut head) { return false }
+        let f = match frame_header(&head, CHECKED_ARCHIVE.end, target) { Some(f) => f, None => return false }
+        if f.end > end { break }
+        if !check_staged(&f) { return false }
+        CHECKED_ARCHIVE = AuditCursor { end: f.end, revision: f.revision }
+    }
+    end < target.end || (CHECKED_ARCHIVE.end == end && CHECKED_ARCHIVE.revision == target.revision)
+}
+
+// Commits continue to update the live file during the pull. A later
+// expanded event or a tail eviction needs more bytes from the same
+// source. Never discard such a suffix or install a future revision.
+pub fn publish_archive(target: AuditCursor) -> bool {
+    let s = &mut STATES[LIVE]
+    if !history_pending() || CHECKED_ARCHIVE.end != target.end || CHECKED_ARCHIVE.revision != target.revision ||
+        target.end == 0 || !complete_tail(s, target.revision) ||
+        !write_peer_cursor(&PEER_CURSOR, target, !PEER_SECOND, false) { return false }
+    switch_peer_log()
+    PEER_MISSING = false
+    PEER_ARCHIVE = target
+    s.audit = target
+    true
+}

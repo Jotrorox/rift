@@ -1,0 +1,54 @@
+use hal.host.Errno
+use hal.timer
+use os.dir
+use os.file
+use os.sys
+
+// Leave headroom for the game, its journal and the repository manifest.
+// Publication and restore still handle ENOSPC if a concurrent writer
+// consumes the space after this check.
+const SPACE_RESERVE: u64 = 256 * 1024 * 1024
+const DISK_FULL: Errno = Errno { code: sys.ENOSPC }
+
+fn space_bytes(unit: u64, blocks: u64) -> u64 {
+    if unit == 0 { return 0 }
+    if blocks > 0xffffffffffffffff / unit { return 0xffffffffffffffff }
+    unit * blocks
+}
+
+pub fn space_for(folder: &[u8], size: u64) -> bool {
+    let (_, available) = disk_space(folder)
+    available >= SPACE_RESERVE && available - SPACE_RESERVE >= size
+}
+
+async fn snapshot_capacity(i: usize) -> Result<(), Errno> {
+    // Count before pausing saves. Recheck all limits when copying because
+    // the world may have changed between the walk and the flush.
+    var walk = dir.walk(&LIVE[i].directory)?
+    var size: u64 = 0
+    var entries: usize = 0
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.walk_next(&mut walk) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        entries += 1
+        if entries > BACKUP.files { result = Err(TOO_LARGE); break }
+        if entry.kind == dir.Kind.File {
+            let info = match file.lstat(dir.walk_path(&walk)) {
+                Ok(m) => m,
+                Err(e) => { result = Err(e); break }
+            }
+            if info.size > BACKUP.bytes - size { result = Err(TOO_LARGE); break }
+            size += info.size
+        }
+        if entries % 128 == 0 { await timer.after(1.ms()) }
+        if CLOSING || HALT_BACKUPS { result = Err(STOPPED); break }
+    }
+    dir.walk_close(walk)?
+    result?
+    if !space_for(&bucket(i), size) { return Err(DISK_FULL) }
+    Ok(())
+}

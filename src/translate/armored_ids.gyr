@@ -1,0 +1,488 @@
+// Client, server and registry ID ranges for the adjacent 1.20.x steps.
+// Packet order comes from the vanilla reports. Registry deltas use the same
+// names, renames and stand-ins as the 764-765 and 765-766 translation rules.
+// State mappings preserve shared properties, falling back to the target
+// block's default when a value does not exist in the receiving version.
+enum ArmoredSet { Item, Block, State, Entity, BlockEntity, Sound, Particle, Menu, Parser, Effect, Enchantment, Potion, Attribute, Pot, Stat }
+
+static ARMORED_764_765_ITEM: [i32; 16] = [
+    0, 0, 13, 13, 82, 17, 98, 21, 700, 29, 712, 37, 941, 38, 972, 39,
+]
+
+static ARMORED_764_765_BLOCK: [i32; 24] = [
+    0, 0, 255, 56, 256, -1, 312, 0, 910, 13, 919, 16, 920, 14, 921, 12,
+    922, 10, 923, 13, 929, 21, 953, 53,
+]
+
+static ARMORED_764_765_STATE: [i32; 24] = [
+    0, 0, 5849, 962, 5850, -1, 6812, 0, 21082, 1234, 21704, 1237, 21705, 1235, 21706, 1233,
+    21707, 1231, 21708, 1234, 21714, 1242, 22410, 2314,
+]
+
+static ARMORED_764_765_ENTITY: [i32; 6] = [
+    0, 0, 10, 1, 112, 2,
+]
+
+static ARMORED_764_765_SOUND: [i32; 24] = [
+    0, 0, 166, 9, 301, 16, 306, 25, 316, 27, 332, 29, 609, 40, 943, 41,
+    1029, 42, 1314, 52, 1399, 53, 1413, 54,
+]
+
+static ARMORED_764_765_PARTICLE: [i32; 6] = [
+    0, 0, 24, 2, 52, 3,
+]
+
+static ARMORED_764_765_MENU: [i16; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24,
+]
+
+static ARMORED_764_765_PARSER: [i32; 4] = [
+    0, 0, 18, 1,
+]
+
+static ARMORED_764_765_ATTRIBUTE: [i16; 14] = [
+    11, 6, 8, 12, 5, 2, 3, 4, 0, 1, 9, 10, 13, 7,
+]
+
+static ARMORED_764_765_CONFIG_CLIENT: [i16; 9] = [
+    0, 1, 2, 3, 4, 5, 7, 8, 9,
+]
+
+static ARMORED_764_765_CONFIG_SERVER: [i16; 6] = [
+    0, 1, 2, 3, 4, 5,
+]
+
+static ARMORED_764_765_PLAY_CLIENT: [i16; 113] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+    82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 112, 113, 114, 115,
+    116,
+]
+
+static ARMORED_764_765_PLAY_SERVER: [i16; 54] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54,
+]
+
+static ARMORED_765_764_ITEM: [i32; 96] = [
+    0, 0, 13, 613, 14, 595, 15, 370, 16, 305, 17, -10, 18, 610, 19, 592,
+    20, 365, 21, 297, 22, 227, 23, 317, 24, 358, 25, 296, 26, -13, 99, -17,
+    119, -21, 721, -28, 722, -26, 723, -24, 724, -25, 725, -32, 726, -30, 727, -28,
+    728, -29, 741, -36, 742, -34, 743, -32, 744, -33, 745, -40, 746, -38, 747, -36,
+    748, -37, 978, -700, 979, -38, 1010, -39, 1294, -1212, 1298, -1200, 1302, -644, 1303, -645,
+    1304, -646, 1305, -647, 1306, -648, 1307, -649, 1308, -650, 1309, -651, 1310, -1034, 1311, -656,
+]
+
+static ARMORED_765_764_BLOCK: [i32; 122] = [
+    0, 0, 255, 1, 311, -56, 312, 0, 910, -155, 911, -169, 912, -145, 913, -906,
+    914, -157, 915, -171, 916, -149, 917, -620, 918, -624, 919, -363, 920, -599, 921, -157,
+    922, -625, 923, -13, 932, -10, 933, -12, 934, -14, 935, -16, 936, -13, 942, -17,
+    946, -5, 950, -21, 974, -388, 975, -386, 976, -149, 977, -150, 978, -392, 979, -390,
+    980, -153, 981, -154, 982, -693, 983, -691, 984, -165, 985, -166, 986, -697, 987, -695,
+    988, -169, 989, -170, 990, -62, 991, -64, 992, -66, 993, -68, 994, -50, 995, -52,
+    996, -54, 997, -56, 998, -659, 999, -660, 1000, -661, 1001, -662, 1002, -663, 1003, -664,
+    1004, -665, 1005, -666, 1006, -53, 1056, -874, 1057, -882,
+]
+
+static ARMORED_765_764_STATE: [i32; 274] = [
+    0, 0, 5849, 1, 6811, -962, 6812, 0, 21082, -6946, 21088, -7326, 21168, -4416, 21492, -21485,
+    21493, -7345, 21499, -7577, 21579, -4827, 21903, -15362, 21904, -15366, 21905, -10641, 21911, -14802, 21991, -6211,
+    22315, -15774, 22316, -1234, 22938, -1231, 22939, -1233, 22940, -1235, 22941, -1237, 22942, -1234, 22948, -1238,
+    22952, -890, 22956, -1242, 23652, -11638, 23716, -11510, 23780, -4568, 23844, -4632, 23908, -11894, 23972, -11766,
+    24036, -4824, 24100, -4888, 24164, -17946, 24228, -17818, 24292, -5480, 24356, -5544, 24420, -18202, 24484, -18074,
+    24548, -5736, 24612, -5800, 24676, -2963, 24677, -2964, 24678, -2966, 24679, -2967, 24680, -2969, 24681, -2970,
+    24682, -2972, 24683, -2973, 24684, -2619, 24685, -2620, 24686, -2622, 24687, -2623, 24688, -2625, 24689, -2626,
+    24690, -2628, 24691, -2629, 24692, -17275, 24693, -17276, 24695, -17277, 24696, -17279, 24697, -17280, 24699, -17281,
+    24700, -17283, 24701, -17284, 24703, -17285, 24704, -17287, 24705, -17288, 24707, -17289, 24708, -17291, 24709, -17292,
+    24711, -17293, 24712, -17295, 24713, -17296, 24715, -17297, 24716, -17299, 24717, -17300, 24719, -17301, 24720, -17303,
+    24721, -17304, 24723, -17305, 24724, -2314, 26590, -22313, 26591, -22314, 26592, -22315, 26593, -22316, 26594, -22317,
+    26595, -22318, 26596, -22319, 26597, -22320, 26598, -22321, 26599, -22322, 26600, -22323, 26601, -22324, 26602, -22325,
+    26603, -22326, 26604, -22327, 26605, -22328, 26606, -22329, 26607, -22330, 26608, -22331, 26609, -22332, 26610, -22333,
+    26611, -22334, 26612, -22335, 26613, -22336, 26614, -22337, 26615, -22338, 26616, -22339, 26617, -22340, 26618, -22341,
+    26619, -22342, 26620, -22343, 26621, -22344, 26622, -22345, 26623, -22346, 26624, -22347, 26625, -22348, 26626, -22349,
+    26627, -22350, 26628, -22351, 26629, -22352, 26630, -22353, 26631, -22354, 26632, -22355, 26633, -22356, 26634, -22357,
+    26635, -22358, 26636, -22359, 26637, -22360, 26638, -23765, 26639, -23766, 26640, -23767, 26641, -23768, 26642, -23769,
+    26643, -23770,
+]
+
+static ARMORED_765_764_ENTITY: [i32; 10] = [
+    0, 0, 10, -3, 11, -1, 113, -52, 114, -2,
+]
+
+static ARMORED_765_764_BLOCKENTITY: [i32; 6] = [
+    0, 0, 41, -35, 42, -33,
+]
+
+static ARMORED_765_764_SOUND: [i32; 98] = [
+    0, 0, 166, -19, 167, -20, 168, -21, 169, -18, 170, 1011, 172, 348, 173, -24,
+    175, -9, 315, 957, 316, 955, 317, -16, 322, 344, 324, -23, 329, 345, 331, -25,
+    341, 9, 343, -27, 359, -28, 360, -29, 638, 95, 639, 100, 640, 96, 641, 94,
+    642, 92, 643, -188, 644, 438, 645, -191, 646, 29, 647, 27, 648, -298, 649, -40,
+    983, -41, 1070, -647, 1071, -42, 1356, -47, 1357, -44, 1358, -46, 1359, -48, 1360, -50,
+    1361, -52, 1362, -49, 1363, -51, 1364, -53, 1365, -55, 1366, -52, 1452, -53, 1466, -453,
+    1467, -54,
+]
+
+static ARMORED_765_764_PARTICLE: [i32; 18] = [
+    0, 0, 24, -19, 25, -20, 26, -2, 54, -6, 55, -3, 98, -50, 99, -94,
+    100, -19,
+]
+
+static ARMORED_765_764_MENU: [i16; 25] = [
+    0, 1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23,
+]
+
+static ARMORED_765_764_PARSER: [i32; 4] = [
+    0, 0, 18, -1,
+]
+
+static ARMORED_765_764_ATTRIBUTE: [i16; 14] = [
+    8, 9, 5, 6, 7, 4, 1, 13, 2, 10, 11, 0, 3, 12,
+]
+
+static ARMORED_765_764_CONFIG_CLIENT: [i16; 10] = [
+    0, 1, 2, 3, 4, 5, -1, 6, 7, 8,
+]
+
+static ARMORED_765_764_CONFIG_SERVER: [i16; 6] = [
+    0, 1, 2, 3, 4, 5,
+]
+
+static ARMORED_765_764_PLAY_CLIENT: [i16; 117] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, -1, -1, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
+    78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
+    94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, -1, -1,
+    108, 109, 110, 111, 112,
+]
+
+static ARMORED_765_764_PLAY_SERVER: [i16; 55] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, -1,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+    47, 48, 49, 50, 51, 52, 53,
+]
+
+static ARMORED_765_766_ITEM: [i32; 24] = [
+    0, 0, 85, 1, 795, 3, 1005, 4, 1010, 5, 1085, 6, 1087, 7, 1191, 9,
+    1274, 11, 1282, 12, 1283, 13, 1290, 14,
+]
+
+static ARMORED_765_766_STATE: [i32; 4] = [
+    0, 0, 26638, 6,
+]
+
+static ARMORED_765_766_ENTITY: [i32; 10] = [
+    0, 0, 2, 1, 10, 2, 11, 3, 58, 4,
+]
+
+static ARMORED_765_766_SOUND: [i32; 40] = [
+    0, 0, 54, 13, 63, 15, 154, 20, 166, 22, 175, 24, 296, 29, 398, 30,
+    628, 35, 644, 38, 645, 39, 646, 40, 760, 43, 824, 44, 964, 45, 983, 46,
+    1387, 59, 1462, 60, 1467, 61, 1483, 65,
+]
+
+static ARMORED_765_766_PARTICLE: [i32; 16] = [
+    0, 20, 1, -1, 25, 0, 26, 1, 31, 2, 45, 3, 99, -75, 100, 2,
+]
+
+static ARMORED_765_766_PARSER: [i32; 6] = [
+    0, 0, 34, 1, 49, 4,
+]
+
+static ARMORED_765_766_ENCHANTMENT: [i32; 4] = [
+    0, 0, 37, 3,
+]
+
+static ARMORED_765_766_POTION: [i32; 4] = [
+    0, 0, 1, -1,
+]
+
+static ARMORED_765_766_ATTRIBUTE: [i16; 14] = [
+    0, 1, 2, 3, 4, 9, 10, 12, 13, 14, 15, 16, 17, 20,
+]
+
+static ARMORED_765_766_POT: [i16; 22] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17,
+    18, 20, 21, 22, 23, 24,
+]
+
+static ARMORED_765_766_CONFIG_CLIENT: [i16; 10] = [
+    1, 2, 3, 4, 5, 7, 8, 9, 12, 13,
+]
+
+static ARMORED_765_766_CONFIG_SERVER: [i16; 6] = [
+    0, 2, 3, 4, 5, 6,
+]
+
+static ARMORED_765_766_PLAY_CLIENT: [i16; 117] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+    66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+    82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 108, 109, 110, 111, 112, 113, 114,
+    116, 117, 118, 119, 120,
+]
+
+static ARMORED_765_766_PLAY_SERVER: [i16; 55] = [
+    0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 52, 53, 54, 55, 56, 57,
+]
+
+static ARMORED_766_765_ITEM: [i32; 60] = [
+    0, 0, 85, 330, 86, -1, 796, -2, 797, 323, 798, -3, 1008, 60, 1009, -4,
+    1014, 42, 1015, -5, 1090, -181, 1091, -6, 1093, -261, 1094, -7, 1198, -13, 1199, -10,
+    1200, -9, 1283, -19, 1284, -17, 1285, -11, 1293, -15, 1294, -12, 1295, -14, 1296, -13,
+    1303, -17, 1304, -14, 1326, -15, 1327, -17, 1328, -245, 1329, -338,
+]
+
+static ARMORED_766_765_BLOCK: [i32; 6] = [
+    0, 0, 1058, -1, 1059, -28,
+]
+
+static ARMORED_766_765_STATE: [i32; 72] = [
+    0, 0, 26644, -6, 26650, -12, 26651, -13, 26652, -14, 26653, -15, 26654, -16, 26655, -17,
+    26656, -18, 26657, -19, 26658, -20, 26659, -21, 26660, -22, 26661, -23, 26662, -24, 26663, -25,
+    26664, -26, 26665, -27, 26666, -28, 26667, -29, 26668, -30, 26669, -31, 26670, -32, 26671, -33,
+    26672, -34, 26673, -35, 26674, -36, 26675, -37, 26676, -38, 26677, -39, 26678, -40, 26679, -41,
+    26680, -42, 26681, -43, 26682, -1277, 26683, -1275,
+]
+
+static ARMORED_766_765_ENTITY: [i32; 18] = [
+    0, 0, 2, 105, 3, -1, 11, 76, 12, -2, 13, 100, 14, -3, 61, -5,
+    62, -4,
+]
+
+static ARMORED_766_765_BLOCKENTITY: [i32; 4] = [
+    0, 0, 43, -1,
+]
+
+static ARMORED_766_765_SOUND: [i32; 162] = [
+    0, 0, 54, 491, 55, 1317, 56, 1316, 57, 1309, 58, 1317, 59, 1308, 60, 1315,
+    61, 1314, 62, 1312, 64, 1302, 65, 1310, 66, 110, 67, -13, 76, -16, 77, -17,
+    78, -15, 169, 1037, 170, 1038, 171, 1046, 172, 1008, 173, 1046, 174, -20, 187, -13,
+    188, -22, 197, -29, 198, 1268, 199, -24, 320, 1185, 321, 1188, 322, 1186, 323, 1184,
+    324, 1182, 325, -29, 427, 255, 428, -30, 658, 271, 659, 274, 660, 272, 661, 270,
+    662, 268, 663, -35, 679, -34, 680, -32, 681, -36, 682, -38, 683, -39, 685, -40,
+    800, 251, 801, -751, 802, -752, 803, -43, 867, -185, 868, -44, 1008, -845, 1009, -45,
+    1028, -25, 1029, -46, 1433, -789, 1435, -797, 1436, -789, 1437, -790, 1439, -797, 1440, -799,
+    1441, -1082, 1443, -797, 1444, -804, 1445, -806, 1446, -59, 1521, -1037, 1522, -60, 1527, -244,
+    1528, -61, 1544, -823, 1545, -824, 1546, -364, 1547, -1487, 1548, -65, 1604, -900, 1605, -901,
+    1606, -902,
+]
+
+static ARMORED_766_765_PARTICLE: [i32; 28] = [
+    0, 1, 24, 75, 25, 0, 26, -1, 32, 18, 33, -2, 48, -3, 102, -2,
+    103, -3, 104, -85, 105, -103, 106, -24, 107, -45, 108, -73,
+]
+
+static ARMORED_766_765_PARSER: [i32; 12] = [
+    0, 0, 34, -1, 50, -16, 51, -17, 52, -18, 53, -4,
+]
+
+static ARMORED_766_765_EFFECT: [i32; 14] = [
+    0, 0, 33, -3, 34, -4, 35, -9, 36, -10, 37, -11, 38, -12,
+]
+
+static ARMORED_766_765_ENCHANTMENT: [i32; 10] = [
+    0, 0, 37, -24, 38, -2, 39, -23, 40, -3,
+]
+
+static ARMORED_766_765_POTION: [i32; 10] = [
+    0, 1, 42, -38, 43, -39, 44, -40, 45, -41,
+]
+
+static ARMORED_766_765_ATTRIBUTE: [i16; 22] = [
+    0, 1, 2, 3, 4, -1, -1, -1, -1, 5, 6, -1, 7, 8, 9, 10,
+    11, 12, -1, -1, 13, -1,
+]
+
+static ARMORED_766_765_POT: [i16; 25] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 9, 8, 10, 11, 12, 13,
+    14, 15, 16, 13, 17, 18, 19, 20, 21,
+]
+
+static ARMORED_766_765_CONFIG_CLIENT: [i16; 15] = [
+    -1, 0, 1, 2, 3, 4, -1, 5, 6, 7, -1, -1, 8, 9, -1,
+]
+
+static ARMORED_766_765_CONFIG_SERVER: [i16; 8] = [
+    0, -1, 1, 2, 3, 4, 5, -1,
+]
+
+static ARMORED_766_765_PLAY_CLIENT: [i16; 122] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, -1, 22, 23, 24, 25, -1, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+    46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+    62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
+    78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
+    94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, -1, 105, 106, 107, 108,
+    109, 110, 111, -1, 112, 113, 114, 115, 116, -1,
+]
+
+static ARMORED_766_765_PLAY_SERVER: [i16; 58] = [
+    0, 1, 2, 3, 4, -1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, -1, 16, -1, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+]
+
+fn armored_map(r: &Reader, kind: ArmoredSet, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    if r.source == 764 && r.target == 765 {
+        return match kind {
+            ArmoredSet.Item => if id < 1255 { shift(&ARMORED_764_765_ITEM, id) } else { -1 },
+            ArmoredSet.Block => if id < 1003 { shift(&ARMORED_764_765_BLOCK, id) } else { -1 },
+            ArmoredSet.State => if id < 24276 { shift(&ARMORED_764_765_STATE, id) } else { -1 },
+            ArmoredSet.Entity => if id < 124 { shift(&ARMORED_764_765_ENTITY, id) } else { -1 },
+            ArmoredSet.BlockEntity => if id < 41 { id } else { -1 },
+            ArmoredSet.Sound => if id < 1485 { shift(&ARMORED_764_765_SOUND, id) } else { -1 },
+            ArmoredSet.Particle => if id < 95 { shift(&ARMORED_764_765_PARTICLE, id) } else { -1 },
+            ArmoredSet.Menu => if id < 24 { ARMORED_764_765_MENU[id as usize] as i32 } else { -1 },
+            ArmoredSet.Parser => if id < 49 { shift(&ARMORED_764_765_PARSER, id) } else { -1 },
+            ArmoredSet.Effect => if id < 33 { id } else { -1 },
+            ArmoredSet.Enchantment => if id < 39 { id } else { -1 },
+            ArmoredSet.Potion => if id < 43 { id } else { -1 },
+            ArmoredSet.Attribute => if id < 14 { ARMORED_764_765_ATTRIBUTE[id as usize] as i32 } else { -1 },
+            ArmoredSet.Pot => if id < 22 { id } else { -1 },
+            ArmoredSet.Stat => if id < 75 { id } else { -1 },
+        }
+    }
+    if r.source == 765 && r.target == 764 {
+        return match kind {
+            ArmoredSet.Item => if id < 1312 { shift(&ARMORED_765_764_ITEM, id) } else { -1 },
+            ArmoredSet.Block => if id < 1058 { shift(&ARMORED_765_764_BLOCK, id) } else { -1 },
+            ArmoredSet.State => if id < 26644 { shift(&ARMORED_765_764_STATE, id) } else { -1 },
+            ArmoredSet.Entity => if id < 126 { shift(&ARMORED_765_764_ENTITY, id) } else { -1 },
+            ArmoredSet.BlockEntity => if id < 43 { shift(&ARMORED_765_764_BLOCKENTITY, id) } else { -1 },
+            ArmoredSet.Sound => if id < 1539 { shift(&ARMORED_765_764_SOUND, id) } else { -1 },
+            ArmoredSet.Particle => if id < 101 { shift(&ARMORED_765_764_PARTICLE, id) } else { -1 },
+            ArmoredSet.Menu => if id < 25 { ARMORED_765_764_MENU[id as usize] as i32 } else { -1 },
+            ArmoredSet.Parser => if id < 50 { shift(&ARMORED_765_764_PARSER, id) } else { -1 },
+            ArmoredSet.Effect => if id < 33 { id } else { -1 },
+            ArmoredSet.Enchantment => if id < 39 { id } else { -1 },
+            ArmoredSet.Potion => if id < 43 { id } else { -1 },
+            ArmoredSet.Attribute => if id < 14 { ARMORED_765_764_ATTRIBUTE[id as usize] as i32 } else { -1 },
+            ArmoredSet.Pot => if id < 22 { id } else { -1 },
+            ArmoredSet.Stat => if id < 75 { id } else { -1 },
+        }
+    }
+    if r.source == 765 && r.target == 766 {
+        return match kind {
+            ArmoredSet.Item => if id < 1312 { shift(&ARMORED_765_766_ITEM, id) } else { -1 },
+            ArmoredSet.Block => if id < 1058 { id } else { -1 },
+            ArmoredSet.State => if id < 26644 { shift(&ARMORED_765_766_STATE, id) } else { -1 },
+            ArmoredSet.Entity => if id < 126 { shift(&ARMORED_765_766_ENTITY, id) } else { -1 },
+            ArmoredSet.BlockEntity => if id < 43 { id } else { -1 },
+            ArmoredSet.Sound => if id < 1539 { shift(&ARMORED_765_766_SOUND, id) } else { -1 },
+            ArmoredSet.Particle => if id < 101 { shift(&ARMORED_765_766_PARTICLE, id) } else { -1 },
+            ArmoredSet.Menu => if id < 25 { id } else { -1 },
+            ArmoredSet.Parser => if id < 50 { shift(&ARMORED_765_766_PARSER, id) } else { -1 },
+            ArmoredSet.Effect => if id < 33 { id } else { -1 },
+            ArmoredSet.Enchantment => if id < 39 { shift(&ARMORED_765_766_ENCHANTMENT, id) } else { -1 },
+            ArmoredSet.Potion => if id < 43 { shift(&ARMORED_765_766_POTION, id) } else { -1 },
+            ArmoredSet.Attribute => if id < 14 { ARMORED_765_766_ATTRIBUTE[id as usize] as i32 } else { -1 },
+            ArmoredSet.Pot => if id < 22 { ARMORED_765_766_POT[id as usize] as i32 } else { -1 },
+            ArmoredSet.Stat => if id < 75 { id } else { -1 },
+        }
+    }
+    if r.source == 766 && r.target == 765 {
+        return match kind {
+            ArmoredSet.Item => if id < 1330 { shift(&ARMORED_766_765_ITEM, id) } else { -1 },
+            ArmoredSet.Block => if id < 1060 { shift(&ARMORED_766_765_BLOCK, id) } else { -1 },
+            ArmoredSet.State => if id < 26684 { shift(&ARMORED_766_765_STATE, id) } else { -1 },
+            ArmoredSet.Entity => if id < 130 { shift(&ARMORED_766_765_ENTITY, id) } else { -1 },
+            ArmoredSet.BlockEntity => if id < 44 { shift(&ARMORED_766_765_BLOCKENTITY, id) } else { -1 },
+            ArmoredSet.Sound => if id < 1607 { shift(&ARMORED_766_765_SOUND, id) } else { -1 },
+            ArmoredSet.Particle => if id < 109 { shift(&ARMORED_766_765_PARTICLE, id) } else { -1 },
+            ArmoredSet.Menu => if id < 25 { id } else { -1 },
+            ArmoredSet.Parser => if id < 54 { shift(&ARMORED_766_765_PARSER, id) } else { -1 },
+            ArmoredSet.Effect => if id < 39 { shift(&ARMORED_766_765_EFFECT, id) } else { -1 },
+            ArmoredSet.Enchantment => if id < 42 { shift(&ARMORED_766_765_ENCHANTMENT, id) } else { -1 },
+            ArmoredSet.Potion => if id < 46 { shift(&ARMORED_766_765_POTION, id) } else { -1 },
+            ArmoredSet.Attribute => if id < 22 { ARMORED_766_765_ATTRIBUTE[id as usize] as i32 } else { -1 },
+            ArmoredSet.Pot => if id < 25 { ARMORED_766_765_POT[id as usize] as i32 } else { -1 },
+            ArmoredSet.Stat => if id < 75 { id } else { -1 },
+        }
+    }
+    -1
+}
+
+// Each row is indexed by the packet ID in the source version. -1 means
+// the packet has no direct counterpart; -2 means an invalid packet ID.
+fn armored_packet(source: i32, to: i32, down: bool, phase: u8, id: i32) -> i32 {
+    if id < 0 { return -2 }
+    if source == 764 && to == 765 {
+        if phase == CONFIG && down {
+            return if id < 9 { ARMORED_764_765_CONFIG_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == CONFIG && !down {
+            return if id < 6 { ARMORED_764_765_CONFIG_SERVER[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && down {
+            return if id < 113 { ARMORED_764_765_PLAY_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && !down {
+            return if id < 54 { ARMORED_764_765_PLAY_SERVER[id as usize] as i32 } else { -2 }
+        }
+    }
+    if source == 765 && to == 764 {
+        if phase == CONFIG && down {
+            return if id < 10 { ARMORED_765_764_CONFIG_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == CONFIG && !down {
+            return if id < 6 { ARMORED_765_764_CONFIG_SERVER[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && down {
+            return if id < 117 { ARMORED_765_764_PLAY_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && !down {
+            return if id < 55 { ARMORED_765_764_PLAY_SERVER[id as usize] as i32 } else { -2 }
+        }
+    }
+    if source == 765 && to == 766 {
+        if phase == CONFIG && down {
+            return if id < 10 { ARMORED_765_766_CONFIG_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == CONFIG && !down {
+            return if id < 6 { ARMORED_765_766_CONFIG_SERVER[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && down {
+            return if id < 117 { ARMORED_765_766_PLAY_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && !down {
+            return if id < 55 { ARMORED_765_766_PLAY_SERVER[id as usize] as i32 } else { -2 }
+        }
+    }
+    if source == 766 && to == 765 {
+        if phase == CONFIG && down {
+            return if id < 15 { ARMORED_766_765_CONFIG_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == CONFIG && !down {
+            return if id < 8 { ARMORED_766_765_CONFIG_SERVER[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && down {
+            return if id < 122 { ARMORED_766_765_PLAY_CLIENT[id as usize] as i32 } else { -2 }
+        }
+        if phase == PLAY && !down {
+            return if id < 58 { ARMORED_766_765_PLAY_SERVER[id as usize] as i32 } else { -2 }
+        }
+    }
+    -2
+}

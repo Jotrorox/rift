@@ -1,0 +1,131 @@
+use translate
+use wire
+
+fn trails_item_fixture(out: &mut [u8; >..], older: bool, nested: bool) {
+    out.extend(&[1, 1, 1, 10])
+    if older { out.extend(&[0, 0]) }
+    if nested {
+        out.push(10)
+        trails_key(out, "BlockEntityTag")
+        out.push(9)
+        trails_key(out, "Items")
+        out.extend(&[10, 0, 0, 0, 1, 10])
+        trails_key(out, "tag")
+    }
+    out.push(9)
+    trails_key(out, if older { "CustomPotionEffects" } else { "custom_potion_effects" })
+    out.extend(&[10, 0, 0, 0, 1])
+    if older { out.extend(&[1, 0, 2, 73, 100, 1]) } else {
+        out.extend(&[8, 0, 2, 105, 100])
+        trails_key(out, "minecraft:speed")
+    }
+    out.push(1)
+    trails_key(out, if older { "Amplifier" } else { "amplifier" })
+    out.extend(&[2, 3])
+    trails_key(out, if older { "Duration" } else { "duration" })
+    out.extend(&[0, 0, 0, 100, 10])
+    trails_key(out, if older { "HiddenEffect" } else { "hidden_effect" })
+    out.push(1)
+    trails_key(out, if older { "ShowIcon" } else { "show_icon" })
+    out.extend(&[1, 0, 0])
+    if nested { out.extend(&[0, 0, 0]) }
+    out.push(8)
+    trails_key(out, "custom")
+    trails_key(out, "retained")
+    out.push(0)
+}
+
+#[test]
+fn translation_trails_inventory() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var old: [u8; >..] = [0x12, 0, 7, 3, 0]
+    var new: [u8; >..] = [0x13, 0, 7, 3, 0]
+    for i in 0..2 {
+        trails_item_fixture(&mut old, true, i == 1)
+        trails_item_fixture(&mut new, false, i == 1)
+    }
+    old.extend(&[1, 2, 1, 0])
+    new.extend(&[1, 2, 1, 0])
+    trails_convert(&mut up, true, &old, &new)
+    trails_convert(&mut down, true, &new, &old)
+    for n in 0..old.len() { trails_reject(&mut up, true, &old[0..n]) }
+    var click: [u8; >..] = [0x0b, 0, 7, 0, 2, 1, 0, 1, 0, 1]
+    var updated: [u8; >..] = [0x0d, 0, 7, 0, 2, 1, 0, 1, 0, 1]
+    trails_item_fixture(&mut click, true, true)
+    trails_item_fixture(&mut updated, false, true)
+    click.push(0)
+    updated.push(0)
+    trails_convert(&mut down, false, &click, &updated)
+    trails_convert(&mut up, false, &updated, &click)
+    trails_convert(&mut up, false, &[0x2e, 0, 16, 1, 5, 1, 10, 0], &[0x2b, 0, 16, 1, 5, 1, 10, 0, 0, 0])
+    trails_reject(&mut up, false, &[0x2e, 0, 16, 1, 5, 1, 10, 8, 0])
+}
+
+fn trails_recipe_fixture(out: &mut [u8; >..], older: bool) {
+    out.push(if older { 0x6d } else { 0x6f })
+    out.push(4)
+    wire.put_string(out, "minecraft:crafting_shaped")
+    wire.put_string(out, "rift:shaped")
+    out.extend(&[2, 1, 0, 1, 1])
+    trails_item_fixture(out, older, false)
+    out.push(0)
+    trails_item_fixture(out, older, true)
+    out.push(1)
+    wire.put_string(out, "minecraft:smelting")
+    wire.put_string(out, "rift:smelt")
+    out.extend(&[0, 1, 1, 1, 2, 1, 0])
+    trails_item_fixture(out, older, false)
+    out.extend(&[0, 0, 0, 0, 200, 1])
+    wire.put_string(out, "minecraft:smithing_trim")
+    wire.put_string(out, "rift:trim")
+    out.extend(&[0, 0, 0])
+    wire.put_string(out, "minecraft:crafting_decorated_pot")
+    wire.put_string(out, "rift:pot")
+    out.push(2)
+}
+
+#[test]
+fn translation_trails_recipes() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    trails_recipe_fixture(&mut before, true)
+    trails_recipe_fixture(&mut after, false)
+    trails_convert(&mut up, true, &before, &after)
+    trails_convert(&mut down, true, &after, &before)
+    trails_reject(&mut down, true, &after[0..after.len() - 1])
+    trails_reject(&mut up, true, &[0x6d, 1, 1, 120, 1, 121])
+}
+
+fn trails_advancement_fixture(out: &mut [u8; >..], older: bool) {
+    out.push(if older { 0x69 } else { 0x6c })
+    out.extend(&[1, 1])
+    wire.put_string(out, "rift:quest")
+    out.extend(&[0, 1])
+    wire.put_string(out, "Title")
+    wire.put_string(out, "Description")
+    trails_item_fixture(out, older, false)
+    out.extend(&[1, 0, 0, 0, 1])
+    wire.put_string(out, "rift:bg")
+    out.extend(&[1, 2, 3, 4, 5, 6, 7, 8])
+    if older { out.extend(&[2, 1, 65, 1, 66]) }
+    // A occurs in both groups but is listed once by the old flat map.
+    out.extend(&[2, 2, 1, 65, 1, 66, 1, 1, 65, 1, 0, 1])
+    wire.put_string(out, "rift:quest")
+    out.extend(&[1, 1, 65, 1, 7, 6, 5, 4, 3, 2, 1, 0])
+}
+
+#[test]
+fn translation_trails_advancements() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    trails_advancement_fixture(&mut before, true)
+    trails_advancement_fixture(&mut after, false)
+    trails_convert(&mut up, true, &before, &after)
+    trails_convert(&mut down, true, &after, &before)
+    trails_reject(&mut down, true, &after[0..after.len() - 1])
+}

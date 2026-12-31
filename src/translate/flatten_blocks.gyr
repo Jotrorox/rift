@@ -1,0 +1,225 @@
+// A 1.12 backend can send a block before the block entity that completes
+// it, and can send an adjacent column later. Keep the last 32 columns of
+// neighbour information in one page each. Plain states sharing faces and
+// attachment properties have a common representative. A column which does
+// not fit even after retaining just dependent cells is left uncached.
+const FLATTEN_COLUMNS: usize = 32
+const FLATTEN_RUN_START: usize = 15
+
+fn flatten_page(t: &mut State, index: usize) -> &mut [u8] {
+    if t.client != 393 || t.backend != 340 || t.shared_registry != 0 ||
+        index >= FLATTEN_COLUMNS || (index + 1) * PAGE_SIZE > t.cached {
+        return &mut t.saved[0..0]
+    }
+    private_page(t, index)
+}
+
+fn flatten_read_int(bytes: &[u8], at: usize) -> i32 {
+    var n: u32 = 0
+    for i in at..at + 4 { n = (n << 8) | bytes[i] as u32 }
+    n as i32
+}
+
+fn flatten_set_int(bytes: &mut [u8], at: usize, n: i32) {
+    for i in 0..4 { bytes[at + i] = (n as u32 >> ((3 - i) * 8) as u32) as u8 }
+}
+
+fn flatten_cache_value(state: u16, sparse: bool) -> u16 {
+    if state as usize >= FLATTEN_GEOMETRY.n { return FLATTEN_UNSEEN }
+    let p = FLATTEN_GEOMETRY.base + state as usize * 8
+    if sparse && FLATTEN_WORLD_DATA[p + 4] == 0 && flatten_special(state) == 0 { return 0 }
+    flatten_geo_word(p + 2)
+}
+
+fn flatten_run(bytes: &mut [u8], at: usize, state: u16, size: usize) -> usize {
+    if at > PAGE_SIZE - 4 { return 0 }
+    let token = state | (((size - 1).min(3) as u16) << 14)
+    bytes[at] = (token >> 8) as u8
+    bytes[at + 1] = token as u8
+    if size < 4 { return at + 2 }
+    bytes[at + 2] = ((size - 1) >> 8) as u8
+    bytes[at + 3] = (size - 1) as u8
+    at + 4
+}
+
+fn flatten_encode_column(bytes: &mut [u8], sparse: bool) -> usize {
+    var p = FLATTEN_RUN_START
+    var state = FLATTEN_UNSEEN
+    var n: usize = 0
+    for y in 0..256 {
+        for z in 0..16 {
+            let at = flatten_grid(0, y, z)
+            for x in 0..16 {
+                let value = flatten_cache_value(FLATTEN_GRID[at + x], sparse)
+                if value != state {
+                    if n > 0 {
+                        p = flatten_run(bytes, p, state, n)
+                        if p == 0 { return 0 }
+                    }
+                    n = 0
+                    state = value
+                }
+                n += 1
+            }
+        }
+    }
+    flatten_run(bytes, p, state, n)
+}
+
+struct FlattenRun { at: usize, state: u16, count: usize }
+
+fn flatten_read_run(bytes: &[u8], run: &mut FlattenRun) -> bool {
+    if run.at + 2 > bytes.len() { return false }
+    let word = ((bytes[run.at] as u16) << 8) | bytes[run.at + 1] as u16
+    run.at += 2
+    run.state = word & 16383
+    run.count = (word >> 14) as usize + 1
+    if run.count == 4 {
+        if run.at + 2 > bytes.len() { return false }
+        run.count = (((bytes[run.at] as usize) << 8) | bytes[run.at + 1] as usize) + 1
+        run.at += 2
+    }
+    true
+}
+
+// Splice a single changed cell between its two neighbouring runs. Merge
+// adjacent equal runs so repeated changes do not fragment the page.
+fn flatten_add_run(bytes: &mut [u8], run: &mut FlattenRun, state: u16, n: usize) {
+    if n == 0 || run.at == 0 { return }
+    if run.state != state {
+        if run.count != 0 { run.at = flatten_run(bytes, run.at, run.state, run.count) }
+        run.count = 0
+        run.state = state
+    }
+    run.count += n
+}
+
+fn flatten_patch_cell(bytes: &mut [u8], focus: usize, existing: bool) -> usize {
+    let location = (flatten_y(focus) * 256 + flatten_z(focus) * 16 + flatten_x(focus)) as usize
+    let value = flatten_cache_value(FLATTEN_GRID[focus], false)
+    let n = if existing { ((bytes[13] as usize) << 8) | bytes[14] as usize } else { 0 }
+    if n > PAGE_SIZE { return 0 }
+    var tmp: [u8; PAGE_SIZE] = [0; PAGE_SIZE]
+    var next = FlattenRun { at: FLATTEN_RUN_START, state: FLATTEN_UNSEEN, count: 65536 }
+    var last = FlattenRun { at: FLATTEN_RUN_START, state: FLATTEN_UNSEEN, count: 0 }
+    var pos: usize = 0
+    while pos < 65536 {
+        if existing && !flatten_read_run(&bytes[0..n], &mut next) { return 0 }
+        if location >= pos && location < pos + next.count {
+            if existing && value == next.state { return n }
+            flatten_add_run(&mut tmp, &mut last, next.state, location - pos)
+            flatten_add_run(&mut tmp, &mut last, value, 1)
+            flatten_add_run(&mut tmp, &mut last, next.state, pos + next.count - location - 1)
+        } else { flatten_add_run(&mut tmp, &mut last, next.state, next.count) }
+        if last.at == 0 { return 0 }
+        pos += next.count
+    }
+    let end = flatten_run(&mut tmp, last.at, last.state, last.count)
+    if end == 0 { return 0 }
+    for i in FLATTEN_RUN_START..end { bytes[i] = tmp[i] }
+    end
+}
+
+fn flatten_save_column(t: &mut State, slot: usize, x: i32, z: i32, focus: usize = 0) {
+    if slot >= FLATTEN_COLUMNS { return }
+    if slot == t.cached / PAGE_SIZE {
+        let empty: [u8; PAGE_SIZE] = [0; PAGE_SIZE]
+        if extend_store(t, &empty).is_err() { return }
+    }
+    let stamp = if t.slots[8] >= 2147483646 { 1 } else { t.slots[8] + 1 }
+    t.slots[8] = stamp
+    let bytes = flatten_page(t, slot)
+    if bytes.len() != PAGE_SIZE { return }
+    var n: usize = 0
+    if focus != 0 {
+        let existing = bytes[0] != 0 && flatten_read_int(bytes, 1) == x && flatten_read_int(bytes, 5) == z
+        n = flatten_patch_cell(bytes, focus, existing)
+        if n == 0 {
+            let state = FLATTEN_GRID[focus]
+            if existing { flatten_decode_column(bytes, 0, 0, 0, 256) }
+            FLATTEN_GRID[focus] = state
+        }
+    }
+    bytes[0] = 0
+    if n == 0 { n = flatten_encode_column(bytes, false) }
+    if n == 0 { n = flatten_encode_column(bytes, true) }
+    if n == 0 { return }
+    bytes[0] = 1
+    flatten_set_int(bytes, 1, x)
+    flatten_set_int(bytes, 5, z)
+    flatten_set_int(bytes, 9, stamp)
+    bytes[13] = (n >> 8) as u8
+    bytes[14] = n as u8
+}
+
+// A neighbouring column only supplies a two-block strip or corner. Skip
+// runs outside this window directly instead of expanding a whole column.
+fn flatten_decode_column(bytes: &[u8], dx: i32, dz: i32, low: usize, high: usize) {
+    let n = ((bytes[13] as usize) << 8) | bytes[14] as usize
+    if n < FLATTEN_RUN_START || n > PAGE_SIZE { return }
+    let left: usize = if dx < 0 { 14 } else { 0 }
+    let right: usize = if dx > 0 { 2 } else { 16 }
+    let near: usize = if dz < 0 { 14 } else { 0 }
+    let far: usize = if dz > 0 { 2 } else { 16 }
+    let base = ((near as i32 + dz * 16 + 2) * 20 + left as i32 + dx * 16 + 2) as usize
+    var run = FlattenRun { at: FLATTEN_RUN_START, state: FLATTEN_UNSEEN, count: 0 }
+    var until: usize = 0
+    for y in low..high {
+        for z in near..far {
+            let start = y * 256 + z * 16 + left
+            let stop = start + right - left
+            let dest = (y + 2) * FLATTEN_LAYER + base + (z - near) * FLATTEN_EDGE
+            var i = start
+            while i < stop {
+                while i >= until {
+                    if !flatten_read_run(&bytes[0..n], &mut run) { return }
+                    until += run.count
+                }
+                let end = stop.min(until)
+                for pos in i..end { FLATTEN_GRID[dest + (pos - start)] = run.state }
+                i = end
+            }
+        }
+    }
+}
+
+// Return the existing page, a free page or the oldest retained column.
+fn flatten_load_column(t: &mut State, x: i32, z: i32, focus: usize = 0) -> usize {
+    // A standalone update needs at most two layers above and below it.
+    let low: usize = if focus == 0 { 0 } else { focus / FLATTEN_LAYER - 2 }
+    let high: usize = if focus == 0 { 260 } else { low + 5 }
+    FLATTEN_FIRST = low * FLATTEN_LAYER
+    FLATTEN_LAST = high * FLATTEN_LAYER
+    FLATTEN_WATCHED = false
+    for i in FLATTEN_FIRST..FLATTEN_LAST { FLATTEN_GRID[i] = FLATTEN_UNSEEN; FLATTEN_PRIOR[i] = 0 }
+    var selected = FLATTEN_COLUMNS
+    var free = (t.cached / PAGE_SIZE).min(FLATTEN_COLUMNS)
+    var oldest: usize = 0
+    var stamp: i32 = 2147483647
+    let n = free
+    for i in 0..n {
+        let bytes = flatten_page(t, i)
+        if bytes.len() != PAGE_SIZE { continue }
+        if bytes[0] == 0 { free = i; continue }
+        let age = flatten_read_int(bytes, 9)
+        if age < stamp { oldest = i; stamp = age }
+        let dx = flatten_read_int(bytes, 1) as i64 - x as i64
+        let dz = flatten_read_int(bytes, 5) as i64 - z as i64
+        if dx < -1 || dx > 1 || dz < -1 || dz > 1 { continue }
+        if dx == 0 && dz == 0 { selected = i }
+        flatten_decode_column(bytes, dx as i32, dz as i32, low.max(2) - 2, (high - 2).min(256))
+    }
+    if selected < FLATTEN_COLUMNS { selected } else if free < FLATTEN_COLUMNS { free } else { oldest }
+}
+
+fn flatten_unload(t: &mut State, x: i32, z: i32) {
+    var keep = false
+    for i in 0..(t.cached / PAGE_SIZE).min(FLATTEN_COLUMNS) {
+        let bytes = flatten_page(t, i)
+        if bytes.len() != PAGE_SIZE || bytes[0] == 0 { continue }
+        if flatten_read_int(bytes, 1) == x && flatten_read_int(bytes, 5) == z {
+            bytes[0] = 0
+        } else { keep = true }
+    }
+    if !keep { discard(t) }
+}

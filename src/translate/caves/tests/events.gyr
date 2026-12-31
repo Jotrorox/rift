@@ -1,0 +1,96 @@
+// Check the complete sound and particle registries against weighted
+// totals from the uncompressed protocol reports. Each test also checks
+// the packet ID and payload layout after the new event ID is written.
+use translate
+use wire
+
+static CAVES_TEST_VERSIONS: [i32; 6] = [578, 735, 754, 755, 756, 757]
+
+#[test]
+fn caves_sound_events() {
+    let packets: [u8; 6] = [81, 80, 80, 91, 91, 92]
+    let counts: [i32; 6] = [810, 985, 992, 1190, 1190, 1203]
+    let totals: [u64; 6] = [215581137, 260287355, 405566638, 450662553, 569680435, 573777789]
+    var packet: [u8; >..<] = []
+    var result: [u8; >..<] = []
+    for i in 0..6 {
+        let j = i ^ 1
+        var state = translate.new(CAVES_TEST_VERSIONS[j], CAVES_TEST_VERSIONS[i])
+        var sum: u64 = 0
+        for id in 0..counts[i] {
+            packet.clear()
+            result.clear()
+            let positional = (id & 1) as u8
+            packet.push(packets[i] + positional)
+            wire.put_varint(&mut packet, id)
+            let payload = packet.len()
+            packet.push(4)
+            if positional == 1 { num(&mut packet, 3); num(&mut packet, -1); num(&mut packet, 9) } else { packet.push(42) }
+            num(&mut packet, 0x3f800000)
+            num(&mut packet, 0x40000000)
+            translate.rewrite(&mut state, &packet, true, translate.PLAY, &mut result).unwrap()
+            var cursor = wire.reader()
+            assert(wire.varint(&result, &mut cursor) == (packets[j] + positional) as i32)
+            let event = wire.varint(&result, &mut cursor)
+            assert(!cursor.bad && event >= 0 && event < counts[j])
+            assert(wire.equal(&packet[payload..packet.len()], &result[cursor.at..result.len()]))
+            sum += (id as u64 + 1) * (event as u64 + 1)
+        }
+        assert(sum == totals[i])
+    }
+}
+
+fn particle_options(out: &mut [u8; >..], i: usize, event: i32, light: bool) {
+    let block: [i32; 6] = [3, 3, 3, 4, 4, 2]
+    let falling: [i32; 6] = [23, 23, 23, 25, 25, 24]
+    let dust: [i32; 6] = [14, 14, 14, 15, 15, 14]
+    let stack: [i32; 6] = [32, 34, 34, 36, 36, 35]
+    if event == block[i] || event == falling[i] { out.push(1) }
+    if i == 5 && event == 3 { wire.put_varint(out, if light { 7786 } else { 7754 }) }
+    if event == dust[i] || i >= 3 && event == dust[i] + 1 {
+        for j in 0..4 { num(out, j + 1) }
+        if event != dust[i] { for j in 0..3 { num(out, j + 5) } }
+    }
+    if event == stack[i] { item(out, 1) }
+    if i >= 3 && event == stack[i] + 1 {
+        num(out, 0)
+        num(out, 1)
+        wire.put_string(out, "minecraft:entity")
+        out.extend(&[42, 4])
+    }
+}
+
+#[test]
+fn caves_particle_events() {
+    let packets: [u8; 6] = [36, 35, 34, 36, 36, 36]
+    let counts: [i32; 6] = [62, 72, 72, 89, 89, 88]
+    let totals: [u64; 6] = [84525, 105049, 135046, 172687, 234968, 234952]
+    var packet: [u8; >..<] = []
+    var result: [u8; >..<] = []
+    var options: [u8; >..<] = []
+    for i in 0..6 {
+        let j = i ^ 1
+        var state = translate.new(CAVES_TEST_VERSIONS[j], CAVES_TEST_VERSIONS[i])
+        var sum: u64 = 0
+        for id in 0..counts[i] {
+            packet.clear()
+            result.clear()
+            options.clear()
+            packet.push(packets[i])
+            num(&mut packet, id)
+            packet.push(1)
+            for k in 0..11 { num(&mut packet, k + 1) }
+            particle_options(&mut packet, i, id, false)
+            translate.rewrite(&mut state, &packet, true, translate.PLAY, &mut result).unwrap()
+            if i == 3 && (id == 3 || id == 37) { assert(result.len() == 0); continue }
+            assert(result.len() >= 50 && result[0] == packets[j])
+            assert(wire.equal(&result[1..4], &[0, 0, 0]) && wire.equal(&packet[5..50], &result[5..50]))
+            let mapped = result[4] as i32
+            assert(mapped < counts[j])
+            particle_options(&mut options, j, mapped, i == 4 && id == 3)
+            assert(wire.equal(&options, &result[50..result.len()]))
+            sum += (id as u64 + 1) * (mapped as u64 + 1)
+        }
+        assert(sum == totals[i])
+    }
+}

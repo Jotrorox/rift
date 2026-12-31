@@ -1,5 +1,7 @@
 package io.github.jotrorox.rift.permissions.client;
 
+import io.github.jotrorox.rift.messaging.Json;
+
 import io.github.jotrorox.rift.permissions.CompiledSubject;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -8,7 +10,12 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -19,12 +26,20 @@ import java.util.logging.Logger;
  */
 final class OfflineStore {
     private final OfflinePolicy policy;
-    private final Protocol.SubjectBatchReply snapshot;
+    private final Map<UUID, CompiledSubject> retained = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> inactive = new HashMap<>();
+    private volatile long revision;
+    private boolean loaded;
+    private boolean dirty;
     private final Fallback fallback;
 
     private OfflineStore(OfflinePolicy policy, Protocol.SubjectBatchReply snapshot, Fallback fallback) {
         this.policy = policy;
-        this.snapshot = snapshot;
+        if (snapshot != null) {
+            loaded = true;
+            revision = snapshot.revision();
+            for (CompiledSubject subject : snapshot.subjects()) retained.put(subject.uuid(), subject);
+        }
         this.fallback = fallback;
     }
 
@@ -53,6 +68,10 @@ final class OfflineStore {
         try {
             Protocol.SubjectBatchReply snapshot =
                     Codec.readSubjectBatchReply(Json.parse(Files.readString(file, StandardCharsets.UTF_8)));
+            if (snapshot.subjects().stream().anyMatch(s -> s.revision() != snapshot.revision())
+                    || snapshot.subjects().stream().map(CompiledSubject::uuid).distinct().count() != snapshot.subjects().size()) {
+                throw new IllegalArgumentException("Mixed revisions or duplicate subjects");
+            }
             logger.info("Loaded " + snapshot.subjects().size() + " permission snapshots at revision "
                     + snapshot.revision() + " from " + file);
             return snapshot;
@@ -66,7 +85,62 @@ final class OfflineStore {
 
     /** @return the snapshot loaded for {@code last_snapshot}, or null */
     Protocol.SubjectBatchReply snapshot() {
-        return snapshot;
+        return loaded ? new Protocol.SubjectBatchReply(revision, List.copyOf(retained.values())) : null;
+    }
+
+    long revision() { return revision; }
+
+    /** Accessed on game threads. Disk access stays on the synchronization worker. */
+    CompiledSubject get(UUID uuid, long now) {
+        return fallback == null ? retained.get(uuid) : fallback(uuid, now);
+    }
+
+    // Never mix epochs or serve a grant already known to be stale. This also handles rollback.
+    synchronized void advance(long next, boolean refresh) {
+        if (policy instanceof OfflinePolicy.LastSnapshot && (next != revision || refresh)) {
+            retained.clear();
+            inactive.clear();
+            dirty = true;
+        }
+        revision = next;
+    }
+
+    synchronized void remember(CompiledSubject subject) {
+        if (policy instanceof OfflinePolicy.LastSnapshot && subject.revision() == revision) {
+            dirty |= !subject.equals(retained.put(subject.uuid(), subject));
+        }
+    }
+
+    synchronized void forget(UUID id) {
+        inactive.remove(id);
+        dirty |= retained.remove(id) != null;
+    }
+
+    // Keep short reconnects cheap without retaining every departed player forever.
+    // The timer only runs when a healthy proxy can supply missing subjects again.
+    synchronized void prune(Set<UUID> active, long now) {
+        if (retained.isEmpty()) return;
+        for (UUID id : retained.keySet()) {
+            if (active.contains(id)) {
+                inactive.remove(id);
+            } else if (inactive.computeIfAbsent(id, key -> now + TimeUnit.MINUTES.toNanos(10)) - now <= 0) {
+                forget(id);
+            }
+        }
+    }
+
+    long nextExpiry(long now) {
+        return fallback.nextExpiry(now);
+    }
+
+    synchronized void flush(Logger logger) {
+        if (!dirty) return;
+        try {
+            save(revision, List.copyOf(retained.values()));
+            dirty = false;
+        } catch (IOException error) {
+            logger.warning("Cannot save Rift permission snapshots. " + error.getMessage());
+        }
     }
 
     /** @return whether a fallback file answers for players without a snapshot */
@@ -90,13 +164,17 @@ final class OfflineStore {
         }
         Path file = last.file().toAbsolutePath();
         Files.createDirectories(file.getParent());
-        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(temporary, Codec.toJson(new Protocol.SubjectBatchReply(revision, subjects)).toString(),
-                StandardCharsets.UTF_8);
+        Path temporary = Files.createTempFile(file.getParent(), "rift-replica-", ".tmp");
         try {
-            Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            Files.writeString(temporary, Codec.toJson(new Protocol.SubjectBatchReply(revision, subjects)).toString(),
+                    StandardCharsets.UTF_8);
+            try {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 }

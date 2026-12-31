@@ -1,0 +1,139 @@
+use str
+use translate
+use wire
+
+#[test]
+fn wild_damage_events_and_hurt_direction() {
+    var newer = translate.new(762, 761)
+    var older = translate.new(761, 762)
+    wild_expect(&mut newer, true, &[25, 0, 0, 0, 34, 37], &[24, 34, 27, 0, 0, 0])
+    wild_expect(&mut newer, true, &[25, 0, 0, 0, 34, 57], &[24, 34, 15, 0, 0, 0])
+    wild_expect(&mut newer, true, &[25, 0, 0, 0, 34, 24], &[28, 0, 0, 0, 34, 24])
+    wild_expect(&mut older, true, &[24, 34, 21, 12, 3, 0], &[25, 0, 0, 0, 34, 37])
+    wild_expect(&mut older, true, &[24, 34, 36, 12, 3, 0], &[25, 0, 0, 0, 34, 33])
+    wild_expect(&mut newer, true, &[3, 34, 1], &[33, 34, 0, 0, 0, 0])
+    wild_expect(&mut older, true, &[33, 34, 63, 128, 0, 0], &[3, 34, 1])
+    wild_expect(&mut older, true, &[0], &[])
+    wild_expect(&mut older, true, &[13, 0], &[])
+    wild_reject(&mut older, true, &[24, 34, 21, 12, 3, 1, 0, 0, 0, 0])
+}
+
+#[test]
+fn wild_damage_ids_follow_the_servers_registry() {
+    var older = translate.new(761, 762)
+    var codec: [u8; >..] = [10, 0, 0, 10]
+    wild_nbt_text(&mut codec, "minecraft:damage_type")
+    wild_nbt_string(&mut codec, "type", "minecraft:damage_type")
+    codec.push(9)
+    wild_nbt_text(&mut codec, "value")
+    // A data pack can send more types than the largest vanilla registry.
+    codec.extend(&[10, 0, 0, 0, 92])
+    for i in 0..91 {
+        let custom = [b'm', b'o', b'd', b':', b'd', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8]
+        wild_nbt_string(&mut codec, "name", &custom)
+        codec.push(3)
+        wild_nbt_text(&mut codec, "id")
+        codec.extend(&[0, 0, 0, i as u8, 10])
+        wild_nbt_text(&mut codec, "element")
+        codec.extend(&[0, 0])
+    }
+    wild_nbt_string(&mut codec, "name", "minecraft:freeze")
+    codec.push(3)
+    wild_nbt_text(&mut codec, "id")
+    codec.extend(&[0, 0, 0, 91, 10])
+    wild_nbt_text(&mut codec, "element")
+    codec.extend(&[0, 0, 0, 0])
+    var login: [u8; >..] = []
+    wild_join(&mut login, 40, &codec, false)
+    var result: [u8; >..] = []
+    translate.rewrite(&mut older, &login, true, translate.PLAY, &mut result).unwrap()
+    assert(!str.contains(&result, "minecraft:damage_type"))
+    var newer = translate.new(763, 762)
+    var expanded: [u8; >..] = []
+    translate.rewrite(&mut newer, &login, true, translate.PLAY, &mut expanded).unwrap()
+    assert(str.contains(&expanded, "mod:d90") && str.contains(&expanded, "minecraft:generic_kill"))
+    wild_expect(&mut older, true, &[24, 34, 91, 0, 0, 0], &[25, 0, 0, 0, 34, 57])
+    wild_expect(&mut older, true, &[24, 34, 15, 0, 0, 0], &[25, 0, 0, 0, 34, 2])
+}
+
+#[test]
+fn wild_dismount_keeps_other_passengers_and_clears_state() {
+    var newer = translate.new(762, 761)
+    var login: [u8; >..] = []
+    wild_join(&mut login, 36, &[10, 0, 0, 0], false)
+    var result: [u8; >..] = []
+    translate.rewrite(&mut newer, &login, true, translate.PLAY, &mut result).unwrap()
+    wild_expect(&mut newer, true, &[85, 8, 3, 7, 131, 2, 11], &[89, 8, 3, 7, 131, 2, 11])
+    var old: [u8; >..] = [56]
+    var new: [u8; >..] = [60]
+    for _i in 0..33 {
+        old.push(0)
+        new.push(0)
+    }
+    old.extend(&[123, 1])
+    new.push(123)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut newer, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 5)
+    assert(str.eq(&out[0..5], &[89, 8, 2, 7, 11]))
+    assert(str.eq(&out[5..out.len()], &new))
+    wild_expect(&mut newer, true, &old, &new)
+}
+
+#[test]
+fn wild_server_icon_switches_between_url_and_bytes() {
+    var newer = translate.new(762, 761)
+    var older = translate.new(761, 762)
+    var old: [u8; >..] = [65, 1, 2, 123, 125, 1]
+    wire.put_string(&mut old, "data:image/png;base64,QUJDRA==")
+    old.push(1)
+    let new: [u8; 11] = [69, 2, 123, 125, 1, 4, 65, 66, 67, 68, 1]
+    wild_expect(&mut newer, true, &old, &new)
+    wild_expect(&mut older, true, &new, &old)
+    var empty: [u8; >..] = [69]
+    wire.put_string(&mut empty, "{\"text\":\"\"}")
+    empty.extend(&[0, 0])
+    wild_expect(&mut newer, true, &[65, 0, 0, 0], &empty)
+    wild_expect(&mut newer, true, &[65, 0, 1, 2, 65, 66, 0], &empty)
+    wild_reject(&mut older, true, &[69, 1, 0, 0, 2])
+}
+
+#[test]
+fn wild_time_minimum_and_missing_command_argument() {
+    var newer = translate.new(762, 761)
+    var older = translate.new(761, 762)
+    let old: [u8; 11] = [14, 2, 0, 1, 1, 2, 0, 1, 120, 40, 0]
+    let new: [u8; 15] = [16, 2, 0, 1, 1, 2, 0, 1, 120, 40, 0, 0, 0, 0, 0]
+    wild_expect(&mut newer, true, &old, &new)
+    wild_expect(&mut older, true, &new, &old)
+    var fallback: [u8; >..] = [14, 2, 0, 1, 1, 18, 0, 1, 120, 5, 2]
+    wire.put_string(&mut fallback, "minecraft:ask_server")
+    fallback.push(0)
+    wild_expect(&mut older, true, &[16, 2, 0, 1, 1, 2, 0, 1, 120, 47, 0], &fallback)
+    wild_expect(&mut older, true, &[16, 2, 0, 1, 1, 2, 0, 1, 120, 48, 0], &[14, 2, 0, 1, 1, 2, 0, 1, 120, 47, 0])
+    wild_reject(&mut older, true, &[16, 2, 0, 1, 1, 2, 0, 1, 120, 40, 0])
+}
+
+fn wild_spawn_packet(out: &mut [u8; >..], id: u8, entity: u8) {
+    out.extend(&[id, 12])
+    for _i in 0..16 { out.push(0) }
+    out.push(entity)
+    for _i in 0..34 { out.push(0) }
+}
+
+#[test]
+fn wild_horse_metadata_owner_removed_without_shifting_other_types() {
+    var older = translate.new(761, 762)
+    var newer = translate.new(762, 761)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    wild_spawn_packet(&mut old, 0, 41)
+    wild_spawn_packet(&mut new, 1, 49)
+    wild_expect(&mut older, true, &new, &old)
+    wild_expect(&mut newer, true, &old, &new)
+    wild_expect(&mut newer, true, &[78, 12, 18, 13, 0, 19, 1, 3, 255], &[82, 12, 18, 1, 3, 255])
+    wild_expect(&mut older, true, &[82, 12, 18, 1, 3, 255], &[78, 12, 19, 1, 3, 255])
+    wild_expect(&mut newer, true, &[78, 12, 18, 13, 0, 255], &[])
+    wild_expect(&mut older, true, &[108, 12, 1, 3, 255, 255, 255, 255, 15, 7, 0], &[104, 12, 1, 3, 255, 255, 255, 255, 7, 7, 0])
+}

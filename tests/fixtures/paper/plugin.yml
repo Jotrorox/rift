@@ -1,0 +1,8 @@
+name: RiftPermissionProbe
+version: '1'
+api-version: '1.21'
+main: rift.tests.RiftPermissionProbe
+depend: [RiftPerms]
+commands:
+  riftlocalcheck:
+    description: Exercise the permission adapter through Player.hasPermission

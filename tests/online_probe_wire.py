@@ -22,7 +22,7 @@ import manual_online as online
 import minecraft as mc
 from network_wire import NetworkClient, identity, read_string
 import online_plugins
-from operations import eventually
+from operations import wait as eventually
 
 
 def packet(client, packet_id):

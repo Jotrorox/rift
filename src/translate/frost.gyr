@@ -1,0 +1,480 @@
+// 26.3 and 26.4. Use the 26.3 packet numbers internally. 26.4.1 differs
+// from 26.4 in one packet that a client sends.
+use encoding.num
+use fmt.float
+use link.Fault
+use str
+use wire
+
+fn frost_pair(source: i32, to: i32) -> bool {
+    source == 777 && to == 778 || source == 778 && to == 777
+}
+
+fn frost(t: &mut State, source: i32, to: i32, down: bool, phase: u8, sent: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if phase == CONFIG { return frost_config(t, source, to, down, sent, packet, body, out, cuts) }
+    if !down { return frost_input(t, source, to, sent, packet, body, out) }
+    if sent > (if source == 778 { 144 } else { 143 }) { return Err(Fault.Invalid) }
+    var r = reader(body, source, to, out)
+    if source == 778 && sent == 2 {
+        frost_push(t, &mut r)
+        if done(&r) { return Ok(()) } else { return Err(Fault.Invalid) }
+    }
+    let id = if source == 778 && sent > 2 { sent - 1 } else { sent }
+    // The debug path of an entity has another field. No client asks for
+    // it unless its own debug overlays are on.
+    if id == 28 { return Ok(()) }
+    if to == 777 && (id == 79 || id == 135) {
+        // Only the new effect is unrepresentable on the other side.
+        let _ = vint(&mut r)
+        let effect = vint(&mut r)
+        if r.bad || effect < 0 || effect > 40 { return Err(Fault.Invalid) }
+        if effect == 40 { return Ok(()) }
+    }
+    if id == 47 {
+        frost_event(&mut r)
+        return if done(&r) { Ok(()) } else { Err(Fault.Invalid) }
+    }
+    if id == 19 && to == 777 {
+        // The mode button of a jukebox. Its stand-in has no such data.
+        if vint(&mut r) == t.brew && t.brew >= 0 { return Ok(()) }
+        r.at = 0
+    }
+    let target_id = if to == 778 && id >= 2 { id + 1 } else { id }
+    wire.put_varint(out, target_id)
+    match id {
+        1 => frost_spawn(t, &mut r),
+        3 | 7 | 18 | 20 => client_packet(t, &mut r, id, cuts),
+        13 => frost_biome_update(t, &mut r),
+        8 | 86 => sulfur_blocks(t, &mut r, id == 86, cuts),
+        16 => frost_commands(&mut r),
+        17 => {
+            t.brew = -1
+            r.at = r.end
+        }
+        35 => frost_sync(&mut r),
+        36 => frost_explosion(t, &mut r, cuts),
+        37 => {
+            skip(&mut r, 8)
+            let _ = registry_id(&mut r, Registry.BlockState)
+        }
+        46 => sulfur_chunk(t, &mut r),
+        48 => {
+            particle(&mut r)
+            r.at = r.end
+        }
+        50 | 84 => frost_world(t, &mut r, id == 50),
+        53 => client_packet(t, &mut r, 45, cuts),
+        54 | 55 => {
+            let _ = vint(&mut r)
+            if vint(&mut r) > 1 {
+                let start = r.at
+                if to == 778 { replace(&mut r, start, &[0]) } else {
+                    let _ = flag(&mut r)
+                    replace(&mut r, start, &[])
+                }
+            }
+            r.at = r.end
+        }
+        60 => {
+            t.brew = -1
+            let window = vint(&mut r)
+            let start = r.at
+            let kind = vint(&mut r)
+            if kind < 0 || kind >= (if source == 778 { 26 } else { 25 }) { r.bad = true }
+            if to == 778 && kind >= 8 { replace_id(&mut r, start, kind + 1) }
+            if to == 777 && kind == 8 {
+                // Three rows of discs have the slots of a small chest.
+                replace_id(&mut r, start, 2)
+                t.brew = window
+            } else if to == 777 && kind > 8 { replace_id(&mut r, start, kind - 1) }
+            nbt(&mut r)
+        }
+        64 | 75 | 98 | 110 | 118 | 119 | 133 | 136 => client_packet(t, &mut r, match id {
+            64 => 56,
+            75 => 67,
+            98 => 89,
+            110 => 101,
+            118 => 109,
+            119 => 110,
+            133 => 123,
+            _ => 126,
+        }, cuts),
+        78 => {
+            for _i in 0..count(&mut r) {
+                let entity = vint(&mut r)
+                if r.bad { return Err(Fault.Invalid) }
+                untrack(t, entity)
+            }
+        }
+        101 => frost_metadata(t, &mut r),
+        104 => {
+            let _ = vint(&mut r)
+            equipment(&mut r)
+        }
+        132 => frost_transfer(&mut r),
+        137 => frost_tags(t, &mut r),
+        _ => { r.at = r.end }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn frost_input(t: &mut State, source: i32, to: i32, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if id > 68 { return Err(Fault.Invalid) }
+    if id != 18 && id != 57 {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    out.push(id as u8)
+    server_packet(t, &mut r, if id == 18 { 17 } else { 55 })
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+// A server can send its own copies of the cookies with a transfer.
+fn frost_transfer(r: &mut Reader) {
+    let _ = string(r)
+    let _ = vint(r)
+    let start = r.at
+    if r.target == 778 { replace(r, start, &[0]) } else {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            let _ = string(r)
+            if r.bad { return }
+        }
+        replace(r, start, &[])
+    }
+}
+
+fn frost_spawn(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 24)
+    let speed = byte(r)
+    if speed != 0 {
+        skip(r, 5)
+        if speed & 4 != 0 { let _ = vint(r) }
+    }
+    skip(r, 3)
+    if id == 52 { let _ = registry_id(r, Registry.BlockState) } else { let _ = vint(r) }
+    if !done(r) { return }
+    untrack(t, entity)
+    // Zombies show that they freeze. Only their villager has more fields.
+    let villager = id == (if r.source == 778 { 159 } else { 157 })
+    let zombie = r.source == 778 && (id == 39 || id == 57 || id == 69 || id == 156 || id == 160)
+    if (villager || zombie) && !track(t, entity, if villager { 2 } else { 1 }) { r.bad = true }
+}
+
+fn frost_metadata(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let kind = vint(r)
+        if class != 0 && index >= 19 {
+            if r.target == 778 { r.bytes[start] = index + 1 } else if index > 19 { r.bytes[start] = index - 1 }
+        }
+        sulfur_metadata_value(r, kind)
+        if class != 0 && index == 19 && r.target == 777 { replace(r, start, &[]) }
+    }
+}
+
+// 26.4 no longer tells a client the hashed seed.
+fn frost_world(t: &mut State, r: &mut Reader, login: bool) {
+    if login {
+        t.player = int32(r)
+        let _ = flag(r)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        for _i in 0..3 { let _ = vint(r) }
+        for _i in 0..3 { let _ = flag(r) }
+    }
+    let _ = vint(r)
+    let _ = string(r)
+    let seed = r.at
+    if r.source == 777 {
+        skip(r, 8)
+        replace(r, seed, &[])
+    } else { replace(r, seed, &[0, 0, 0, 0, 0, 0, 0, 0]) }
+    let _ = vint(r)
+    let _ = vint(r)
+    let debug = r.at
+    if r.source == 777 {
+        let _ = flag(r)
+        replace(r, debug, &[])
+    } else { replace(r, debug, &[0]) }
+    let _ = flag(r)
+    if flag(r) {
+        let _ = string(r)
+        skip(r, 8)
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    if login {
+        let _ = flag(r)
+        let _ = flag(r)
+    } else { skip(r, 1) }
+    t.brew = -1
+    clear_tracking(t)
+}
+
+// Entities turn their heads with this packet now. The body's yaw is the
+// only direction that an older server sends along.
+fn frost_sync(r: &mut Reader) {
+    let _ = vint(r)
+    let kind = vint(r)
+    if kind == 0 { skip(r, 24) } else if kind == 1 {
+        for _i in 0..count(r, 4096) {
+            skip(r, 24)
+            let _ = vint(r)
+            if r.bad { return }
+        }
+        let start = r.at
+        if r.target == 778 { replace(r, start, &[0]) } else {
+            let _ = flag(r)
+            replace(r, start, &[])
+        }
+    } else { r.bad = true }
+    let yaw = r.at
+    skip(r, 8)
+    if r.bad { return }
+    let head = r.at
+    if r.target == 778 {
+        replace(r, head, &[r.bytes[yaw], r.bytes[yaw + 1], r.bytes[yaw + 2], r.bytes[yaw + 3]])
+    } else {
+        skip(r, 4)
+        replace(r, head, &[])
+    }
+    let _ = flag(r)
+}
+
+const FROST_SILENCE: i32 = 1119
+
+fn frost_silent(r: &mut Reader) -> bool {
+    let start = r.at
+    let sound = vint(r)
+    r.at = start
+    sound == FROST_SILENCE + 1
+}
+
+// Many sounds became optional. Older versions name an empty one instead.
+fn frost_sound(r: &mut Reader) {
+    let start = r.at
+    if r.target == 778 {
+        if frost_silent(r) {
+            let _ = vint(r)
+            replace(r, start, &[0])
+        } else {
+            replace(r, start, &[1])
+            sound_event(r)
+        }
+    } else if flag(r) {
+        replace(r, start, &[])
+        sound_event(r)
+    } else { replace_id(r, start, FROST_SILENCE + 1) }
+}
+
+fn frost_explosion(t: &State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    skip(r, 32)
+    let start = r.at
+    var push: [f64; 3] = [0.0; 3]
+    if r.target == 778 {
+        let pushed = flag(r)
+        if pushed { for i in 0..3 { push[i] = num.from_bits(block_position(r)) } }
+        if r.bad { return }
+        replace(r, start, &[1])
+        particle(r)
+        // The last byte tells whether the sound plays.
+        if r.bytes[r.end - 1] == 0 {
+            let sound = r.at
+            let outer = r.suppress
+            r.suppress = true
+            sound_event(r)
+            r.suppress = outer
+            replace(r, sound, &[0])
+        } else { frost_sound(r) }
+        frost_debris(r)
+        let last = r.at
+        let _ = flag(r)
+        replace(r, last, &[])
+        if !done(r) || !pushed { return }
+        flush_to(r, r.at)
+        cuts.push(r.out.len())
+        r.out.push(2)
+        wire.put_varint(r.out, t.player)
+        frost_put_motion(r.out, &push)
+        return
+    }
+    replace(r, start, &[0])
+    // Nothing breaks off a block of air.
+    let shown = r.at
+    if flag(r) {
+        replace(r, shown, &[])
+        particle(r)
+    } else { replace(r, shown, &[1, 0]) }
+    let heard = r.at < r.end && r.bytes[r.at] == 1
+    frost_sound(r)
+    frost_debris(r)
+    replace(r, r.at, &[if heard { 1 } else { 0 }])
+}
+
+fn frost_debris(r: &mut Reader) {
+    for _i in 0..count(r) {
+        particle(r)
+        skip(r, 8)
+        let _ = vint(r)
+        if r.bad { return }
+    }
+}
+
+// The knockback of an explosion has its own packet, for the player or the
+// vehicle they steer. An older client only takes it from an explosion.
+fn frost_push(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    var push: [f64; 3] = [0.0; 3]
+    let lowest = byte(r) as u64
+    if lowest != 0 {
+        let middle = byte(r) as u64
+        let bits = ((int32(r) as u32 as u64) << 16) | (middle << 8) | lowest
+        var scale = lowest & 3
+        if lowest & 4 != 0 { scale |= (vint(r) as u32 as u64) << 2 }
+        for i in 0..3 {
+            let n = ((bits >> ((i * 15 + 3) as u64)) & 32767).min(32766)
+            push[i] = (n as f64 * 2.0 / 32766.0 - 1.0) * scale as f64
+        }
+    }
+    if !done(r) { return }
+    r.mark = r.at
+    if entity != t.player { return }
+    r.out.push(36)
+    for _i in 0..32 { r.out.push(0) }
+    r.out.push(1)
+    for i in 0..3 {
+        let bits = float.f64_bits(push[i])
+        put_bits(r.out, (bits >> 32) as u32)
+        put_bits(r.out, bits as u32)
+    }
+    r.out.extend(&[1, 0])
+    wire.put_varint(r.out, FROST_SILENCE + 1)
+    r.out.extend(&[0, 0])
+}
+
+fn frost_put_motion(out: &mut [u8; >..], push: &[f64; 3]) {
+    var most: f64 = 0.0
+    for i in 0..3 {
+        let size = if push[i] < 0.0 { -push[i] } else { push[i] }
+        if size > most { most = size }
+    }
+    // Neither infinity nor NaN is a motion.
+    if !(most >= 0.00003051944088384301 && most < 1000000000.0) {
+        out.push(0)
+        return
+    }
+    let whole = most as u64
+    let scale = if most > whole as f64 { whole + 1 } else { whole }
+    var bits = if scale > 3 { (scale & 3) | 4 } else { scale }
+    for i in 0..3 {
+        let n = ((push[i] / scale as f64 * 0.5 + 0.5) * 32766.0 + 0.5) as u64
+        bits |= n << ((i * 15 + 3) as u64)
+    }
+    out.extend(&[bits as u8, (bits >> 8) as u8])
+    put_bits(out, (bits >> 16) as u32)
+    if scale > 3 { wire.put_varint(out, (scale >> 2) as i32) }
+}
+
+// Three events turned into plain sounds. The new ones are the noises of
+// icicles and of zombies that freeze or thaw.
+fn frost_event(r: &mut Reader) {
+    let id = int32(r)
+    let position = block_position(r) as i64
+    let raw = int32(r)
+    let global = flag(r)
+    if !done(r) { return }
+    r.mark = r.at
+    if r.target == 778 && (id == 1002 || id == 1004 || id == 1051) {
+        r.out.push(120)
+        wire.put_varint(r.out, match id { 1002 => 363, 1004 => 466, _ => 1230 })
+        r.out.push(if id == 1004 { 6 } else { 4 })
+        put_bits(r.out, ((position >> 38) * 8 + 4) as u32)
+        put_bits(r.out, (((position << 52) >> 52) * 8 + 4) as u32)
+        put_bits(r.out, (((position << 26) >> 38) * 8 + 4) as u32)
+        put_bits(r.out, if id == 1051 { 0x3f000000 } else { 0x3f800000 })
+        put_bits(r.out, if id == 1051 { 0x3ecccccd } else { 0x3f99999a })
+        put_bits(r.out, 0)
+        put_bits(r.out, 0)
+        return
+    }
+    let block = id == 2001 || id == 2014 || id == 3008
+    let data = if block { remap(r, Registry.BlockState, raw) } else { raw }
+    if block && data < 0 {
+        r.bad = true
+        return
+    }
+    let event = if r.target == 778 || id < 1055 || id > 1058 { id } else if id == 1055 { 1045 } else { 1040 }
+    r.out.push(if r.target == 778 { 48 } else { 47 })
+    put_bits(r.out, event as u32)
+    r.out.extend(&r.bytes[4..12])
+    put_bits(r.out, data as u32)
+    r.out.push(if global { 1 } else { 0 })
+}
+
+// The game rule that an operator's client sets, by number since 26.4.1.
+static FROST_RULES: [&[u8]; 59] = [
+    "advance_time", "advance_weather", "allow_entering_nether_using_portals", "block_drops",
+    "block_explosion_drop_decay", "command_blocks_work", "command_block_output", "drowning_damage",
+    "elytra_movement_check", "ender_pearls_vanish_on_death", "entity_drops", "fall_damage",
+    "fire_damage", "fire_spread_radius_around_player", "forgive_dead_players", "freeze_damage",
+    "global_sound_events", "immediate_respawn", "keep_inventory", "lava_source_conversion",
+    "limited_crafting", "locator_bar", "log_admin_commands", "max_block_modifications",
+    "max_command_forks", "max_command_sequence_length", "max_entity_cramming", "max_minecart_speed",
+    "max_snow_accumulation_height", "mob_drops", "mob_explosion_drop_decay", "mob_griefing",
+    "natural_health_regeneration", "player_movement_check", "players_nether_portal_creative_delay", "players_nether_portal_default_delay",
+    "players_sleeping_percentage", "projectiles_can_break_blocks", "pvp", "raids",
+    "random_tick_speed", "reduced_debug_info", "respawn_radius", "send_command_feedback",
+    "show_advancement_messages", "show_death_messages", "spawner_blocks_work", "spawn_mobs",
+    "spawn_monsters", "spawn_patrols", "spawn_phantoms", "spawn_wandering_traders",
+    "spawn_wardens", "spectators_generate_chunks", "spread_vines", "tnt_explodes",
+    "tnt_explosion_drop_decay", "universal_anger", "water_source_conversion",
+]
+
+fn frost_rules(source: i32, id: i32, packet: &[u8], body: &mut [u8], to: i32, out: &mut [u8; >..]) -> Result<(), Fault> {
+    if id != 58 {
+        out.extend(packet)
+        return Ok(())
+    }
+    out.push(58)
+    var r = reader(body, source, to, out)
+    for _i in 0..count(&mut r, 256) {
+        let start = r.at
+        if source == 779 {
+            let rule = vint(&mut r)
+            if r.bad || rule < 0 || rule >= FROST_RULES.len() as i32 { return Err(Fault.Invalid) }
+            var name: [u8; >..] = []
+            wire.put_varint(&mut name, FROST_RULES[rule as usize].len() as i32 + 10)
+            name.extend("minecraft:")
+            name.extend(FROST_RULES[rule as usize])
+            replace(&mut r, start, &name)
+        } else {
+            let name = string(&mut r)
+            var rule: i32 = -1
+            for i in 0..FROST_RULES.len() {
+                if name.len() == FROST_RULES[i].len() + 10 && str.starts_with(name, "minecraft:") && str.eq(&name[10..name.len()], FROST_RULES[i]) { rule = i as i32 }
+            }
+            if rule < 0 { return Err(Fault.Invalid) }
+            replace_id(&mut r, start, rule)
+        }
+        let _ = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}

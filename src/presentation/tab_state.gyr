@@ -1,0 +1,257 @@
+// Each viewer owns a sparse hash table. The first entry in its list is
+// indexed by 1. Zero is the empty link in both lists and hash buckets.
+use mem
+use players
+use str
+use wire
+
+struct TabIds { info: i32, remove: i32, header: i32 }
+
+fn tab_ids(protocol: i32) -> TabIds {
+    let (info, header): (i32, i32) = match protocol {
+        47 => (0x38, 0x47),
+        107 | 108 | 109 => (0x2d, 0x48),
+        110 | 210 | 315 | 316 => (0x2d, 0x47),
+        335 => (0x2d, 0x49),
+        338 | 340 => (0x2e, 0x4a),
+        393 | 401 | 404 => (0x30, 0x4e),
+        477 | 480 | 485 | 490 | 498 | 735 | 736 => (0x33, 0x53),
+        573 | 575 | 578 => (0x34, 0x54),
+        751 | 753 | 754 => (0x32, 0x53),
+        755 | 756 => (0x36, 0x5e),
+        757 | 758 => (0x36, 0x5f),
+        759 => (0x34, 0x60),
+        760 => (0x37, 0x63),
+        761 => (0x36, 0x61),
+        762 | 763 => (0x3a, 0x65),
+        764 => (0x3c, 0x68),
+        765 => (0x3c, 0x6a),
+        766 | 767 => (0x3e, 0x6d),
+        768 | 769 => (0x40, 0x74),
+        770 | 771 | 772 => (0x3f, 0x73),
+        773 | 774 => (0x44, 0x78),
+        775 | 776 => (0x46, 0x7a),
+        777 => (0x47, 0x7d),
+        778 | 779 => (0x48, 0x7e),
+        _ => (-1, -1),
+    }
+    TabIds { info: info, remove: if protocol >= 761 { info - 1 } else { -1 }, header: header }
+}
+
+const PER_VIEWER: usize = 65536
+struct Record {
+    uuid: [u8; 16],
+    remote: u8,
+    next: u32,
+    collision: u32,
+    bucket: u32,
+    seen: u32,
+    connection: u64,
+    display: u64,
+}
+const EMPTY_RECORD: Record = Record {
+    uuid: [0; 16], remote: 0, next: 0, collision: 0, bucket: 0, seen: 0, connection: 0, display: 0,
+}
+static var RECORDS: Option<mem.Rows<Record>> = None
+static var CYCLE: u32 = 0
+
+struct View { head: u32, free: u32, count: usize, header: u64, owns: bool, custom: u8, split: usize }
+const EMPTY_VIEW: View = View { head: 0, free: 0, count: 0, header: 0, owns: false, custom: 0, split: 0 }
+static var VIEWS: [View; players.MAX] = [EMPTY_VIEW; players.MAX]
+
+fn take_records() -> mem.Rows<Record> {
+    let owned = RECORDS
+    RECORDS = None
+    match owned { Some(rows) => rows, None => mem.rows<Record>() }
+}
+
+fn swap_records(slot: usize, page: &mut mem.Buffer<Record>) -> bool {
+    var rows = take_records()
+    let ok = exchange(&mut rows, slot, page)
+    RECORDS = Some(rows)
+    ok
+}
+
+// Every cell hosts an independent hash bucket, including free cells.
+// Rebuild the bucket links only when the power-of-two table doubles.
+fn grow_table(slot: usize, page: &mut mem.Buffer<Record>) -> bool {
+    let n = mem.len(page)
+    let extra = if n == 0 { 8 } else { n }
+    if n >= PER_VIEWER || mem.try_reserve(page, extra).is_err() { return false }
+    for i in 0..extra {
+        mem.try_push(page, Record { next: if i + 1 == extra { 0 } else { (n + i + 2) as u32 }, ..EMPTY_RECORD }).unwrap()
+    }
+    let table = mem.values_mut(page)
+    for i in 0..n { table[i].bucket = 0 }
+    var id = VIEWS[slot].head
+    while id != 0 {
+        let i = id as usize - 1
+        let key = table[i].uuid
+        let b = str.hash(&key) as usize & (table.len() - 1)
+        table[i].collision = table[b].bucket
+        table[b].bucket = id
+        id = table[i].next
+    }
+    VIEWS[slot].free = n as u32 + 1
+    true
+}
+
+fn find_record(slot: usize, page: &mut mem.Buffer<Record>, uuid: &[u8], create: bool) -> u32 {
+    let hash = str.hash(uuid) as usize
+    let records = mem.values(page)
+    if records.len() > 0 {
+        var id = records[hash & (records.len() - 1)].bucket
+        while id != 0 {
+            let item = records[id as usize - 1]
+            if equal(&item.uuid, uuid) { return id }
+            id = item.collision
+        }
+    }
+    if !create || VIEWS[slot].free == 0 && !grow_table(slot, page) { return 0 }
+    let table = mem.values_mut(page)
+    let b = hash & (table.len() - 1)
+    let id = VIEWS[slot].free
+    let i = id as usize - 1
+    VIEWS[slot].free = table[i].next
+    var e = Record { bucket: table[i].bucket, collision: table[b].bucket, next: VIEWS[slot].head, ..EMPTY_RECORD }
+    for j in 0..16 { e.uuid[j] = uuid[j] }
+    table[i] = e
+    table[b].bucket = id
+    VIEWS[slot].head = id
+    VIEWS[slot].count += 1
+    id
+}
+
+fn forget(slot: usize, page: &mut mem.Buffer<Record>, id: u32, prev: u32) {
+    let table = mem.values_mut(page)
+    let i = id as usize - 1
+    let e = table[i]
+    let b = str.hash(&e.uuid) as usize & (table.len() - 1)
+    if table[b].bucket == id { table[b].bucket = e.collision } else {
+        var before = table[b].bucket
+        while before != 0 {
+            let r = &mut table[before as usize - 1]
+            if r.collision == id {
+                r.collision = e.collision
+                break
+            }
+            before = r.collision
+        }
+    }
+    if prev == 0 { VIEWS[slot].head = e.next } else { table[prev as usize - 1].next = e.next }
+    VIEWS[slot].count -= 1
+    table[i].next = VIEWS[slot].free
+    VIEWS[slot].free = id
+}
+
+fn drop_records(slot: usize) {
+    var rows = take_records()
+    if slot < mem.count(&rows) {
+        var page = mem.empty<Record>()
+        mem.swap_row(&mut rows, slot, &mut page)
+        let _ = mem.release(page)
+    }
+    RECORDS = Some(rows)
+    VIEWS[slot].head = 0
+    VIEWS[slot].free = 0
+    VIEWS[slot].count = 0
+    VIEWS[slot].header = 0
+    VIEWS[slot].owns = false
+}
+
+fn read_bool(packet: &[u8], r: &mut wire.Reader) -> bool {
+    let v = wire.u8_(packet, r)
+    if v > 1 { r.bad = true }
+    v != 0
+}
+
+fn skip_profile(packet: &[u8], r: &mut wire.Reader) {
+    let _ = wire.string(packet, r, 16)
+    let n = wire.varint(packet, r)
+    if n < 0 || n as usize > wire.left(packet, r) / 3 { r.bad = true; return }
+    for _i in 0..n as usize {
+        let _ = wire.string(packet, r, 32767)
+        let _ = wire.string(packet, r, 32767)
+        if read_bool(packet, r) { let _ = wire.string(packet, r, 32767) }
+        if r.bad { return }
+    }
+}
+
+fn skip_key(packet: &[u8], r: &mut wire.Reader, session: bool) {
+    if !read_bool(packet, r) { return }
+    let _ = wire.take(packet, r, if session { 24 } else { 8 })
+    let _ = wire.string(packet, r, packet.len())
+    let _ = wire.string(packet, r, packet.len())
+}
+
+fn skip_display(packet: &[u8], r: &mut wire.Reader, nbt: bool) {
+    if !read_bool(packet, r) { return }
+    if nbt { skip_tag(packet, r) } else { let _ = wire.string(packet, r, 262144) }
+}
+
+// Record UUID offsets only after checking the whole packet. A backend can
+// supply an unfamiliar player-list layout; leave those bytes to the client.
+fn observe(slot: usize, protocol: i32, packet: &[u8], r: &mut wire.Reader, remove: bool) {
+    let modern = protocol >= 761
+    var action: i32 = 0
+    if !remove { action = if modern { wire.u8_(packet, r) as i32 } else { wire.varint(packet, r) } }
+    let gone = remove || !modern && action == 4
+    let added = !remove && (if modern { action & 1 != 0 } else { action == 0 })
+    if !gone && !added && !(if modern { action & 96 != 0 } else { action == 3 }) { return }
+    let count = wire.varint(packet, r)
+    if r.bad || count <= 0 || count as usize > PER_VIEWER || count as usize > wire.left(packet, r) / 16 { return }
+    var entries: [usize; >..] = []
+    for _i in 0..count as usize {
+        entries.push(r.at)
+        let _ = wire.take(packet, r, 16)
+        if !gone {
+            if added { skip_profile(packet, r) }
+            if modern {
+                if action & 2 != 0 { skip_key(packet, r, true) }
+                if action & 4 != 0 { let _ = wire.varint(packet, r) }
+                if action & 8 != 0 { let _ = read_bool(packet, r) }
+                if action & 16 != 0 { let _ = wire.varint(packet, r) }
+                if action & 32 != 0 { skip_display(packet, r, protocol >= 765) }
+                if action & 64 != 0 { let _ = wire.varint(packet, r) }
+                if action & 128 != 0 { let _ = read_bool(packet, r) }
+            } else {
+                if added {
+                    let _ = wire.varint(packet, r)
+                    let _ = wire.varint(packet, r)
+                }
+                skip_display(packet, r, false)
+                if added && protocol >= 759 { skip_key(packet, r, false) }
+            }
+        }
+        if r.bad { return }
+    }
+    if wire.left(packet, r) != 0 { return }
+    var page = mem.empty<Record>()
+    if !swap_records(slot, &mut page) { let _ = mem.release(page); return }
+    for pos in entries {
+        let id = find_record(slot, &mut page, &packet[pos..pos + 16], added)
+        if id == 0 { continue }
+        let e = &mut mem.values_mut(&mut page)[id as usize - 1]
+        if gone {
+            // Mark removals and unlink them together in one pass below.
+            e.seen = 0xffffffff
+        } else {
+            e.display = 0
+            if added { e.remote = 0 }
+        }
+    }
+    if gone {
+        var id = VIEWS[slot].head
+        var prev: u32 = 0
+        while id != 0 {
+            let e = &mem.values(&page)[id as usize - 1]
+            let next = e.next
+            if e.seen == 0xffffffff { forget(slot, &mut page, id, prev) } else { prev = id }
+            id = next
+        }
+    }
+    let _ = swap_records(slot, &mut page)
+    let _ = mem.release(page)
+    let cfg = &CONFIGS[CURRENT]
+    if cfg.tabs.network || cfg.tabs.group || cfg.tabs.all { players.wake(slot) }
+}

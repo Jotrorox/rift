@@ -1,0 +1,98 @@
+use os.clock
+use str.utf8
+use wire
+
+fn wild_units(r: &mut Reader, text: &[u8]) -> usize {
+    var units: usize = 0
+    var i: usize = 0
+    while i < text.len() {
+        let (cp, width) = match utf8.decode(&text[i..text.len()]) {
+            Some(x) => x,
+            None => {
+                r.bad = true
+                return 0
+            }
+        }
+        units += if cp >= 65536 { 2 } else { 1 }
+        i += width
+    }
+    units
+}
+
+fn wild_last_seen(r: &mut Reader, rejected: bool) {
+    for _i in 0..count(r, 5) {
+        skip(r, 16)
+        wild_blob(r)
+        if r.bad { return }
+    }
+    if rejected && flag(r) {
+        skip(r, 16)
+        wild_blob(r)
+    }
+}
+
+fn wild_signature_data(r: &mut Reader, command: bool) {
+    if command {
+        for _i in 0..count(r, 8) {
+            let _ = string(r, 16)
+            if r.source >= 761 { skip(r, 256) } else { wild_blob(r) }
+            if r.bad { return }
+        }
+    } else if r.source < 761 { wild_blob(r) } else if flag(r) { skip(r, 256) }
+    if r.source >= 761 {
+        if vint(r) < 0 { r.bad = true }
+        skip(r, 3)
+    } else {
+        let _ = flag(r)
+        if r.source == 760 { wild_last_seen(r, true) }
+    }
+}
+
+// These formats sign different data. Do not copy a signature onto a new
+// message or claim that a receiving client acknowledged its contents.
+fn wild_sent(t: &mut State, r: &mut Reader, kind: i32) {
+    let line = string(r, 256)
+    let slash = line.len() > 0 && line[0] == b'/'
+    let command = kind == 4 || r.source == 758 && slash
+    let text = if r.source == 758 && command { &line[1..line.len()] } else { line }
+    let units = wild_units(r, line)
+    if units > 256 {
+        r.bad = true
+        return
+    }
+    let stamp = r.at
+    if r.source >= 759 {
+        skip(r, 16)
+        wild_signature_data(r, command)
+    }
+    if !done(r) { return }
+    r.mark = r.at
+    if r.target == 758 {
+        // The slash consumes a UTF-16 code unit. Never truncate a command
+        // or turn chat text into a command on a legacy backend.
+        if command && units == 256 || !command && slash { return }
+        wire.put_varint(r.out, wild_packet(758, false, 5))
+        wire.put_varint(r.out, text.len() as i32 + (if command { 1 } else { 0 }))
+        if command { r.out.push(b'/') }
+        r.out.extend(text)
+        return
+    }
+    wire.put_varint(r.out, wild_packet(r.target, false, if command { 4 } else { 5 }))
+    wire.put_string(r.out, text)
+    if r.source == 758 {
+        let now = t.pending[15].max((clock.realtime_ns() / 1000000) as i64)
+        t.pending[15] = now
+        put_bits(r.out, (now >> 32) as u32)
+        put_bits(r.out, now as u32)
+        r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0])
+    } else { r.out.extend(&r.bytes[stamp..stamp + 16]) }
+    r.out.push(0) // Empty argument list or no signature.
+    if r.target == 761 {
+        wire.put_varint(r.out, t.serial)
+        t.serial = 0
+        r.out.extend(&[0, 0, 0])
+    } else {
+        r.out.push(0)
+        if r.target == 760 { r.out.extend(&[0, 0]) }
+    }
+}

@@ -1,0 +1,367 @@
+// Seed routes and founding roles are immutable. Later additions and voting
+// rights come from the committed Raft log.
+use bus
+use bytes
+use config
+use crypto.hkdf
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use os.env
+use os.file
+use permissions
+use quic
+use raft
+use raft.disk
+use str
+
+// A unit pinned to a witness must never start serving players after an
+// operator installs the wrong configuration. Check before committing it.
+pub enum LaunchRole { Automatic, Peer, Witness }
+pub static var REQUIRED_ROLE: LaunchRole = LaunchRole.Automatic
+
+struct Peer { name: [u8; ..64], address: [u8; ..255], id: usize }
+struct Settings {
+    services: ServicePlan, configuration: bool,
+    anchor: NetworkLimits,
+    max_players: usize, timeout: u64, grace: u64, full_grace: bool, partition_message: [u8; ..1024],
+    public_address: [u8; ..263],
+    portable: [u8; 32],
+    founders: usize, voters: raft.Members, witnesses: raft.Members, omitted: raft.Members,
+    name: [u8; ..64], group: [u8; ..64], listen: [u8; ..255],
+    certificate: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048],
+    token: [u8; ..1024], identity: [u8; 32], members: [Peer; ..bus.PEERS],
+    store: [u8; ..2048], bootstrap: bool, id: usize, group_id: u64,
+    permissions: bool, queues: bool, claims: bool, baseline: [u8; 32],
+    modern_identity: [u8; 32],
+}
+const DEFAULT: Settings = Settings {
+    services: NO_SERVICES, configuration: false,
+    anchor: DEFAULT_LIMITS,
+    max_players: 0, timeout: 10000000, grace: 60000000, full_grace: false, partition_message: [], public_address: [],
+    portable: [0; 32],
+    founders: 0, voters: raft.EMPTY_MEMBERS, witnesses: raft.EMPTY_MEMBERS, omitted: raft.EMPTY_MEMBERS,
+    name: [], group: [], listen: [], certificate: [], key: [], ca: [], token: [], identity: [0; 32], members: [],
+    store: [], bootstrap: false, id: 0, group_id: 0, permissions: false, queues: false, claims: false, baseline: [0; 32],
+    modern_identity: [0; 32],
+}
+static var LIVE: Settings = DEFAULT
+static var ORIGINAL: Settings = DEFAULT
+static var NEXT: Settings = DEFAULT
+static var INITIALIZED: bool = false
+
+fn bad(what: &[u8]) -> bool {
+    fmt.eprintln("rift: error: cluster: {}", what)
+    false
+}
+
+fn member(name: &[u8]) -> Option<usize> {
+    // Replacement leaves a tombstone with the old slot number. Look
+    // up the newest occupant, never an older disk with the same name.
+    if equal_bytes(name, &LIVE.name) { return None }
+    var i = LIVE.members.len()
+    while i != 0 {
+        i -= 1
+        if equal_bytes(name, &LIVE.members[i].name) { return Some(i) }
+    }
+    None
+}
+
+fn read_peers(m: &mut lua.VM, table: HostValue) -> Result<bool, lua.Error> {
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, table, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        // A joining member may know a retired slot by name only. The
+        // committed roster has to confirm each omission before startup.
+        let omitted = match value { HostValue.Bool(false) => true, _ => false }
+        let address: &[u8] = if omitted { "" } else { lua.value_bytes(m, value)? }
+        if !bus.valid_name(name) || equal_bytes(name, &NEXT.name) || NEXT.members.len() == bus.PEERS ||
+            address.len() > 255 || str.find(address, 0).is_some() {
+            return Ok(bad("peers must map at most 254 other peer names to addresses"))
+        }
+        if !omitted {
+            let addr = match config.address(address) { Some(a) => a, None => return Ok(bad("cannot resolve a peer address")) }
+            if addr.port == 0 || equal_bytes(address, &NEXT.listen) { return Ok(bad("peer addresses must be distinct and have a nonzero port")) }
+            for i in 0..NEXT.members.len() {
+                if equal_bytes(address, &NEXT.members[i].address) { return Ok(bad("duplicate peer address")) }
+            }
+        }
+        var p = Peer { name: [], address: [], id: 0 }
+        p.name.extend(name)
+        p.address.extend(address)
+        var j = NEXT.members.len()
+        NEXT.members.push(p)
+        while j > 0 && str.less(name, &NEXT.members[j - 1].name) {
+            NEXT.members[j] = NEXT.members[j - 1]
+            j -= 1
+        }
+        NEXT.members[j] = p
+    }
+    Ok(true)
+}
+
+fn roster() {
+    var buf: [u8; >..] = []
+    bus.put_string(&mut buf, &NEXT.group)
+    buf.extend("membership-v4")
+    buf.push(SLOTS as u8)
+    buf.push(NEXT.founders as u8)
+    buf.extend(&raft.encode_members(NEXT.voters))
+    buf.extend(&raft.encode_members(raft.intersect(NEXT.witnesses, raft.prefix(NEXT.founders))))
+    for id in 1..NEXT.founders + 1 {
+        if id == NEXT.id {
+            bus.put_string(&mut buf, &NEXT.name)
+        } else {
+            let i = if id < NEXT.id { id - 1 } else { id - 2 }
+            bus.put_string(&mut buf, &NEXT.members[i].name)
+        }
+    }
+    // Bind disk and peer identities to the shared state-machine inputs.
+    let start = buf.len()
+    bus.stream_settings(&mut buf)
+    if NEXT.configuration { buf.extend("configuration-v2") }
+    buf.push(if NEXT.permissions { 1 } else { 0 })
+    // The mutable permission policy travels in its own committed image.
+    NEXT.portable = sha256.digest_of(&buf[start..buf.len()])
+    // Keep the original three numbers in the *disk* digest. Existing
+    // stores and private launch copies retain their exact identities.
+    let limits_at = buf.len()
+    put_number(&mut buf, NEXT.anchor.maximum as u64)
+    put_number(&mut buf, NEXT.anchor.timeout)
+    put_number(&mut buf, NEXT.anchor.grace)
+    buf.push(if NEXT.claims { 1 } else { 0 })
+    buf.push(if NEXT.queues { 1 } else { 0 })
+    let queue_at = buf.len()
+    if NEXT.queues { buf.extend(&NEXT_ANCHOR) }
+    let queue_end = buf.len()
+    // A joining disk must never reopen under a different local name in
+    // the same numeric slot, even before its first snapshot has arrived.
+    var disk_id: [u8; >..] = []
+    disk_id.extend(&buf)
+    bus.put_string(&mut disk_id, &NEXT.name)
+    disk_id.extend(&raft.encode_members(NEXT.witnesses))
+    NEXT.group_id = bytes.get_u64be(&sha256.digest_of(&disk_id), 0).max(1)
+    if NEXT.store.len() != 0 {
+        // The wire identity still covers claims, queues and every other
+        // schema input. Separate peers that cannot replay limits entries.
+        for i in 0..24 { buf[limits_at + i] = 0 }
+        buf.extend("network-limits-v1")
+    }
+    buf.push(if NEXT.store.len() != 0 { 1 } else { 0 })
+    buf.push(if config.ONLINE { 1 } else { 0 })
+    bus.put_string(&mut buf, &config.SECRET)
+    NEXT.identity = sha256.digest_of(&buf)
+    // An upgraded learner uses the same proof even if its first Lua
+    // file already reflects later, committed queue edits.
+    if NEXT.queues {
+        var proof = sha256.new()
+        sha256.update(&mut proof, &buf[0..queue_at])
+        sha256.update(&mut proof, "queue-layout-v1")
+        sha256.update(&mut proof, &buf[queue_end..buf.len()])
+        NEXT.modern_identity = sha256.finish(&mut proof)
+    }
+}
+
+fn admission_settings(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    match lua.get_field(m, t, "max_players")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 1 || n > 100000000 { return Ok(bad("max_players must be between 1 and 100000000")) }
+            NEXT.max_players = n as usize
+            NEXT.claims = true
+        }
+        _ => return Ok(bad("max_players must be an integer")),
+    }
+    match lua.get_field(m, t, "peer_timeout_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 2000 || n > 3600000 { return Ok(bad("peer_timeout_ms must be between 2000 and 3600000")) }
+            NEXT.timeout = n as u64 * 1000
+        }
+        _ => return Ok(bad("peer_timeout_ms must be an integer")),
+    }
+    match lua.get_field(m, t, "partition_grace_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(n) => {
+            if n < 0 || n > 86400000 { return Ok(bad("partition_grace_ms must be between 0 and 86400000")) }
+            NEXT.grace = n as u64 * 1000
+            // Omitting the option keeps the historical disconnect and
+            // failover intervals. Only an explicit value can extend them.
+            NEXT.full_grace = NEXT.grace > NEXT.timeout / 4
+        }
+        _ => return Ok(bad("partition_grace_ms must be an integer")),
+    }
+    if !bus.setting(m, t, "partition_message", &mut NEXT.partition_message, true)? ||
+        (NEXT.partition_message.len() > 0 && str.trim(&NEXT.partition_message).len() == 0) {
+        return Ok(bad("partition_message must be 1 to 1024 bytes of text"))
+    }
+    if !bus.setting(m, t, "public_address", &mut NEXT.public_address, true)? ||
+        (NEXT.public_address.len() > 0 && transfer_address(&NEXT.public_address).is_none()) {
+        return Ok(bad("public_address must be a public Minecraft HOST:PORT"))
+    }
+    Ok(true)
+}
+
+fn read(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 23] = [
+        "max_players", "peer_timeout_ms", "partition_grace_ms", "partition_message", "public_address",
+        "configuration",
+        "peer", "group", "listen", "certificate", "private_key", "ca", "peers", "token_env", "storage_path", "bootstrap", "permissions", "queues", "claims", "services", "join", "learners", "witnesses",
+    ]
+    if !bus.fields(m, t, &allowed, "cluster")? { return Ok(false) }
+    if !bus.setting(m, t, "peer", &mut NEXT.name, false)? || !bus.valid_name(&NEXT.name) ||
+        !bus.setting(m, t, "group", &mut NEXT.group, true)? || !bus.setting(m, t, "listen", &mut NEXT.listen, false)? {
+        return Ok(bad("invalid peer, group or listen setting"))
+    }
+    if NEXT.group.len() == 0 { NEXT.group.extend("rift") }
+    if !bus.valid_name(&NEXT.group) { return Ok(bad("invalid group name")) }
+    let addr = match config.address(&NEXT.listen) { Some(a) => a, None => return Ok(bad("listen must be HOST:PORT")) }
+    if addr.port == 0 { return Ok(bad("listen must select a nonzero port")) }
+    if !bus.path(m, t, "certificate", &mut NEXT.certificate)? || !bus.path(m, t, "private_key", &mut NEXT.key)? ||
+        !bus.path(m, t, "ca", &mut NEXT.ca)? || quic.check_identity(&NEXT.certificate, &NEXT.key, &NEXT.ca).is_err() {
+        return Ok(bad("cannot load certificate, matching private_key and CA"))
+    }
+    var variable: [u8; ..255] = []
+    if !bus.setting(m, t, "token_env", &mut variable, true)? { return Ok(bad("invalid token_env")) }
+    if variable.len() == 0 { variable.extend("RIFT_CLUSTER_TOKEN") }
+    var token: [u8; 1025] = [0; 1025]
+    let n = config.credential(&variable, &mut token).unwrap_or(0)
+    if n < 16 || n > 1024 { return Ok(bad("the cluster token must contain 16 to 1024 bytes")) }
+    for b in &token[0..n] { if b < 32 || b == 127 { return Ok(bad("control character in cluster token")) } }
+    NEXT.token.extend(&token[0..n])
+    if !read_peers(m, lua.get_field(m, t, "peers")?)? { return Ok(false) }
+    let storage = lua.get_field(m, t, "storage_path")?
+    if let HostValue.Nil = storage {} else {
+        if !disk.SUPPORTED { return Ok(bad("Raft storage is unavailable on this platform")) }
+        if !bus.path(m, t, "storage_path", &mut NEXT.store)? || (!file.is_dir(&NEXT.store) && !(RESTORING && missing(&NEXT.store))) {
+            return Ok(bad("storage_path must be an existing private directory"))
+        }
+    }
+    match lua.get_field(m, t, "bootstrap")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.bootstrap = b }
+        _ => return Ok(bad("bootstrap must be a boolean")),
+    }
+    match lua.get_field(m, t, "permissions")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.permissions = b }
+        _ => return Ok(bad("permissions must be a boolean")),
+    }
+    match lua.get_field(m, t, "queues")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.queues = b }
+        _ => return Ok(bad("queues must be a boolean")),
+    }
+    match lua.get_field(m, t, "claims")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.claims = b }
+        _ => return Ok(bad("claims must be a boolean")),
+    }
+    if !admission_settings(m, t)? { return Ok(false) }
+    if (NEXT.bootstrap || NEXT.permissions || NEXT.queues || NEXT.claims) && NEXT.store.len() == 0 {
+        return Ok(bad("bootstrap, replicated permissions, queues and claims require storage_path"))
+    }
+    match lua.get_field(m, t, "configuration")? {
+        HostValue.Nil => {}
+        HostValue.Bool(b) => { NEXT.configuration = b }
+        _ => return Ok(bad("configuration must be a boolean")),
+    }
+    if NEXT.configuration && NEXT.store.len() == 0 { return Ok(bad("distributed configuration requires storage_path")) }
+    var peer: [u8; 65] = [0; 65]
+    if let Some(n) = env.get("RIFT_PEER", &mut peer) {
+        if n > 64 || !equal_bytes(&peer[0..n], &NEXT.name) { return Ok(bad("RIFT_PEER must match cluster.peer")) }
+    }
+    if NEXT.permissions && !permissions.replicated_config(&mut NEXT.baseline) {
+        return Ok(bad("incompatible replicated permission configuration"))
+    }
+    if !founders(m, t)? || !read_limits_anchor() || !read_queue_anchor() { return Ok(false) }
+    roster()
+    Ok(true)
+}
+
+fn same(a: &Settings, b: &Settings) -> bool {
+    if a.group_id != b.group_id { return false }
+    if a.services.wait_ms != b.services.wait_ms { return false }
+    for i in 0..GAMES {
+        if a.services.roles[i] != b.services.roles[i] || !raft.equal(a.services.controllers[i], b.services.controllers[i]) { return false }
+    }
+    if !equal_bytes(&a.public_address, &b.public_address) || !equal_bytes(&a.partition_message, &b.partition_message) { return false }
+    if !equal_bytes(&a.name, &b.name) || !equal_bytes(&a.listen, &b.listen) || !equal_bytes(&a.certificate, &b.certificate) ||
+        !equal_bytes(&a.key, &b.key) || !equal_bytes(&a.ca, &b.ca) || !equal_bytes(&a.store, &b.store) ||
+        !hkdf.ct_eq(&a.identity, &b.identity) || !hkdf.ct_eq(&a.token, &b.token) ||
+        a.members.len() != b.members.len() || a.id != b.id || !raft.equal(a.witnesses, b.witnesses) ||
+        !raft.equal(a.omitted, b.omitted) { return false }
+    for i in 0..b.members.len() {
+        if !equal_bytes(&a.members[i].name, &b.members[i].name) ||
+            (b.members[i].address.len() != 0 && !equal_bytes(&a.members[i].address, &b.members[i].address)) { return false }
+    }
+    true
+}
+
+pub fn configure(m: &mut lua.VM, t: HostValue, registrations: [u8; 32]) -> Result<bool, lua.Error> {
+    NEXT = DEFAULT
+    match lua.get_field(m, t, "cluster")? {
+        HostValue.Nil => {}
+        HostValue.Bool(false) => {}
+        v => if !read(m, v)? { return Ok(false) },
+    }
+    if !read_nodes(m, t)? { return Ok(false) }
+    if REQUIRED_ROLE == LaunchRole.Witness && !check_witness() {
+        return Ok(bad("rift witness requires this peer to be a configured witness"))
+    }
+    if REQUIRED_ROLE == LaunchRole.Peer && (NEXT.listen.len() == 0 || check_witness()) {
+        return Ok(bad("rift peer requires a serving cluster peer"))
+    }
+    for i in 0..config.NBACKENDS {
+        if bus.candidate_delegated(i) && (NEXT.services.roles[i] == 0 || NEXT.services.roles[i] == EXPORT) {
+            return Ok(bad("messaging.delegated requires a matching service owner"))
+        }
+        if bus.candidate_delegated(i) && NEXT.services.roles[i] as usize > bus.PEERS {
+            return Ok(bad("messaging.delegated requires a cluster peer as owner"))
+        }
+    }
+    if bus.candidate_streams() && NEXT.store.len() == 0 { return Ok(bad("replicated_streams requires cluster.storage_path")) }
+    if !startup_mode() { return Ok(false) }
+    if NEXT.configuration && !evaluate_shared(m, t, registrations)? { return Ok(false) }
+    if INITIALIZED && (!same(&ORIGINAL, &NEXT) || !same_nodes()) {
+        // A rolling restart can replace transport and host settings.
+        // Never authorize a peer to reopen a different Raft disk or to
+        // change its identity, voting founders or state-machine schema.
+        if ORIGINAL.group_id != NEXT.group_id || ORIGINAL.id != NEXT.id ||
+            !equal_bytes(&ORIGINAL.store, &NEXT.store) || !equal_bytes(&ORIGINAL.name, &NEXT.name) ||
+            !raft.equal(ORIGINAL.voters, NEXT.voters) || !raft.equal(ORIGINAL.witnesses, NEXT.witnesses) {
+            return Ok(bad("cannot deploy a different cluster identity, storage path or replicated schema"))
+        }
+        // A rolling restart has to leave a route between the restarted
+        // member and the old quorum. The proof covers online identities,
+        // the forwarding secret and the cluster token.
+        if LIVE.members.len() != 0 && (!hkdf.ct_eq(&ORIGINAL.identity, &NEXT.identity) ||
+            !hkdf.ct_eq(&ORIGINAL.token, &NEXT.token)) {
+            return Ok(bad("cannot rotate the cluster membership proof during a rolling restart"))
+        }
+        if !config.require_restart(config.RESTART_CLUSTER) { return Ok(bad("changing cluster settings requires a restart")) }
+    }
+    Ok(true)
+}
+
+pub fn commit() {
+    REQUESTED_LIMITS = network_limits(&NEXT)
+    if INITIALIZED { commit_queues(); publish_node_routes() }
+    if !INITIALIZED {
+        ORIGINAL = NEXT
+        NODES = NEXT_NODES
+        LIVE = NEXT
+        commit_queues()
+        // Historical commands before the first explicit limits entry
+        // must replay against the policy that created this disk.
+        use_limits(LIVE.anchor)
+        initial_membership()
+        if !is_witness() { start_services() }
+        INITIALIZED = true
+    }
+    // policy.commit() publishes local configuration before this hook. A
+    // callback reload must not silently undo committed shared controls.
+    for i in 0..IMAGE.entries.len() { restore_control(&IMAGE.entries[i].key, &IMAGE.entries[i].value) }
+}

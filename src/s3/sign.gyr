@@ -1,0 +1,125 @@
+// The same URI bytes are used for signing and transmission. All endpoint
+// components come from configuration, never from a redirect or a response.
+use config
+use crypto.hkdf
+use crypto.sha256
+use encoding.hex
+use encoding.url
+use fmt
+use http
+use os.clock
+use outbound
+use time
+
+pub struct Bucket {
+    pub endpoint: outbound.Url,
+    pub ca: [u8; ..outbound.CA_BYTES],
+    pub name: [u8; ..63],
+    pub prefix: [u8; ..512],
+    pub region: [u8; ..64],
+    pub path_style: bool,
+    pub access: [u8; ..128],
+    pub secret: [u8; ..1024],
+    pub token: [u8; ..4096],
+    pub timeout_ms: usize,
+}
+
+pub const NONE: Bucket = Bucket {
+    endpoint: outbound.EMPTY_URL, ca: [], name: [], prefix: [], region: [], path_style: true,
+    access: [], secret: [], token: [], timeout_ms: 0,
+}
+
+pub fn same(a: &Bucket, b: &Bucket) -> bool {
+    a.endpoint.secure == b.endpoint.secure && config.equal(&a.endpoint.authority, &b.endpoint.authority) &&
+        config.equal(&a.ca, &b.ca) &&
+        config.equal(&a.name, &b.name) && config.equal(&a.prefix, &b.prefix) &&
+        config.equal(&a.region, &b.region) && a.path_style == b.path_style &&
+        hkdf.ct_eq(&a.access, &b.access) && hkdf.ct_eq(&a.secret, &b.secret) &&
+        hkdf.ct_eq(&a.token, &b.token) && a.timeout_ms == b.timeout_ms
+}
+
+const URI: usize = 20480
+const HEAD: usize = 8192
+
+fn escaped(out: &mut [u8; ..URI], s: &[u8], path: bool) {
+    let digits: &[u8] = "0123456789ABCDEF"
+    for c in s {
+        if url.is_unreserved(c) || (path && c == b'/') { out.push(c) } else {
+            out.push(b'%')
+            out.push(digits[(c >> 4) as usize])
+            out.push(digits[(c & 15) as usize])
+        }
+    }
+}
+
+fn digest_text(digest: &[u8]) -> [u8; 64] {
+    var text: [u8; 64] = [0; 64]
+    let _ = hex.encode(digest, &mut text)
+    text
+}
+
+fn timestamp() -> [u8; ..16] {
+    var text: [u8; 35] = [0; 35]
+    let n = time.format_unix_rfc3339((clock.realtime_ns() / 1000000000) as i64, &mut text).unwrap_or(0)
+    var result: [u8; ..16] = []
+    if n == 20 {
+        for c in text[0..n] { if c != b'-' && c != b':' { result.push(c) } }
+    }
+    result
+}
+
+fn sign(bucket: &Bucket, method: http.Method, key: &[u8], query: &[u8], digest: &[u8],
+    target: &mut [u8; ..URI], headers: &mut [u8; ..HEAD]) -> bool {
+    let stamp = timestamp()
+    if stamp.len() != 16 { return false }
+    let day = &stamp[0..8]
+    let host = &bucket.endpoint.authority
+    let body = digest_text(digest)
+    target.push(b'/')
+    if bucket.path_style {
+        target.extend(&bucket.name)
+        target.push(b'/')
+    }
+    escaped(target, key, true)
+    var fields: [u8; ..128] = []
+    fields.extend("host;x-amz-content-sha256;x-amz-date")
+    if bucket.token.len() > 0 { fields.extend(";x-amz-security-token") }
+    var canonical = sha256.new()
+    sha256.update(&mut canonical, http.method_name(method))
+    sha256.update(&mut canonical, "\n")
+    sha256.update(&mut canonical, target)
+    sha256.update(&mut canonical, "\n")
+    sha256.update(&mut canonical, query)
+    let main = fmt.text(n = 512, "\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n", host, &body, &stamp)
+    sha256.update(&mut canonical, main.bytes())
+    if bucket.token.len() > 0 {
+        sha256.update(&mut canonical, "x-amz-security-token:")
+        sha256.update(&mut canonical, &bucket.token)
+        sha256.update(&mut canonical, "\n")
+    }
+    sha256.update(&mut canonical, "\n")
+    sha256.update(&mut canonical, &fields)
+    sha256.update(&mut canonical, "\n")
+    sha256.update(&mut canonical, &body)
+    let scope = fmt.text(n = 128, "{}/{}/s3/aws4_request", day, &bucket.region)
+    let message = fmt.text(n = 256, "AWS4-HMAC-SHA256\n{}\n{}\n{}", &stamp, scope.bytes(), &digest_text(&sha256.finish(&mut canonical)))
+    var key0: [u8; ..1028] = []
+    key0.extend("AWS4")
+    key0.extend(&bucket.secret)
+    let date_key = hkdf.hmac_sha256(&key0, day)
+    let regional = hkdf.hmac_sha256(&date_key, &bucket.region)
+    let service = hkdf.hmac_sha256(&regional, "s3")
+    let signing = hkdf.hmac_sha256(&service, "aws4_request")
+    let signature = digest_text(&hkdf.hmac_sha256(&signing, message.bytes()))
+    if query.len() > 0 { target.push(b'?'); target.extend(query) }
+    headers.extend(fmt.text(n = 200, "x-amz-content-sha256: {}\r\nx-amz-date: {}\r\n", &body, &stamp).bytes())
+    if bucket.token.len() > 0 {
+        headers.extend("x-amz-security-token: ")
+        headers.extend(&bucket.token)
+        headers.extend("\r\n")
+    }
+    let auth = fmt.text(n = 768, "Authorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}\r\nConnection: close\r\n",
+        &bucket.access, scope.bytes(), &fields, &signature)
+    headers.extend(auth.bytes())
+    true
+}

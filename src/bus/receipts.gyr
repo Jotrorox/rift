@@ -1,0 +1,90 @@
+// The peer transport already returns one acceptance byte for a delivery.
+// Attach a local receipt only to requests whose caller waits for it. The
+// receipt never crosses the wire and cannot be supplied by a subscriber.
+use bus.call
+use os.sys
+use exec.event
+use hal.timer
+use time
+
+pub enum Acknowledgement { Accepted, Refused, Failed, Unavailable }
+const FIRST_RECEIPT: usize = 0x40000000
+static var RECEIPT_SERIAL: usize = 0
+// An admin transfer has two replies. Transport acceptance only proves
+// mailbox delivery. A one-use address binds the final world to this caller.
+const IMMEDIATE_REPLY: usize = LOCAL + 1
+static var TRANSFER_PEER: [usize; WAITERS] = [IMMEDIATE_REPLY; WAITERS]
+
+pub fn begin_delivery() -> usize {
+    for slot in 0..WAITERS {
+        if WAITING[slot].task != 0 { continue }
+        RECEIPT_SERIAL = (RECEIPT_SERIAL + 1) % (FIRST_RECEIPT / WAITERS)
+        let id = FIRST_RECEIPT + RECEIPT_SERIAL * WAITERS + slot
+        TRANSFER_PEER[slot] = IMMEDIATE_REPLY
+        WAITING[slot].leader = id
+        WAITING[slot].task = event.me()
+        return id
+    }
+    0
+}
+
+fn transfer_address(id: usize, peer: usize) -> [u8; 16] {
+    let index = id % WAITERS
+    TRANSFER_PEER[index] = peer
+    sys.random(&mut WAITING[index].key)
+    WAITING[index].key
+}
+
+pub fn awaiting_transfer(id: usize) -> bool {
+    id != 0 && TRANSFER_PEER[id % WAITERS] != IMMEDIATE_REPLY
+}
+
+fn awaiting_delivery(id: usize) -> bool {
+    let w = &WAITING[id % WAITERS]
+    id >= FIRST_RECEIPT && id < FIRST_RECEIPT * 2 && w.task != 0 && !w.ready && w.leader == id
+}
+
+pub fn delivered(id: usize, result: Acknowledgement) {
+    if id == 0 || !awaiting_delivery(id) { return }
+    if TRANSFER_PEER[id % WAITERS] != IMMEDIATE_REPLY {
+        if let Acknowledgement.Accepted = result { return }
+    }
+    complete_receipt(id, result)
+}
+
+fn complete_receipt(id: usize, result: Acknowledgement) {
+    let w = &mut WAITING[id % WAITERS]
+    w.code = match result { Acknowledgement.Accepted => 0, Acknowledgement.Refused => 1, Acknowledgement.Unavailable => 2, Acknowledgement.Failed => 3 }
+    w.ready = true
+    event.wake_set(w.task)
+}
+
+// Reuse the bounded RPC pool and release the slot on cancellation too.
+// A late response cannot complete a different request in the same slot.
+pub async fn finish_delivery(id: usize, posted: bool, timeout_ms: usize = 4000) -> Acknowledgement {
+    let slot = id % WAITERS
+    let guard = call.Guard { slot: slot, stream: true }
+    if posted && !WAITING[slot].ready {
+        select {
+            _ = wait_actor(slot) => {}
+            _ = timer.after(time.from_millis(if TRANSFER_PEER[slot] == IMMEDIATE_REPLY { timeout_ms.min(4000) as u64 } else { 35000 }).unwrap()) => {}
+        }
+    }
+    let w = WAITING[slot]
+    call.close(guard)
+    if !posted { return Acknowledgement.Accepted }
+    if w.ready && w.code == 3 { return Acknowledgement.Failed }
+    if !w.ready || w.code > 1 { return Acknowledgement.Unavailable }
+    if w.code == 1 { Acknowledgement.Refused } else { Acknowledgement.Accepted }
+}
+
+// Synchronous host calls return when the action is enqueued. A subscriber
+// making a request can wait for the connection owner to validate the player.
+struct ActionReply { wait: bool, receipt: usize, posted: bool, target: [u8; ..36] }
+const IMMEDIATE: ActionReply = ActionReply { wait: false, receipt: 0, posted: false, target: [] }
+
+fn track_action(action: &mut ActionReply, row: &Online) -> bool {
+    if !action.wait || row.peer == LOCAL { return true }
+    action.receipt = begin_delivery()
+    action.receipt != 0
+}

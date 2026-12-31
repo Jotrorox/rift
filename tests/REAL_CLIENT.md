@@ -1,104 +1,97 @@
-# Headless real vanilla clients (`tests/real_client.py`)
+# Test Rift with a headless Java client
 
-The vanilla client decides whether a clientbound stream is valid: it disconnects
-or logs an exception when it gets something it cannot handle. `real_client.py`
-runs unmodified Mojang clients of many versions headlessly on a developer
-machine, makes them join an address and reports whether they joined, stayed
-connected and what they logged. It is meant to judge Rift's translating proxy;
-it is validated against direct connections to pinned vanilla servers.
+[real_client.py](real_client.py) runs the game client with its own packet
+decoder, registry loading and world processing. A Java agent supplies
+headless window, rendering and audio implementations. The client uses
+an offline profile and connects through a loopback observer. Use this
+only with an offline test listener. For signed chat and online accounts,
+see [authenticated acceptance](../docs/authentication.md#checking-online-login-and-transfers).
+
+## Setup
+
+Use Python 3.11 or newer on macOS or Linux. Supply the JDKs for the
+versions you select. For example, set `RIFT_JAVA_21` to the absolute
+path of the `java` executable in a JDK 21 installation for 1.21.11.
+Older clients can require Java 8 or 17. Versions 26.x require Java 25.
+By default the harness also looks in `~/.cache/rift-via/jdks/jdk<major>`.
+
+Read the [Minecraft EULA](https://aka.ms/MinecraftEULA) before opting in
+with `--accept-eula`. The commands below fetch game files, libraries
+and the [headless tools](real_client_tools.json). The harness verifies
+downloads against the launcher metadata or pinned checksums. Set
+`RIFT_VIA_CACHE` to change the cache root. It stores verified clients,
+server jars and run logs under `~/.cache/rift-via` by default.
 
 ```sh
-PY=/opt/homebrew/bin/python3          # any Python 3.11+, stdlib only
-$PY tests/real_client.py --accept-eula setup 1.12.2 1.16.5 1.20.1 1.21.4 26.3
-$PY tests/real_client.py --accept-eula join --version 1.20.1 --address 127.0.0.1:25565 [--stay 45] [--json]
-$PY tests/real_client.py --accept-eula selftest [--versions 26.3 1.21.4 ...] [--stay 40] [--negative]
+make build
+python3 tests/real_client.py --accept-eula setup 1.21.11
+python3 tests/real_client.py --accept-eula selftest --binary ./rift --versions 1.21.11
 ```
 
-```python
-import real_client
-result = real_client.join("1.20.1", "127.0.0.1", 25577, stay=20)
-result.ok, result.reason, result.failures, result.log_dir
+## Check a complete connection
+
+`selftest` starts a [matching vanilla server](servers.json) on loopback.
+With `--binary`, it starts the selected Rift build with an ephemeral
+listener in front of that server. Omit the option for a direct control
+run. Each world receives console commands that exercise chat, inventory,
+teleportation, weather, entities and effects. Two unique chat messages
+bracket the commands. Both must reach the client, the server must log the
+join and the connection must remain open until the test ends.
+
+The default stay is 40 seconds. `--versions` accepts several versions
+separated by spaces. `--log-dir` keeps client, server and proxy logs under
+a chosen root. `--negative` adds direct version-mismatch and packet-decoder
+controls so you can check that the harness catches failures. These controls
+use a dedicated local test server.
+
+## Verify world state through a transfer
+
+With JDK 25 and the Python dependencies in `tests/requirements-quic.txt`,
+run both 26.4 and 26.4.1 clients through the local proxy.
+
+```sh
+python3 tests/real_client_play.py --accept-eula --binary ./rift
 ```
 
-`join` exits 0 only when the client joined and stayed the whole time without
-logging network, packet or registry errors; otherwise it exits 1 with the reason
-(server disconnect message, the client's exception with its first frames) and the
-path of the kept logs. `--json` prints the `Result` as JSON.
+Each client joins a vanilla 26.4 lobby and transfers to a 26.4.1 arena.
+A read-only Java probe runs on the client thread. It checks loaded chunks,
+a distinct block, an inventory item and a nearby entity in each world.
+It also checks the title and emerald slot of a Rift menu on both sides
+of the transfer. The log records each observation under `[rift-gameplay]`.
+Rendering is headless, so these checks do not assess pixels or layout.
 
-## How it works
+## Check an existing route
 
-* **Files** come from Mojang's launcher metadata (version manifest, version JSON,
-  client jar, libraries, asset index) and are SHA-1 verified. They are cached in
-  `~/.cache/rift-via/clients/` (shared by all worktrees; set `RIFT_VIA_CACHE` to
-  move `~/.cache/rift-via`). Sounds, music, `sounds.json` and non-English
-  translations are not downloaded (~370 MB per asset index); the client gets a
-  filtered index (`<id>-headless.json`) listing exactly what is present. Native
-  libraries are not downloaded at all.
-* **Headless**: the pinned HeadlessMC LWJGL agent (`tests/real_client_tools.json`,
-  MIT, SHA-256 pinned) rewrites every `org.lwjgl` class so GLFW/SDL, OpenGL,
-  OpenAL and STB calls return stub values: no window, no GPU, no input, no audio.
-  A small helper agent compiled into the cache at setup (`HELPER_AGENT` in the
-  script, built against HeadlessMC's jar with the cached JDK's `javac`) chains
-  HeadlessMC's `MacosMenuAgent` (26.x crashes in native menu-bar code otherwise)
-  and, for 1.13-1.16, makes the class that reads PNG sizes parse the IHDR chunk
-  in Java (the stubbed `stbi_info_from_callbacks` fails, every texture would be
-  missing and chunk meshing crashes on null block models). A silent narrator
-  shadows `NarratorOSX`/`NarratorMac`: the first-launch accessibility screen
-  otherwise speaks through macOS speech synthesis. Nothing touches networking or
-  packet handling.
-* **Offline account**: made-up name (unique per run), offline UUID, token `0`,
-  `--userType legacy` (or `--offlineDeveloperMode` on 26.x, which has no user
-  type; without it chat is disabled "by profile" and never logged). All HTTP the
-  client does (auth, profile keys, skins, realms, telemetry) goes through a dead
-  SOCKS proxy (`--proxyHost 127.0.0.1 --proxyPort 9`), so nothing reaches Mojang.
-* **Connecting**: `--quickPlayMultiplayer` (1.20+) or `--server/--port` (older).
-  Every run has its own game directory with a pre-written `options.txt`
-  (render distance 2, 10 FPS, no sound, no narrator, no onboarding, no
-  multiplayer warning, no telemetry, ...).
-* **Relay**: the client connects to a loopback relay that forwards bytes
-  unchanged except that the handshake's address and port are rewritten to the
-  real target (the backend sees what a direct connection sends). It follows
-  compression and login state with the per-protocol packet IDs of
-  `tests/minecraft.py` and reports the Join Game packet, keep-alives the client
-  echoed and disconnect packets (with the decoded reason). For clients that use
-  `--server` (1.13-1.19) it holds the connection until the client's first
-  resource reload has created its atlases: they otherwise join and mesh chunks
-  before models are baked (1.16.5 crashes). Negative tests use it to corrupt one
-  play packet. `join(..., relay=False)` connects directly (log-only evidence;
-  liveness via `lsof`). Online-mode (encrypted) targets cannot be observed.
-* **Outcome**: joined = Join Game packet seen by the relay (or, without relay,
-  the client's own join chat line / "Loaded N advancements"). Failed when the
-  client exits, the connection closes (by the server: its disconnect reason; by
-  the client: usually after a decoder error), a disconnect packet arrives, the
-  client logs a failure, an expected chat line is missing, or the client stopped
-  echoing keep-alives.
-* **Log classification** (`classify()`): log4j output is captured with a pattern
-  including thread and logger. INFO is ignored except chat/disconnect lines.
-  WARN/ERROR/FATAL entries are matched against `NOISE` (allowlist of headless
-  noise: offline account / blocked Mojang services, stubbed audio and narrator,
-  stubbed rendering/window/input, assets not downloaded, OS/JVM probing) first,
-  unless their stack trace goes through the network stack; then against
-  `FAILURE` (decoder/encoder exceptions, "Internal Exception", packet handling,
-  registries, tags, codecs, chunk/entity data, crash reports, any warning on a
-  Netty thread, any FATAL). The rest is "unknown": printed for triage, fatal
-  only with `--strict`.
-* **Safety**: at most 2 clients machine-wide (`flock` on
-  `~/.cache/rift-via/locks/client-*`, `RIFT_REAL_CLIENT_SLOTS` to change),
-  file locks around downloads and helper builds, atomic downloads, `-Xmx1G`,
-  each client in its own process group, killed on exit, Ctrl-C, SIGTERM or
-  timeout, plus a watchdog process that kills the group if the harness dies.
-  On macOS `caffeinate -i -w <pid>` keeps idle sleep from freezing runs, and
-  every run checks with `lsappinfo` that the client never registered as a GUI
-  app.
+For a translated route, configure a compatible backend and specify the
+client version explicitly. `--expect-chat` can be repeated to require
+specific log output. Place the global `--json` option before the subcommand.
 
-## Self-test
+```sh
+python3 tests/real_client.py --accept-eula --json join \
+  --version 1.20.1 --address 127.0.0.1:25565 --stay 45 --strict
+```
 
-`selftest` starts the matching pinned vanilla server from `tests/servers.json`
-(offline mode, jar cached in `~/.cache/rift-via/servers/`), joins it directly,
-then via the console runs `/say <nonce>`, `/give`, `/tp`, `/time`, `/weather`,
-`/summon`, `/gamemode`, `/title`, `/xp`, `/effect` and a second `/say`; it
-requires both chat lines in the client log, the server's "joined the game" and
-no "lost connection"/"left the game" before the harness stopped the client.
-`--negative` adds a version-mismatch run (must fail with the server's outdated
-message) and, per version, a run where the relay replaces one clientbound play
-packet's ID with 0x3FFF (must fail with the client's decoder error).
+The observer forwards the target host and port in the handshake, follows
+compression changes and records Join Game, disconnects and keep-alive
+replies. Each run has a private game directory. The harness limits itself
+to two simultaneous clients by default. Change `RIFT_REAL_CLIENT_SLOTS`
+only if memory permits it. The default Java heap is 1 GiB per client.
+
+Inspect the exit status and the retained logs. An early disconnect,
+decoder exception, failed packet handler, missing expected chat or lost
+keep-alive fails the run. `--strict` also fails on unclassified warnings.
+The harness filters expected headless warnings from audio and rendering.
+The result establishes network and world-loading behavior. It cannot
+establish visual correctness or an online identity.
+
+## Local checks without game files
+
+```sh
+python3 -m unittest discover -s tests -p test_real_client.py
+python3 tests/session_gyr.py --binary ./rift
+```
+
+The first command checks metadata rules, packet observation and log
+classification. The second runs the proxy launch path against a synthetic
+backend, then checks the authenticated harness with generated keys and a
+loopback session service. Neither command starts Minecraft.

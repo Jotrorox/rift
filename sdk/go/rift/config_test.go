@@ -29,6 +29,7 @@ func TestConfigString(t *testing.T) {
 		{json: `{"x":01}`, isErr: true},
 		{json: `{"x":"\ud800"}`, isErr: true},
 		{json: "{\"x\":\"a\x01\"}", isErr: true},
+		{json: "{\"deny\":\"\xff\"}", isErr: true},
 	}
 	for _, c := range cases {
 		value, ok, err := ConfigString(c.json, "deny")

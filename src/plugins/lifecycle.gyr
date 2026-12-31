@@ -1,0 +1,380 @@
+// The candidate owns only workers with a fresh slot. Unchanged processes
+// retain their command aliases, subscriptions, timers and pending jobs.
+use component_io as ipc
+use cluster
+use config
+use exec.event
+use fmt
+use logger
+use os.clock
+use presentation
+use policy
+use str
+use str.utf8
+use wire
+
+fn set_status(i: usize, state: &[u8]) {
+    config.COMPONENTS[i].state.clear()
+    config.COMPONENTS[i].state.extend(state)
+}
+
+fn diagnostic(i: usize, level: &[u8], message: &[u8]) {
+    let tag: &[u8] = match level {
+        "trace" | "debug" => "debug",
+        "error" | "stderr" => "error",
+        "warn" | "warning" => "warn",
+        _ => "info",
+    }
+    var lines = str.split(message, b'\n')
+    while let Some(line) = lines.next() {
+        if line.len() == 0 { continue }
+        var safe: [u8; ..1024] = []
+        for c in line {
+            if safe.len() == 1024 { break }
+            safe.push(if c < 32 || c == 127 { b' ' } else { c })
+        }
+        if !utf8.valid(&safe) {
+            for j in 0..safe.len() { if safe[j] >= 128 { safe[j] = b'?' } }
+        }
+        let text = fmt.text(n = 1100, "component {} [{}] {}", &LIVE[i].name, tag, &safe)
+        config.plugin_log(i, text.bytes())
+        match tag {
+            "debug" => logger.debug(text.bytes()),
+            "error" => logger.error(text.bytes()),
+            "warn" => logger.warn(text.bytes()),
+            _ => logger.info(text.bytes()),
+        }
+    }
+}
+
+fn component_error(i: usize, message: &[u8]) {
+    let text = &mut config.COMPONENTS[i].last_error
+    text.clear()
+    for c in message {
+        if text.len() == 300 { break }
+        text.push(if c < 32 || c == 127 { b' ' } else { c })
+    }
+    while text.len() > 0 && !utf8.valid(text) { let _ = text.pop() }
+    diagnostic(i, "error", message)
+}
+
+fn lifecycle(i: usize, name: &[u8], actor: &[u8]) {
+    let c = &config.COMPONENTS[i]
+    var payload: [u8; >..] = []
+    payload.extend("{\"event\":\"")
+    payload.extend(name)
+    payload.extend("\",\"plugin\":\"")
+    payload.extend(&c.name)
+    payload.extend("\",\"version\":\"")
+    payload.extend(&c.version)
+    payload.extend("\",\"restarts\":")
+    str.push_u64(&mut payload, c.restarts)
+    if actor.len() > 0 {
+        payload.extend(",\"actor\":\"")
+        wire.put_escaped(&mut payload, actor)
+        payload.push(b'"')
+    }
+    if config.equal(name, "failed") {
+        payload.extend(",\"error\":\"")
+        wire.put_escaped(&mut payload, &c.last_error)
+        payload.push(b'"')
+    }
+    payload.push(b'}')
+    diagnostic(i, "info", name)
+    config.emit_event("plugins", &payload)
+}
+
+fn inventory(i: usize) {
+    let spec = &LIVE[i]
+    let c = &mut config.COMPONENTS[i]
+    c.name = spec.name
+    c.version = spec.version
+    c.background = spec.background
+    c.workers = spec.workers
+    c.job_capacity = spec.capacity
+    c.cluster_warning = spec.cluster_warning
+    c.memory_mb = spec.memory_mb
+    c.ffi = spec.ffi
+    c.native_modules = spec.native
+    c.network = spec.network
+    c.host_filesystem = spec.direct_data || spec.mounts.len() != 0
+    c.unrestricted_network = spec.unrestricted
+    c.data = spec.data
+    c.config = spec.config_dir
+    c.hot_reload = spec.hot_reload
+    c.grants = spec.allow
+    c.engine.clear()
+    c.engine.extend(if spec.luajit { "luajit" } else { "wasm" })
+    c.policy.clear()
+    c.policy.extend(match spec.restart {
+        Restart.Never => "never",
+        Restart.OnFailure => "on-failure",
+        Restart.Always => "always",
+    })
+    c.hooks.clear()
+    c.commands.clear()
+    for k in 0..ipc.COUNT {
+        if requested(i, k) { c.hooks.extend(ipc.HOOKS[k]); c.hooks.push(b' ') }
+    }
+    for k in 0..USED {
+        if COMMANDS[k].owner == i { c.commands.extend(&COMMANDS[k].name); c.commands.push(b' ') }
+    }
+}
+
+fn retire(i: usize) {
+    if PUBLISHED[i] {
+        config.observe(i + 1, false)
+        lifecycle(i, "stopped", "")
+        PUBLISHED[i] = false
+        presentation.retire_owner(i + 1)
+        abandon(i)
+    }
+    pause_subscriptions(i)
+    WORKERS[i].retire = true
+    event.wake_set(WORKERS[i].task)
+}
+
+async fn retired() {
+    for i in 0..MAX {
+        while WORKERS[i].occupied && WORKERS[i].retire { await event.pending() }
+    }
+}
+
+fn fresh_slot() -> Option<usize> {
+    for i in 0..MAX {
+        if !PUBLISHED[i] && !WORKERS[i].occupied && !WORKERS[i].retire {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn prepare_worker(n: usize) -> bool {
+    let spec = &DESIRED[n]
+    if !runner(spec.luajit) {
+        return problem(if spec.luajit { "install rift-luajit next to Rift or set RIFT_LUAJIT to a LuaJIT 2.1 executable" } else { "install rift-component next to the Rift executable to use Wasm components" })
+    }
+    let i = match fresh_slot() { Some(i) => i, None => return problem("no free component slot") }
+    PLAN[n] = i
+    LIVE[i] = DESIRED[n]
+    WORKERS[i] = EMPTY_WORKER
+    WANTED[i] = 0
+    ATTEMPT[i] = 0
+    config.COMPONENTS[i] = config.EMPTY_COMPONENT
+    MEASURED[i] = [NO_MEASUREMENTS; METRIC_HOOKS]
+    config.clear_plugin_logs(i)
+    inventory(i)
+    if let Some(old) = config.find_component(&spec.name) {
+        let c = &config.COMPONENTS[old]
+        config.COMPONENTS[i].restarts = c.restarts + 1
+        config.COMPONENTS[i].failures = c.failures
+        config.COMPONENTS[i].callbacks = c.callbacks
+        config.COMPONENTS[i].jobs = c.jobs
+        config.COMPONENTS[i].job_errors = c.job_errors
+        config.copy_plugin_logs(old, i)
+    }
+    if (spawn task(i)).is_err() { return problem("no task slot for a persistent plugin") }
+    WORKERS[i].occupied = true
+    true
+}
+
+async fn ready(state: State) -> bool {
+    for i in &PLAN {
+        if KEPT[i] { continue }
+        while WORKERS[i].state != state {
+            if CLOSING || WORKERS[i].state == State.Stopped { return false }
+            await event.pending()
+        }
+    }
+    true
+}
+
+static var CHANGED: [bool; MAX] = [false; MAX]
+
+async fn reload_settings(i: usize, staged: usize) -> bool {
+    let slot = match acquire(i, event.me()) { Some(k) => k, None => return false }
+    let guard = Reservation { slot: slot }
+    ipc.start(&mut QUEUE[LOCAL_SLOTS], ipc.RELOAD)
+    ipc.put(&mut QUEUE[LOCAL_SLOTS], staged as u8)
+    let ok = await answered(slot, queue_deadline(i, RELOAD)) && REQUESTS[slot].action == ipc.CONTINUE
+    if !ok {
+        let d = read_answer(slot)
+        let message = &d.value
+        component_error(i, if message.len() == 0 { "configuration reload failed" } else { message })
+    }
+    close(guard)
+    ok
+}
+
+pub async fn cancel_stage() {
+    WAITER = event.me()
+    for i in &PLAN {
+        if i == MAX { continue }
+        if !KEPT[i] { retire(i) } else if CHANGED[i] {
+            let _ = await reload_settings(i, MAX)
+            CHANGED[i] = false
+        }
+    }
+    await retired()
+    WAITER = 0
+}
+
+fn valid_registrations(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    if !compatible(names, plugins) { return false }
+    if !policy.candidate_player_hooks() {
+        if STAGED_USED > 0 { return problem("plugin commands require authentication.online_mode") }
+        for i in &PLAN {
+            if WORKERS[i].hooks == 0 || WORKERS[i].hooks & ipc.DEFAULT_HOOKS != 0 {
+                let reason = fmt.text(n = 160, "plugin {} with an empty hook list requires authentication.online_mode", &LIVE[i].name)
+                return problem(reason.bytes())
+            }
+            for kind in [ipc.LOGIN, ipc.INITIAL, ipc.TRANSFER, ipc.COMMAND, ipc.SUGGEST, ipc.JOIN, ipc.SWITCH, ipc.LEAVE, ipc.CHAT, ipc.KICK] {
+                if requested(i, kind) {
+                    let reason = fmt.text(n = 160, "plugin {} hook {} requires authentication.online_mode", &LIVE[i].name, ipc.HOOKS[kind])
+                    return problem(reason.bytes())
+                }
+            }
+        }
+    }
+    true
+}
+
+// Two peers can initialize the same plugin from one committed version.
+// Rerun a losing initializer so even values retained by the guest match its
+// committed writes. No active registration or other candidate is replayed.
+async fn commit_candidate(n: usize, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    let until = clock.monotonic_us() + 5000000
+    loop {
+        let i = PLAN[n]
+        let status = await commit_store(i)
+        if status == cluster.ACCEPTED_WRITE { return true }
+        if status != cluster.WRITE_CONFLICT || !cluster.persistent() || clock.monotonic_us() >= until {
+            return problem("cannot activate component store")
+        }
+        retire(i)
+        await retired()
+        if CLOSING { return false }
+        WORKERS[i] = EMPTY_WORKER
+        var kept: usize = 0
+        for j in 0..STAGED_USED {
+            if STAGED_COMMANDS[j].owner == i { continue }
+            if kept != j { STAGED_COMMANDS[kept] = STAGED_COMMANDS[j] }
+            kept += 1
+        }
+        STAGED_USED = kept
+        PLAN[n] = MAX
+        if !prepare_worker(n) || !await ready(State.Prepared) || !valid_registrations(names, plugins) { return false }
+    }
+}
+
+async fn prepare_set(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    await retired()
+    for i in 0..MAX { if WORKERS[i].retire { WORKERS[i] = EMPTY_WORKER } }
+    for n in 0..PLAN.len() {
+        if PLAN[n] == MAX && !prepare_worker(n) { return false }
+    }
+    if !await ready(State.Prepared) || !valid_registrations(names, plugins) { return false }
+    if check { return true }
+    for n in 0..PLAN.len() {
+        let i = PLAN[n]
+        if RECONFIGURE[i] {
+            if !await reload_settings(i, n) { return problem("plugin rejected hot reload") }
+            CHANGED[i] = true
+        }
+    }
+    for n in 0..PLAN.len() {
+        if !KEPT[PLAN[n]] && !await commit_candidate(n, names, plugins) { return false }
+    }
+    for i in &PLAN {
+        if !KEPT[i] { WORKERS[i].activate = true; event.wake_set(WORKERS[i].task) }
+    }
+    await ready(State.Running)
+}
+
+pub async fn stage(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    WAITER = event.me()
+    CHANGED = [false; MAX]
+    let ok = await prepare_set(check, names, plugins)
+    if check || !ok { await cancel_stage() }
+    WAITER = 0
+    ok
+}
+
+// This publication path cannot suspend. Registrations become visible at
+// the same instant as the proxy's new routes and script callbacks.
+pub fn publish() {
+    // Include calls made by the old instance while its replacement started.
+    for i in &PLAN {
+        if KEPT[i] { continue }
+        if let Some(old) = config.find_component(&LIVE[i].name) { MEASURED[i] = MEASURED[old] }
+    }
+    for i in &ORDER { if !KEPT[i] { retire(i) } }
+    COMMANDS = STAGED_COMMANDS
+    USED = STAGED_USED
+    ORDER = PLAN
+    config.NCOMPONENTS = ORDER.len()
+    for n in 0..ORDER.len() {
+        let i = ORDER[n]
+        config.COMPONENT_INDEX[n] = i
+        LIVE[i] = DESIRED[n]
+        PUBLISHED[i] = true
+        inventory(i)
+        if KEPT[i] {
+            if CHANGED[i] { lifecycle(i, "reloaded", "") }
+        } else {
+            restore_subscriptions(i)
+            lifecycle(i, "started", "")
+            config.observe(i + 1, requested(i, ipc.EVENT))
+            event.wake_set(WORKERS[i].task)
+        }
+    }
+    START = true
+}
+
+// Keep secrets, route URLs and local paths out of validation output.
+fn check_capabilities(spec: &Spec) {
+    var line: [u8; >..] = []
+    line.extend(if spec.luajit { "trusted LuaJIT, ordinary OS access" } else { "Wasm" })
+    line.extend(", memory_limit_mb=")
+    str.push_u64(&mut line, spec.memory_mb as u64)
+    if spec.data { line.extend(", data") }
+    if spec.config_dir { line.extend(", config") }
+    if spec.direct_data || spec.mounts.len() != 0 { line.extend(", live WASI files") }
+    if spec.ffi { line.extend(", FFI") }
+    if spec.native { line.extend(", native modules") }
+    if spec.env.len() != 0 { line.extend(", selected environment") }
+    if spec.unrestricted { line.extend(if spec.luajit { ", unrestricted HTTP" } else { ", unrestricted network" }) } else if spec.network { line.extend(", exact HTTP routes") }
+    if spec.http { line.extend(", HTTP hook") }
+    if spec.workers > 0 {
+        line.extend(", background workers=")
+        str.push_u64(&mut line, spec.workers as u64)
+        line.extend(", capacity=")
+        str.push_u64(&mut line, spec.capacity as u64)
+    }
+    fmt.eprintln("rift: plugin {} ({})", &spec.name, &line)
+}
+
+pub async fn start(check: bool, names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    if check && !config.ONLINE && PLAN.len() != 0 {
+        if policy.candidate_player_hooks() {
+            fmt.eprintln("rift: warning: persistent plugins receive unverified identities on loopback because authentication.allow_offline_hooks is enabled")
+        } else {
+            fmt.eprintln("rift: warning: persistent plugins require authentication.online_mode for player hooks, commands and empty hook lists")
+        }
+    }
+    if !await stage(check, names, plugins) { return false }
+    if check { for n in 0..PLAN.len() { check_capabilities(&DESIRED[n]) } } else { publish() }
+    true
+}
+
+pub async fn shutdown() {
+    CLOSING = true
+    WAITER = event.me()
+    config.RESTARTING_COMPONENT = false
+    event.wake_set(CALLER)
+    for i in 0..MAX {
+        if PUBLISHED[i] || WORKERS[i].occupied { retire(i) }
+    }
+    await retired()
+    WAITER = 0
+}

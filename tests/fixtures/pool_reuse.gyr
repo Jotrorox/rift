@@ -1,0 +1,99 @@
+// Exercise actual host executor slots, with a second pool for a nonzero
+// stack base. The handle is opaque. event.instance() names the frame.
+use exec.event
+use fmt
+use hal.timer
+
+// The host handle is a u16. A pool can fill all 65,535 frames even
+// though the sequence of requests can outgrow that number.
+const CAPACITY: usize = 65535
+const N: usize = CAPACITY + 8
+static var AT: [usize; N] = [0; N]
+static var RELEASE: [bool; N] = [false; N]
+static var STARTED: usize = 0
+static var ENDED: usize = 0
+static var DRAIN: bool = false
+
+#[pool(dynamic, stack = reserve)]
+async fn free_one(i: usize) {
+    await timer.after(2.ms())
+    RELEASE[i] = true
+    event.wake()
+}
+
+#[pool(dynamic, stack = clients)]
+async fn session(i: usize) -> usize {
+    AT[i] = event.instance()
+    STARTED += 1
+    while !RELEASE[i] && !DRAIN { await event.pending() }
+    ENDED += 1
+    i
+}
+
+async fn wait_for(started: usize, ended: usize) {
+    event.wake()
+    for _ in 0..100 {
+        if STARTED == started && ENDED == ended { return }
+        await timer.after(1.ms())
+    }
+    assert(false)
+}
+
+async fn main() {
+    for i in 0..12 { assert((spawn session(i)).is_ok()) }
+    await wait_for(12, 0)
+    for i in 1..12 { assert(AT[i] > AT[i - 1]) }
+
+    RELEASE[8] = true
+    RELEASE[2] = true
+    RELEASE[11] = true
+    await wait_for(12, 3)
+    for i in 12..16 { assert((spawn session(i)).is_ok()) }
+    await wait_for(16, 3)
+    assert(AT[12] == AT[2])
+    assert(AT[13] == AT[8])
+    assert(AT[14] == AT[11])
+    assert(AT[15] > AT[11])
+
+    var n: usize = 16
+    while (spawn session(n)).is_ok() { n += 1; assert(n + 3 < N) }
+    assert(n - 3 == CAPACITY)
+    await wait_for(n, 3)
+    for _ in 0..3 { assert((spawn session(n)).is_err()) }
+
+    // Completion has to wake a waiter blocked at a full pool.
+    assert((spawn free_one(5)).is_ok())
+    let joined = await spawn session(n)
+    RELEASE[n] = true
+    event.wake()
+    assert((await joined) == n)
+    assert(AT[n] == AT[5])
+    await wait_for(n + 1, 5)
+
+    // Cancelling a task also returns its slot.
+    match spawn session(n + 1) {
+        Ok(h) => {
+            await wait_for(n + 2, 5)
+            assert(AT[n + 1] == AT[5])
+            h.cancel()
+        }
+        Err(_) => assert(false),
+    }
+    // Give the pool a complete polling round to observe cancellation,
+    // regardless of the relative order of the main and client wakers.
+    for _ in 0..2 {
+        event.wake()
+        await event.pending()
+    }
+    assert((spawn session(n + 2)).is_ok())
+    await wait_for(n + 3, 5)
+    assert(AT[n + 2] == AT[5])
+    assert((spawn session(n + 3)).is_err())
+
+    DRAIN = true
+    await wait_for(n + 3, n + 2)
+    assert((spawn session(n + 3)).is_ok())
+    await wait_for(n + 4, n + 3)
+    assert(AT[n + 3] == AT[0])
+    fmt.println("ok: {} pool frames, sparse release, growth, full, blocked spawn, join, cancel and reuse", n - 3)
+}

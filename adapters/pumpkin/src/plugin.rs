@@ -37,41 +37,27 @@ use pumpkin_util::{
     permission::{Permission, PermissionDefault, PermissionManager},
     text::{TextComponent, color::NamedColor},
 };
-use rift_permissions::{
-    Applied, Change, ChangeEvent, ContextSet, MetaView, Tristate, Uuid,
-    wire::{CommandReply, GroupInfo},
-};
-use rift_permissions_client::{BoxFuture, Client, Error, Listener, RiftPermissions};
-use tokio::{
-    runtime::{Handle, Runtime},
-    task::JoinHandle,
-    time::sleep,
-};
 
 use crate::{
-    check::{decide, rift_uuid},
-    command::{error_message, plain_text, split_args},
-    config,
-    contexts::{CalculatorFn, CalculatorHandle, Calculators, PlayerState, Reported, base_contexts},
-    forwarding::{self, ProxySettings},
+    Client, Config, ContextSet, Metadata, Subject,
+    contexts::{CalculatorFn, CalculatorHandle, Calculators, PlayerState, add_base_contexts},
     logging,
-    presence::Presence,
     registry::{self, Registrations},
-    service::{PLUGIN_NAME, PumpkinPermissions, RiftPermissionsService, SERVICE_NAME},
+    service::{
+        CommandFuture, PLUGIN_NAME, PumpkinPermissions, RiftPermissionsService, SERVICE_NAME,
+    },
+    unix_now,
 };
-
+use rift_permissions::{
+    Applied, Change, ChangeEvent, MetaView, Preview, Tristate, Uuid as Id, wire::GroupInfo,
+};
+use rift_permissions_client::{BoxFuture, Error, Listener, RiftPermissions};
+use tokio::runtime::{Handle, Runtime};
+use uuid::Uuid;
 /// The permission `/perms` requires on this backend. The proxy additionally
 /// checks the verb's `rift.perms.*` node for the player.
 pub const PERMS_PERMISSION: &str = "rift:perms";
 const PERMS_ARGS: &str = "arguments";
-/// How long a player may take from pre-login to joining before their
-/// snapshot is released.
-const LOGIN_GRACE: Duration = Duration::from_secs(60);
-/// How often the maintenance task looks for reconnects.
-const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
-/// How long newly discovered permissions are collected before announcing.
-const REGISTER_DEBOUNCE: Duration = Duration::from_secs(1);
-
 /// Checked by Pumpkin's loader against its own `PLUGIN_API_VERSION`.
 #[unsafe(no_mangle)]
 pub static PUMPKIN_API_VERSION: u32 = PLUGIN_API_VERSION;
@@ -130,34 +116,32 @@ impl RiftPermissionsPlugin {
         context.init_log();
         logging::install(log::LevelFilter::Info);
 
-        let config = config::load(&context.get_data_folder()).map_err(|e| e.to_string())?;
-        let address = config.address.clone();
-        let server = config.server.clone();
-        let group = config.group.clone();
-        let join_timeout = config.join_timeout;
-        let policy = config::describe_policy(&config.offline_policy);
-
+        let config = Config::load(&context.get_data_folder()).map_err(|e| e.to_string())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("rift-permissions")
             .enable_all()
             .build()
             .map_err(|e| format!("starting the runtime: {e}"))?;
+
         let client = {
-            let _runtime = runtime.enter();
-            Client::start(config).map_err(|e| e.to_string())?
+            let _guard = runtime.enter();
+            Client::start(config)
+        };
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                runtime.shutdown_background();
+                return Err(error.to_string());
+            }
         };
         let backend = Arc::new(Backend {
             client,
             runtime: runtime.handle().clone(),
-            server: server.clone(),
-            group,
             calculators: Calculators::default(),
-            reported: Reported::default(),
+            permission_manager: context.permission_manager.clone(),
             registrations: RwLock::default(),
             discovered: tokio::sync::Notify::new(),
-            permission_manager: context.permission_manager.clone(),
-            presence: Mutex::default(),
         });
 
         // Registered on the manager directly: `Context::register_permission`
@@ -185,12 +169,12 @@ impl RiftPermissionsPlugin {
         context.register_event::<PlayerJoinEvent, _>(
             Arc::new(JoinHandler(backend.clone())),
             EventPriority::Highest,
-            false,
+            true,
         );
         context.register_event::<PlayerLeaveEvent, _>(
             Arc::new(LeaveHandler(backend.clone())),
             EventPriority::Lowest,
-            false,
+            true,
         );
         context.register_command_with_aliases(
             perms_command(&backend),
@@ -200,48 +184,51 @@ impl RiftPermissionsPlugin {
         context
             .register_service(
                 SERVICE_NAME,
-                Arc::new(RiftPermissionsService::new(backend.clone())),
+                Arc::new(RiftPermissionsService(backend.clone())),
             )
             .await;
 
-        backend.observe(PERMS_PERMISSION);
-        let commands: Vec<String> = context
-            .server
-            .command_dispatcher
-            .load()
-            .get_all_commands()
-            .keys()
-            .map(|name| (*name).to_owned())
-            .collect();
-        for name in commands {
-            for node in registry::command_candidates(&name) {
-                backend.observe(&node);
-            }
-        }
-        // Players already online when the plugin loads late.
         for player in context.server.get_all_players() {
-            let uuid = rift_uuid(&player.gameprofile.id);
-            lock(&backend.presence).joined(uuid);
-            backend.spawn_join(uuid);
+            backend.client.joined(player.gameprofile.id);
         }
-
-        runtime.spawn(backend.clone().maintain());
-        runtime.spawn(
-            backend
-                .clone()
-                .report_status(join_timeout, address.clone(), policy.clone()),
-        );
+        let cfg = backend.client.config();
+        if cfg.register_permissions {
+            backend.observe(PERMS_PERMISSION);
+            let commands: Vec<String> = context
+                .server
+                .command_dispatcher
+                .load()
+                .get_all_commands()
+                .keys()
+                .map(|name| (*name).to_owned())
+                .collect();
+            for name in commands {
+                for node in registry::command_candidates(&name) {
+                    backend.observe(&node);
+                }
+            }
+            runtime.spawn(backend.clone().announce());
+        }
+        if !cfg.report_contexts.is_empty() {
+            runtime.spawn(
+                backend
+                    .clone()
+                    .report_contexts(Arc::downgrade(&context.server)),
+            );
+        }
         log::info!(
-            "rift-permissions: started as server {server}; proxy {address}, offline policy {policy}"
+            "Rift permissions started for {} via {} (offline policy {:?})",
+            cfg.server,
+            cfg.address,
+            cfg.offline_policy
         );
         let proxy = &context.server.advanced_config.networking.proxy;
-        if let Some(warning) = forwarding::warning(ProxySettings {
-            enabled: proxy.enabled,
-            velocity: proxy.velocity.enabled,
-            velocity_secret: !proxy.velocity.secret.is_empty(),
-            bungeecord: proxy.bungeecord.enabled,
-        }) {
-            log::warn!("rift-permissions: {warning}");
+        if !proxy.enabled || !(proxy.velocity.enabled || proxy.bungeecord.enabled) {
+            log::warn!(
+                "Forwarding is disabled. Pumpkin's offline UUIDs differ from Rift's. Enable matching proxy forwarding before using player permissions."
+            );
+        } else if proxy.velocity.enabled && proxy.velocity.secret.is_empty() {
+            log::warn!("Configure a matching Velocity secret before accepting players.");
         }
         *lock(&self.running) = Some(Running { runtime, backend });
         Ok(())
@@ -251,60 +238,23 @@ impl RiftPermissionsPlugin {
         let Some(Running { runtime, backend }) = lock(&self.running).take() else {
             return;
         };
-        if let Err(error) = backend.client.shutdown() {
-            log::warn!("rift-permissions: {error}");
-        }
+        backend.client.close();
         drop(backend);
-        // Wait for the runtime's threads before Pumpkin unloads the library.
-        runtime.shutdown_timeout(Duration::from_secs(1));
-        log::info!("rift-permissions: stopped");
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        log::info!("Rift permissions stopped");
     }
 }
 
-/// The client plus the Pumpkin-side state; implements the service.
 struct Backend {
     client: Client,
     runtime: Handle,
-    server: String,
-    /// The `group` context, for an instance of a service group.
-    group: Option<String>,
     calculators: Calculators<Arc<Player>>,
-    reported: Reported,
-    registrations: RwLock<Registrations>,
-    /// Woken when a new registered permission is discovered.
-    discovered: tokio::sync::Notify,
     permission_manager: Arc<PermissionManager>,
-    presence: Mutex<Presence>,
+    registrations: RwLock<Registrations>,
+    discovered: tokio::sync::Notify,
 }
 
 impl Backend {
-    /// The player's active contexts; reports changed custom contexts.
-    fn player_contexts(&self, player: &Arc<Player>) -> ContextSet {
-        let world = player.world();
-        let state = PlayerState {
-            world: world.get_world_name(),
-            dimension: world.dimension.minecraft_name,
-            gamemode: player.gamemode.load(),
-        };
-        let base = base_contexts(&self.server, self.group.as_deref(), &state);
-        let custom = self.calculators.calculate(player);
-        let uuid = rift_uuid(&player.gameprofile.id);
-        if self.reported.update(uuid, &custom) {
-            let client = self.client.clone();
-            let report = custom.clone();
-            self.runtime.spawn(async move {
-                if let Err(error) = client.report_context(uuid, report).await {
-                    log::debug!("rift-permissions: reporting contexts for {uuid}: {error}");
-                }
-            });
-        }
-        if custom.is_empty() {
-            base
-        } else {
-            base.union(&custom)
-        }
-    }
-
     /// Look `node` up in Pumpkin's registry the first time it is seen and
     /// queue it for `rift.perms.register`.
     fn observe(&self, node: &str) {
@@ -334,90 +284,82 @@ impl Backend {
         }
     }
 
-    /// Fetch a player's snapshot in the background.
-    fn spawn_join(&self, uuid: Uuid) -> JoinHandle<bool> {
-        let client = self.client.clone();
-        self.runtime.spawn(async move { client.join(uuid).await })
-    }
-
-    /// Release the snapshot of a login that does not reach the join.
-    fn watch_login(self: &Arc<Self>, uuid: Uuid) {
-        let backend = self.clone();
-        self.runtime.spawn(async move {
-            sleep(LOGIN_GRACE).await;
-            if lock(&backend.presence).abandoned(uuid) {
-                backend.client.leave(uuid);
-            }
-        });
-    }
-
-    /// Announce registered permissions when they change or after a
-    /// reconnect, and repeat custom context reports after a reconnect.
-    async fn maintain(self: Arc<Self>) {
-        let mut online = false;
+    async fn announce(self: Arc<Self>) {
         loop {
-            tokio::select! {
-                () = self.discovered.notified() => sleep(REGISTER_DEBOUNCE).await,
-                () = sleep(MAINTENANCE_INTERVAL) => {}
-            }
-            let now_online = self.client.is_online();
-            let reconnected = now_online && !online;
-            online = now_online;
-            if !online {
+            self.discovered.notified().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !self
+                .client
+                .permissions()
+                .wait_online(Duration::from_secs(5))
+                .await
+            {
+                self.discovered.notify_one();
                 continue;
-            }
-            if reconnected {
-                self.registrations
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .mark_dirty();
-                for (uuid, contexts) in self.reported.all() {
-                    if let Err(error) = self.client.report_context(uuid, contexts).await {
-                        log::debug!("rift-permissions: reporting contexts for {uuid}: {error}");
-                    }
-                }
             }
             let batch = self
                 .registrations
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_batch();
-            if let Some(batch) = batch {
-                match self.client.register(&batch).await {
-                    Ok(()) => log::info!(
-                        "rift-permissions: announced {} registered permissions to the proxy",
-                        batch.len()
-                    ),
-                    Err(error) => {
-                        log::warn!("rift-permissions: announcing registered permissions: {error}");
-                        self.registrations
-                            .write()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .mark_dirty();
-                    }
-                }
+            if let Some(batch) = batch
+                && let Err(error) = self.client.permissions().register(&batch).await
+            {
+                log::warn!("Could not announce Pumpkin permissions: {error}");
+                self.registrations
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .mark_dirty();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.discovered.notify_one();
             }
         }
     }
 
-    /// Say once at startup whether the proxy answered within the join
-    /// timeout; the client keeps logging while it stays unreachable.
-    async fn report_status(self: Arc<Self>, wait: Duration, address: String, policy: String) {
-        if self.client.wait_online(wait).await {
-            log::info!(
-                "rift-permissions: synchronised with the proxy at revision {}",
-                self.client.revision()
-            );
-        } else {
-            log::warn!(
-                "rift-permissions: permissions unavailable: the proxy at {address} did not answer within {} ms; \
-                 serving the replica (revision {}) and applying the offline policy {policy} to players without a snapshot",
-                wait.as_millis(),
-                self.client.revision()
-            );
+    /// Periodic fresh calculations are independent of permission check frequency.
+    /// Never queue stale context values across a disconnect or a slow report.
+    async fn report_contexts(self: Arc<Self>, server: std::sync::Weak<Server>) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(4));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            let Some(server) = server.upgrade() else {
+                return;
+            };
+            if !self.client.is_available() {
+                continue;
+            }
+            let mut reports = tokio::task::JoinSet::new();
+            for player in server.get_all_players() {
+                if reports.len() >= 16 {
+                    reports.join_next().await;
+                }
+                let id = player.gameprofile.id;
+                if !server
+                    .get_player_by_uuid(id)
+                    .is_some_and(|p| Arc::ptr_eq(&player, &p))
+                {
+                    continue;
+                }
+                let active = self.calculators.calculate(&player);
+                let client = self.client.clone();
+                reports.spawn(async move {
+                    if let Err(error) = client.report_contexts(id, &active).await {
+                        log::debug!("Rift did not accept the context report for {id}: {error}");
+                    }
+                });
+            }
+            while reports.join_next().await.is_some() {}
         }
     }
+}
 
+/// Run calls made by other plugins on the provider's Tokio runtime.
+struct ServiceClient {
+    client: rift_permissions_client::Client,
+    runtime: Handle,
+}
+impl ServiceClient {
     /// Run a client future on the plugin's runtime and await its result from
     /// any executor.
     fn on_runtime<T: Send + 'static>(
@@ -432,20 +374,20 @@ impl Backend {
     }
 }
 
-impl RiftPermissions for Backend {
-    fn check(&self, uuid: Uuid, node: &str, contexts: &ContextSet) -> Tristate {
+impl RiftPermissions for ServiceClient {
+    fn check(&self, uuid: Id, node: &str, contexts: &ContextSet) -> Tristate {
         self.client.check(uuid, node, contexts)
     }
 
-    fn meta(&self, uuid: Uuid, contexts: &ContextSet) -> Option<MetaView> {
+    fn meta(&self, uuid: Id, contexts: &ContextSet) -> Option<MetaView> {
         self.client.meta(uuid, contexts)
     }
 
-    fn primary_group(&self, uuid: Uuid) -> Option<String> {
+    fn primary_group(&self, uuid: Id) -> Option<String> {
         self.client.primary_group(uuid)
     }
 
-    fn groups(&self, uuid: Uuid, contexts: &ContextSet) -> Vec<String> {
+    fn groups(&self, uuid: Id, contexts: &ContextSet) -> Vec<String> {
         self.client.groups(uuid, contexts)
     }
 
@@ -457,9 +399,19 @@ impl RiftPermissions for Backend {
         self.client.on_change(listener)
     }
 
-    fn apply(&self, actor: Option<Uuid>, change: Change) -> BoxFuture<'_, Result<Applied, Error>> {
+    fn preview(&self, actor: Option<Id>, change: Change) -> BoxFuture<'_, Result<Preview, Error>> {
         let client = self.client.clone();
-        self.on_runtime(async move { client.apply(actor, change).await })
+        self.on_runtime(async move { client.preview(actor, change).await })
+    }
+
+    fn apply_with_reason(
+        &self,
+        actor: Option<Id>,
+        change: Change,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<Applied, Error>> {
+        let client = self.client.clone();
+        self.on_runtime(async move { client.apply_with_reason(actor, change, reason).await })
     }
 
     fn revision(&self) -> u64 {
@@ -468,11 +420,55 @@ impl RiftPermissions for Backend {
 }
 
 impl PumpkinPermissions for Backend {
-    fn contexts(&self, player: &Arc<Player>) -> ContextSet {
-        self.player_contexts(player)
+    fn permissions(&self) -> Arc<dyn RiftPermissions> {
+        Arc::new(ServiceClient {
+            client: self.client.permissions().clone(),
+            runtime: self.runtime.clone(),
+        })
     }
 
-    fn add_calculator(
+    fn refresh_contexts(&self, player: &Arc<Player>) {
+        if !self.client.config().report_contexts.is_empty() {
+            let client = self.client.clone();
+            let id = player.gameprofile.id;
+            let contexts = self.contexts(player);
+            self.runtime.spawn(async move {
+                if let Err(error) = client.report_contexts(id, &contexts).await {
+                    log::debug!("Rift did not accept the context report for {id}: {error}");
+                }
+            });
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        self.client.is_available()
+    }
+    fn revision(&self) -> Option<u64> {
+        self.client.revision()
+    }
+    fn subject(&self, id: Uuid) -> Option<Arc<Subject>> {
+        self.client.subject(id)
+    }
+
+    fn contexts(&self, player: &Arc<Player>) -> ContextSet {
+        let world = player.world();
+        let player_state = PlayerState {
+            world: world.get_world_name(),
+            dimension: world.dimension.minecraft_name,
+            gamemode: player.gamemode.load(),
+        };
+        let mut contexts = self.calculators.calculate(player);
+        let cfg = self.client.config();
+        add_base_contexts(
+            &mut contexts,
+            &cfg.server,
+            cfg.group.as_deref(),
+            &player_state,
+        );
+        contexts
+    }
+
+    fn add_context_calculator(
         &self,
         name: &str,
         calculate: Box<CalculatorFn<Arc<Player>>>,
@@ -480,25 +476,43 @@ impl PumpkinPermissions for Backend {
         self.calculators.add(name, calculate)
     }
 
-    fn refresh_contexts(&self, player: &Arc<Player>) {
-        self.player_contexts(player);
+    fn check_player(&self, player: &Arc<Player>, node: &str) -> Option<bool> {
+        match self.subject(player.gameprofile.id) {
+            Some(data) => data
+                .check(node, &self.contexts(player), unix_now())
+                .as_option(),
+            None => Some(false),
+        }
     }
 
-    fn command(
-        &self,
-        actor: Option<Uuid>,
-        args: Vec<String>,
-    ) -> BoxFuture<'_, Result<CommandReply, Error>> {
+    fn meta_player(&self, player: &Arc<Player>) -> Option<Metadata> {
+        Some(
+            self.subject(player.gameprofile.id)?
+                .meta(&self.contexts(player), unix_now()),
+        )
+    }
+
+    fn groups_player(&self, player: &Arc<Player>) -> Vec<String> {
+        self.subject(player.gameprofile.id)
+            .map(|s| {
+                s.groups(&self.contexts(player), unix_now())
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn command(&self, actor: Option<Uuid>, line: String) -> CommandFuture {
         let client = self.client.clone();
-        self.on_runtime(async move { client.command(actor, args).await })
-    }
-
-    fn is_online(&self) -> bool {
-        self.client.is_online()
+        let work = self
+            .runtime
+            .spawn(async move { client.command(actor, &line).await });
+        Box::pin(async move { work.await.map_err(io::Error::other)? })
     }
 }
 
-/// Answers every permission check from the replica.
+/// Blocking callbacks run in event order. Permission checks use only local state.
 struct CheckHandler(Arc<Backend>);
 
 impl EventHandler<PlayerPermissionCheckEvent> for CheckHandler {
@@ -507,17 +521,16 @@ impl EventHandler<PlayerPermissionCheckEvent> for CheckHandler {
         _server: &'a Arc<Server>,
         event: &'a mut PlayerPermissionCheckEvent,
     ) -> PumpkinFuture<'a, ()> {
-        let backend = &self.0;
-        let contexts = backend.player_contexts(&event.player);
-        let uuid = rift_uuid(&event.player.gameprofile.id);
-        let answer = backend.client.check(uuid, &event.permission, &contexts);
-        event.result = decide(answer, event.result);
-        backend.observe(&event.permission);
+        if self.0.client.config().register_permissions {
+            self.0.observe(&event.permission);
+        }
+        if let Some(value) = self.0.check_player(&event.player, &event.permission) {
+            event.result = value;
+        }
         Box::pin(std::future::ready(()))
     }
 }
 
-/// Makes the login wait (up to the join timeout) for the player's snapshot.
 struct PreLoginHandler(Arc<Backend>);
 
 impl EventHandler<AsyncPlayerPreLoginEvent> for PreLoginHandler {
@@ -526,18 +539,16 @@ impl EventHandler<AsyncPlayerPreLoginEvent> for PreLoginHandler {
         _server: &'a Arc<Server>,
         event: &'a mut AsyncPlayerPreLoginEvent,
     ) -> PumpkinFuture<'a, ()> {
-        let uuid = rift_uuid(&event.player_uuid);
-        let cancelled = event.cancelled();
+        let id = event.player_uuid;
         Box::pin(async move {
-            if cancelled {
-                return;
+            if !event.cancelled() {
+                let client = self.0.client.clone();
+                let _ = self
+                    .0
+                    .runtime
+                    .spawn(async move { client.pre_login(id).await })
+                    .await;
             }
-            let backend = &self.0;
-            lock(&backend.presence).logging_in(uuid);
-            // `false` (no snapshot in time) is logged by the client, which
-            // applies the offline policy and keeps retrying.
-            let _snapshot = backend.spawn_join(uuid).await;
-            backend.watch_login(uuid);
         })
     }
 }
@@ -545,18 +556,12 @@ impl EventHandler<AsyncPlayerPreLoginEvent> for PreLoginHandler {
 struct JoinHandler(Arc<Backend>);
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle<'a>(
+    fn handle_blocking<'a>(
         &'a self,
         _server: &'a Arc<Server>,
-        event: &'a PlayerJoinEvent,
+        event: &'a mut PlayerJoinEvent,
     ) -> PumpkinFuture<'a, ()> {
-        let backend = &self.0;
-        let uuid = rift_uuid(&event.player.gameprofile.id);
-        if !lock(&backend.presence).joined(uuid) {
-            // No pre-login seen here (the plugin loaded meanwhile).
-            drop(backend.spawn_join(uuid));
-        }
-        backend.player_contexts(&event.player);
+        self.0.client.joined(event.player.gameprofile.id);
         Box::pin(std::future::ready(()))
     }
 }
@@ -564,16 +569,12 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
 struct LeaveHandler(Arc<Backend>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle<'a>(
+    fn handle_blocking<'a>(
         &'a self,
         _server: &'a Arc<Server>,
-        event: &'a PlayerLeaveEvent,
+        event: &'a mut PlayerLeaveEvent,
     ) -> PumpkinFuture<'a, ()> {
-        let backend = &self.0;
-        let uuid = rift_uuid(&event.player.gameprofile.id);
-        lock(&backend.presence).left(uuid);
-        backend.client.leave(uuid);
-        backend.reported.forget(uuid);
+        self.0.client.leave(event.player.gameprofile.id);
         Box::pin(std::future::ready(()))
     }
 }
@@ -598,16 +599,39 @@ struct PermsCommand {
     with_args: bool,
 }
 
+fn command_args(line: &str) -> Vec<String> {
+    // The proxy parses quoted command lines itself. Preserve repeated spaces inside quotes.
+    if line.contains('"') {
+        vec![line.to_owned()]
+    } else {
+        line.split_ascii_whitespace().map(str::to_owned).collect()
+    }
+}
+
+fn reply_component(reply: rift_permissions::wire::CommandArgsReply) -> TextComponent {
+    reply
+        .component
+        .and_then(|json| serde_json::from_value(json).ok())
+        .unwrap_or_else(|| {
+            let text = TextComponent::text(reply.text);
+            if reply.accepted {
+                text
+            } else {
+                text.color_named(NamedColor::Red)
+            }
+        })
+}
+
 impl CommandExecutor for PermsCommand {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let args = if self.with_args {
-            split_args(StringArgumentType::get(context, PERMS_ARGS)?)
+            command_args(StringArgumentType::get(context, PERMS_ARGS)?)
         } else {
             Vec::new()
         };
         let source = context.source.clone();
         let actor = match &source.output {
-            CommandSender::Player(player) => Some(rift_uuid(&player.gameprofile.id)),
+            CommandSender::Player(player) => Some(player.gameprofile.id),
             CommandSender::Console => None,
             _ => {
                 source.send_error(TextComponent::text(
@@ -616,15 +640,15 @@ impl CommandExecutor for PermsCommand {
                 return Ok(0);
             }
         };
+
         let client = self.backend.client.clone();
-        // The reply arrives later; the command returns at once so the
-        // server thread never waits on the network.
         self.backend.runtime.spawn(async move {
-            let message = match client.command(actor, args).await {
-                Ok(reply) => reply_component(&reply),
-                Err(error) => {
-                    TextComponent::text(error_message(&error)).color_named(NamedColor::Red)
-                }
+            let message = match client.command_args(actor, args).await {
+                Ok(reply) => reply_component(reply),
+                Err(error) => TextComponent::text(format!(
+                    "Rift permissions request failed ({error}). Verify the result before retrying."
+                ))
+                .color_named(NamedColor::Red),
             };
             source.send_message(message);
         });
@@ -632,41 +656,38 @@ impl CommandExecutor for PermsCommand {
     }
 }
 
-/// The proxy's Adventure component as Pumpkin text, or its plain text when
-/// Pumpkin cannot read it.
-fn reply_component(reply: &CommandReply) -> TextComponent {
-    serde_json::from_value::<TextComponent>(reply.component.clone())
-        .unwrap_or_else(|_| TextComponent::text(plain_text(&reply.component)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn command_arguments_keep_quoted_values_intact() {
+        assert_eq!(
+            command_args("check   Builder fly"),
+            ["check", "Builder", "fly"]
+        );
+        let quoted = r#"user Builder meta set title "First  Last""#;
+        assert_eq!(command_args(quoted), [quoted]);
+    }
+
+    #[test]
+    fn proxy_replies_use_adventure_with_a_plain_fallback() {
+        let mut reply = rift_permissions::wire::CommandArgsReply {
+            revision: 3,
+            accepted: true,
+            text: "Plain".to_owned(),
+            component: Some(serde_json::json!({"text":"Rich","color":"green"})),
+        };
+        assert_eq!(reply_component(reply.clone()).get_text(), "Rich");
+        reply.component = Some(serde_json::json!({"text":"Invalid","color":7}));
+        assert_eq!(reply_component(reply).get_text(), "Plain");
+    }
 
     #[test]
     fn exports_match_pumpkins_loader() {
         assert_eq!(PUMPKIN_API_VERSION, PLUGIN_API_VERSION);
         assert_eq!(METADATA.name, "rift-permissions-pumpkin");
         assert!(METADATA.dependencies.is_empty());
-        // No WASI host permissions: loading must not prompt the operator.
         assert!(METADATA.permissions.is_empty());
-    }
-
-    #[test]
-    fn proxy_replies_become_pumpkin_text() {
-        let reply = CommandReply {
-            revision: 3,
-            component: json!({"text": "Set fly to true for Alice", "color": "green"}),
-        };
-        assert_eq!(
-            reply_component(&reply).get_text(),
-            "Set fly to true for Alice"
-        );
-        let odd = CommandReply {
-            revision: 3,
-            component: json!({"text": "Done", "color": 7}),
-        };
-        assert_eq!(reply_component(&odd).get_text(), "Done");
     }
 }

@@ -1,0 +1,278 @@
+// 765 synchronizes one anonymous NBT codec. 766 sends a packet per
+// registry and uses each entry's position as its network ID. The common
+// 766 defaults live in trials.nbt with the adjacent 1.21 codecs.
+use link.Fault
+use str
+use wire
+
+static ARMORED_REGISTRIES: [&[u8]; 8] = [
+    "minecraft:trim_pattern", "minecraft:trim_material", "minecraft:chat_type",
+    "minecraft:dimension_type", "minecraft:damage_type", "minecraft:worldgen/biome",
+    "minecraft:wolf_variant", "minecraft:banner_pattern",
+]
+static ARMORED_ORDER: [usize; 8] = [5, 2, 0, 1, 6, 3, 4, 7]
+
+fn armored_registry_index(name: &[u8]) -> usize {
+    for k in 0..ARMORED_REGISTRIES.len() {
+        if trials_equal(name, ARMORED_REGISTRIES[k]) { return k }
+    }
+    ARMORED_REGISTRIES.len()
+}
+
+fn armored_registry_base(k: usize) -> usize {
+    for i in 0..TRIALS_REGISTRIES.len() {
+        if armored_equal(TRIALS_REGISTRIES[i].name, ARMORED_REGISTRIES[k]) { return TRIALS_REGISTRIES[i].offsets[0] }
+    }
+    0
+}
+
+fn armored_registry(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if r.target == 765 {
+        let k = armored_registry_index(string(r))
+        if r.bad { return Err(Fault.Invalid) }
+        if k == 7 { armored_banner_registry(t, r); return Ok(()) }
+        if k >= 6 { r.at = r.end; return Ok(()) }
+        let bit = (1 as u8) << k as u8
+        if t.registries & bit != 0 { return Err(Fault.Invalid) }
+        var encoded: [u8; >..] = []
+        armored_collect(t, r, k, &mut encoded)?
+        armored_append(t, k as u8, &encoded)?
+        t.registries |= bit
+        if t.registries == 63 { armored_flush(t, r.out, cuts, false)? }
+        return Ok(())
+    }
+    if byte(r) != 10 { return Err(Fault.Invalid) }
+    var root: Fields = []
+    fields(r, &mut root)
+    if !done(r) { return Err(Fault.Invalid) }
+    for i in 0..ARMORED_ORDER.len() {
+        let k = ARMORED_ORDER[i]
+        var registry = Field { kind: 0, start: 0, value: 0, stop: 0 }
+        for j in 0..root.len() {
+            if armored_registry_index(field_key(r, root[j])) == k {
+                if registry.kind != 0 || root[j].kind != 10 { return Err(Fault.Invalid) }
+                registry = root[j]
+            }
+        }
+        if i != 0 { cuts.push(r.out.len()) }
+        armored_split(t, r, k, registry)?
+    }
+    Ok(())
+}
+
+struct ArmoredEntry { name: Field, element: Field }
+
+// Registries carried through 1.16/1.17 can skip most of 50..127. Chunk
+// palettes and tags still carry the original numeric IDs. Fill only those
+// holes and keep server names, including names under our prefix, distinct.
+const ARMORED_GAP: &[u8] = "rift:reserved/biome/"
+
+fn armored_biome_gap(out: &mut [u8; >..], base: usize, available: usize, reserved: &[u64; 1024]) -> Result<usize, Fault> {
+    let (_index, offset) = trials_lookup(base, "minecraft:plains")
+    if offset == 0 { return Err(Fault.Invalid) }
+    var n = available
+    while n < 65536 && (reserved[n / 64] >> (n % 64) as u64) & 1 != 0 { n += 1 }
+    if n == 65536 { return Err(Fault.Invalid) }
+    wire.put_varint(out, (ARMORED_GAP.len() + 5) as i32)
+    out.extend(ARMORED_GAP)
+    var scale: usize = 10000
+    while scale > 0 {
+        out.push((48 + n / scale % 10) as u8)
+        scale /= 10
+    }
+    out.push(1)
+    out.extend(trials_payload(trials_record(offset)))
+    Ok(n + 1)
+}
+
+fn armored_split(t: &mut State, r: &mut Reader, k: usize, registry: Field) -> Result<(), Fault> {
+    let empty = Field { kind: 0, start: 0, value: 0, stop: 0 }
+    var entries: [ArmoredEntry; >..] = []
+    var reserved: [u64; 1024] = [0; 1024]
+    var list: Fields = []
+    if registry.kind == 10 {
+        children(r, registry, &mut list)
+        let key = field_text(r, field(r, &list, "type"))
+        let value = field(r, &list, "value")
+        if value.kind != 9 || armored_registry_index(key) != k { return Err(Fault.Invalid) }
+        let finish = r.at
+        let end = r.end
+        r.at = value.value
+        r.end = value.stop
+        let kind = byte(r)
+        let total = int32(r)
+        if r.bad || total < 0 || total > 65536 || kind != 10 && total != 0 || total as usize > r.end - r.at { return Err(Fault.Invalid) }
+        for _i in 0..total as usize { entries.push(ArmoredEntry { name: empty, element: empty }) }
+        for _i in 0..total as usize {
+            list.clear()
+            fields(r, &mut list)
+            let name = field(r, &list, "name")
+            let index = field(r, &list, "id")
+            let body = field(r, &list, "element")
+            let id = field_bits(r, index) as usize
+            if r.bad || index.kind != 3 || name.kind != 8 || body.kind != 10 || id >= 65536 { return Err(Fault.Invalid) }
+            let key = field_text(r, name)
+            if key.len() == 0 { return Err(Fault.Invalid) }
+            if k == 5 {
+                // Bound expansion even if a small codec supplies an extreme ID.
+                if id >= total as usize + 1024 { return Err(Fault.Invalid) }
+                while id >= entries.len() { entries.push(ArmoredEntry { name: empty, element: empty }) }
+                if key.len() == ARMORED_GAP.len() + 5 && str.starts_with(key, ARMORED_GAP) {
+                    if let Some(n) = str.parse_u32(&key[ARMORED_GAP.len()..key.len()]) {
+                        if n < 65536 { reserved[n as usize / 64] |= (1 as u64) << (n % 64) as u64 }
+                    }
+                }
+            }
+            if id >= entries.len() || entries[id].name.kind != 0 { return Err(Fault.Invalid) }
+            entries[id] = ArmoredEntry { name: name, element: body }
+        }
+        if !done(r) { return Err(Fault.Invalid) }
+        r.at = finish
+        r.end = end
+    }
+
+    let base = armored_registry_base(k)
+    armored_holder_reset(t, k)
+    var present: [bool; 64] = [false; 64]
+    var names: [u8; >..] = []
+    wire.put_varint(r.out, 7)
+    wire.put_string(r.out, ARMORED_REGISTRIES[k])
+    let header = r.out.len()
+    r.out.push(0)
+    var available: usize = 0
+    for i in 0..entries.len() {
+        if entries[i].name.kind == 0 {
+            available = armored_biome_gap(r.out, base, available, &reserved)?
+            continue
+        }
+        let name = field_text(r, entries[i].name)
+        let (index, _offset) = trials_lookup(base, name)
+        if index >= 0 { present[index as usize] = true; armored_holder_note(t, k, index as usize, i) }
+        if k == 3 { wire.put_string(&mut names, name) }
+        wire.put_string(r.out, name)
+        r.out.extend(&[1, 10])
+        armored_element(r, k, entries[i].element, r.out)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    if k == 3 { armored_save_dimensions(t, &names)? }
+    var offset = base
+    var index: usize = 0
+    var total = entries.len()
+    while offset != 0 && TRIALS_PACKS[offset] != 0 {
+        let rec = trials_record(offset)
+        if !present[index] {
+            wire.put_string(r.out, trials_name(rec))
+            r.out.push(1)
+            r.out.extend(trials_payload(rec))
+            armored_holder_note(t, k, index, total)
+            total += 1
+        }
+        offset = rec.stop
+        index += 1
+    }
+    r.mark = r.at
+    r.suppress = false
+    finish_count(r, header, total)
+    r.suppress = true
+    if r.bad { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+fn armored_registry_header(out: &mut [u8; >..], k: usize) -> usize {
+    tag_name(out, 10, ARMORED_REGISTRIES[k])
+    name_field(out, "type", ARMORED_REGISTRIES[k])
+    tag_name(out, 9, "value")
+    out.push(10)
+    let pos = out.len()
+    put_bits(out, 0)
+    pos
+}
+
+fn armored_entry_header(out: &mut [u8; >..], name: &[u8], id: usize) {
+    name_field(out, "name", name)
+    tag_name(out, 3, "id")
+    put_bits(out, id as u32)
+    tag_name(out, 10, "element")
+}
+
+fn armored_collect(t: &mut State, r: &mut Reader, k: usize, out: &mut [u8; >..]) -> Result<(), Fault> {
+    let base = armored_registry_base(k)
+    armored_holder_reset(t, k)
+    var present: [bool; 64] = [false; 64]
+    var names: [u8; >..] = []
+    let pos = armored_registry_header(out, k)
+    let n = count(r, 65536)
+    for id in 0..n {
+        let name = string(r)
+        if r.bad || name.len() == 0 || name.len() > 65535 { return Err(Fault.Invalid) }
+        if k == 3 { wire.put_string(&mut names, name) }
+        let (index, offset) = trials_lookup(base, name)
+        if index >= 0 { present[index as usize] = true; armored_holder_note(t, k, index as usize, id) }
+        armored_entry_header(out, name, id)
+        if flag(r) {
+            let at = r.at
+            nbt(r)
+            if r.bad || r.bytes[at] != 10 { return Err(Fault.Invalid) }
+            armored_element(r, k, Field { kind: 10, start: at, value: at + 1, stop: r.at }, out)
+        } else {
+            if offset == 0 { return Err(Fault.Invalid) }
+            armored_vanilla_element(out, k, trials_record(offset))?
+        }
+        if r.bad { return Err(Fault.Invalid) }
+        out.push(0)
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    if k == 3 { armored_save_dimensions(t, &names)? }
+    armored_complete(out, k, pos, n, &present)
+}
+
+fn armored_complete(out: &mut [u8; >..], k: usize, pos: usize, initial: usize, present: &[bool; 64]) -> Result<(), Fault> {
+    var offset = armored_registry_base(k)
+    var index: usize = 0
+    var total = initial
+    while offset != 0 && TRIALS_PACKS[offset] != 0 {
+        let rec = trials_record(offset)
+        // Spit is the only damage type introduced in 1.20.5. Keep it
+        // when explicitly supplied but never add it as a 765 default.
+        if !present[index] && !(k == 4 && armored_equal(trials_name(rec), "minecraft:spit")) {
+            armored_entry_header(out, trials_name(rec), total)
+            armored_vanilla_element(out, k, rec)?
+            out.push(0)
+            total += 1
+        }
+        offset = rec.stop
+        index += 1
+    }
+    for i in 0..4 { out[pos + i] = (total >> ((3 - i) * 8)) as u8 }
+    out.push(0)
+    Ok(())
+}
+
+// The last required registry can arrive before feature flags, the tags
+// packet or Finish Configuration. Produce exactly one codec in each case.
+fn armored_flush(t: &mut State, out: &mut [u8; >..], cuts: &mut [usize; >..], trailing: bool = true) -> Result<(), Fault> {
+    var memory: [u8; >..] = []
+    restore(t, &mut memory)
+    discard(t)
+    var begin: [usize; 6] = [0; 6]
+    var end: [usize; 6] = [0; 6]
+    var pos = wire.reader()
+    while pos.at < memory.len() {
+        let start = pos.at
+        let (kind, a, b) = armored_record(&memory, &mut pos)?
+        if kind >= 6 { extend_store(t, &memory[start..b])? } else { begin[kind as usize] = a; end[kind as usize] = b }
+    }
+    out.extend(&[5, 10])
+    let missing: [bool; 64] = [false; 64]
+    for k in 0..6 {
+        if end[k] != 0 { out.extend(&memory[begin[k]..end[k]]) } else {
+            let header = armored_registry_header(out, k)
+            armored_complete(out, k, header, 0, &missing)?
+            if k == 3 { armored_save_dimensions(t, "")? }
+        }
+    }
+    out.push(0)
+    t.registries = 0
+    if trailing { cuts.push(out.len()) }
+    Ok(())
+}

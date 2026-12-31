@@ -1,20 +1,21 @@
 package io.github.jotrorox.rift.permissions.paper;
 
+import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.client.OfflinePolicy;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import org.bukkit.configuration.ConfigurationSection;
 
 /**
  * {@code plugins/RiftPerms/config.yml}.
  *
- * <p>On a server Rift manages with a {@code messaging} block, {@code server}, {@code group} and the
- * {@code bus} settings may be left out: they fall back to {@code RIFT_SERVER_NAME}, {@code
- * RIFT_SERVER_GROUP}, {@code RIFT_BUS_ADDRESS}, {@code RIFT_BUS_SERVER_NAME}, {@code RIFT_BUS_CERT}
- * and the token in {@code RIFT_BUS_TOKEN}, which Rift sets for each instance, so one template
- * configuration serves a whole group.
+ * <p>Connection settings may come from the backend environment. Explicit configuration wins.
  *
  * @param server this backend's name, the {@code server} context
  * @param group this backend's service group, the {@code group} context; null outside a group
@@ -25,9 +26,12 @@ import org.bukkit.configuration.ConfigurationSection;
  * @param tokenEnv the environment variable holding the bus token
  * @param joinTimeout how long a joining player waits for a snapshot
  * @param requestTimeout how long requests to the proxy wait
- * @param offlinePolicy what players without a snapshot get
- * @param vault whether to register Vault providers
- * @param placeholders whether to register the PlaceholderAPI expansion
+ * @param offlinePolicy what to serve during a connection failure
+ * @param peers alternate bus addresses for a clustered deployment
+ * @param registerPermissions announce plugin declarations on the bus
+ * @param reportContexts custom calculator keys to send to this player's proxy
+ * @param vault Vault providers, write access and decoration priority
+ * @param placeholders register the PlaceholderAPI expansion when installed
  * @param chat the chat format, off unless enabled
  * @param tab the tab list, off unless enabled
  */
@@ -42,10 +46,31 @@ record PaperConfig(
         Duration joinTimeout,
         Duration requestTimeout,
         OfflinePolicy offlinePolicy,
-        boolean vault,
+        List<Address> peers,
+        boolean registerPermissions,
+        Set<String> reportContexts,
+        Vault vault,
         boolean placeholders,
         Chat chat,
         Tab tab) {
+
+    record Address(String host, int port) {
+        static Address parse(String address) {
+            int colon = address.lastIndexOf(':');
+            int port;
+            try {
+                port = colon < 1 ? 0 : Integer.parseInt(address.substring(colon + 1));
+            } catch (NumberFormatException e) {
+                port = 0;
+            }
+            if (port < 1 || port > 65535) throw new IllegalArgumentException("Expected bus address host:port");
+            String host = address.substring(0, colon).replace("[", "").replace("]", "");
+            if (host.isBlank()) throw new IllegalArgumentException("Missing host in bus address");
+            return new Address(host, port);
+        }
+    }
+
+    record Vault(boolean enabled, boolean writes, int decorationPriority) {}
 
     /**
      * {@code chat}: RiftPerms formats chat itself.
@@ -84,24 +109,25 @@ record PaperConfig(
      * @throws IllegalArgumentException for a missing or malformed setting
      */
     static PaperConfig load(ConfigurationSection config, Path folder, Function<String, String> variables) {
-        String address = setting(config, "bus.address", variables, "RIFT_BUS_ADDRESS");
-        int colon = address.lastIndexOf(':');
-        if (colon <= 0) {
-            throw new IllegalArgumentException("bus.address must be host:port, got \"" + address + "\"");
-        }
-        int port;
-        try {
-            port = Integer.parseInt(address.substring(colon + 1));
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("bus.address must be host:port, got \"" + address + "\"", e);
-        }
-        String host = address.substring(0, colon).replace("[", "").replace("]", "");
+        String address = optional(config, "bus.address");
+        if (address == null) address = variable(variables, "RIFT_BUS_ADDRESSES");
+        if (address == null) address = setting(config, "bus.address", variables, "RIFT_BUS_ADDRESS");
+        List<Address> addresses = new ArrayList<>();
+        for (String value : address.split(",", -1)) addresses.add(Address.parse(value.strip()));
+        Address first = addresses.removeFirst();
+        String host = first.host();
+        int port = first.port();
         OfflinePolicy policy = switch (config.getString("offline_policy", "deny")) {
             case "deny" -> OfflinePolicy.deny();
             case "last_snapshot" -> OfflinePolicy.lastSnapshot(folder.resolve(config.getString("snapshot_file", "replica.json")));
             case "fallback_file" -> OfflinePolicy.fallbackFile(folder.resolve(config.getString("fallback_file", "fallback.json")));
             default -> throw new IllegalArgumentException("offline_policy must be deny, last_snapshot or fallback_file");
         };
+        long join = config.getLong("join_timeout_ms", 2000);
+        long request = config.getLong("request_timeout_ms", 5000);
+        if (join < 1 || join > 120000 || request < 1 || request > 120000) {
+            throw new IllegalArgumentException("Timeouts must be between 1 ms and 120 s");
+        }
         String serverName = optional(config, "bus.server_name");
         if (serverName == null) {
             serverName = Objects.requireNonNullElse(variable(variables, "RIFT_BUS_SERVER_NAME"), host);
@@ -123,16 +149,37 @@ record PaperConfig(
                 serverName,
                 folder.resolve(setting(config, "bus.certificate", variables, "RIFT_BUS_CERT")),
                 tokenEnv != null ? tokenEnv : "RIFT_BUS_TOKEN",
-                Duration.ofMillis(config.getLong("join_timeout_ms", 2000)),
-                Duration.ofMillis(config.getLong("request_timeout_ms", 5000)),
+                Duration.ofMillis(join),
+                Duration.ofMillis(request),
                 policy,
-                config.getBoolean("vault", true),
+                List.copyOf(addresses),
+                config.getBoolean("register_permissions", false),
+                reportKeys(config),
+                new Vault(config.getBoolean("vault.enabled", true), config.getBoolean("vault.writes", false),
+                        config.getInt("vault.decoration_priority", 100)),
                 config.getBoolean("placeholders", true),
                 chat,
                 tab);
     }
 
-    /** The setting, or the variable Rift sets for managed servers when the setting is absent. */
+    private static Set<String> reportKeys(ConfigurationSection config) {
+        if (!config.contains("report_contexts")) {
+            return Set.of();
+        }
+        List<?> list = config.getList("report_contexts");
+        if (list == null || list.size() > 64) {
+            throw new IllegalArgumentException("report_contexts must list up to 64 custom keys");
+        }
+        Set<String> keys = new HashSet<>();
+        for (Object value : list) {
+            if (!(value instanceof String key) || !keys.add(ContextSet.customKey(key))) {
+                throw new IllegalArgumentException("report_contexts must list distinct custom keys");
+            }
+        }
+        return Set.copyOf(keys);
+    }
+
+    /** The explicit setting takes precedence over the process environment. */
     private static String setting(
             ConfigurationSection config, String path, Function<String, String> variables, String variable) {
         String value = optional(config, path);
@@ -140,8 +187,7 @@ record PaperConfig(
             value = variable(variables, variable);
         }
         if (value == null) {
-            throw new IllegalArgumentException(path + " is required in config.yml (or " + variable
-                    + ", which Rift sets for managed servers with a messaging block)");
+            throw new IllegalArgumentException(path + " is required in config.yml (or " + variable + ")");
         }
         return value;
     }

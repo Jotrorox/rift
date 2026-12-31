@@ -1,0 +1,53 @@
+use translate
+
+fn flatten_boundary_packet(t: &mut translate.State, down: bool, input: &[u8], limit: u8) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    if translate.batch(t, input, down, translate.PLAY, &mut out, &mut cuts).is_err() { return }
+    // Unchanged packets can pass through without payload inspection.
+    // Every emitted fragment still needs a real recipient packet ID.
+    if out.len() > 0 { assert(out[0] < limit) }
+    var prior: usize = 0
+    for i in 0..cuts.len() {
+        let start = cuts[i]
+        assert(start > prior && start < out.len() && out[start] < limit)
+        prior = start
+    }
+}
+
+fn flatten_boundaries(client: i32, backend: i32, down: bool, packets: u8, output: u8) {
+    var t = translate.new(client, backend)
+    for i in 0..packets as usize {
+        let id = i as u8
+        var overlong: [u8; 10] = [128; 10]
+        overlong[0] = id
+        var negatives: [u8; 41] = [255; 41]
+        negatives[0] = id
+        flatten_boundary_packet(&mut t, down, &[id], output)
+        flatten_boundary_packet(&mut t, down, &[id, 1, 2, 3], output)
+        flatten_boundary_packet(&mut t, down, &overlong, output)
+        flatten_boundary_packet(&mut t, down, &negatives, output)
+    }
+    invalid(&mut t, down, &[packets])
+    invalid(&mut t, down, &[255, 255, 255, 255, 15])
+}
+
+#[test]
+fn legacy_short_and_overlong_payloads() {
+    let baseline = translate.retained_bytes()
+    flatten_boundaries(393, 340, true, 80, 86)
+    flatten_boundaries(393, 340, false, 43, 33)
+    flatten_boundaries(340, 393, true, 86, 80)
+    flatten_boundaries(340, 393, false, 33, 43)
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn village_short_and_overlong_payloads() {
+    let baseline = translate.retained_bytes()
+    flatten_boundaries(477, 404, true, 86, 92)
+    flatten_boundaries(477, 404, false, 46, 43)
+    flatten_boundaries(404, 477, true, 92, 86)
+    flatten_boundaries(404, 477, false, 43, 46)
+    assert(translate.retained_bytes() == baseline)
+}

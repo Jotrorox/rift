@@ -1,0 +1,52 @@
+// The last two full-recipe protocols use the same serializer table.
+// All ingredient alternatives and results are complete item stacks.
+fn trials_ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        trials_stack(r, 0)
+        if r.bad { return }
+    }
+}
+
+fn trials_legacy_recipe(r: &mut Reader, serializer: i32) {
+    if serializer < 0 || serializer > 22 {
+        r.bad = true
+        return
+    }
+    if serializer >= 2 && serializer <= 14 || serializer == 22 {
+        let _ = vint(r)
+        return
+    }
+    if serializer <= 19 {
+        let _ = string(r)
+        if serializer < 19 { let _ = vint(r) }
+    }
+    var n: usize = 1
+    if serializer == 0 {
+        let width = vint(r)
+        let height = vint(r)
+        if width <= 0 || height <= 0 || (width as i64) * (height as i64) > (r.end - r.at) as i64 {
+            r.bad = true
+            return
+        }
+        n = (width as usize) * (height as usize)
+    } else if serializer == 1 { n = count(r) } else if serializer >= 20 { n = 3 }
+    for _i in 0..n {
+        trials_ingredient(r)
+        if r.bad { return }
+    }
+    if serializer != 21 { trials_stack(r, 0) }
+    if serializer == 0 { let _ = flag(r) }
+    if serializer >= 15 && serializer <= 18 {
+        skip(r, 4)
+        let _ = vint(r)
+    }
+}
+
+fn trials_legacy_recipes(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let _ = string(r)
+        let serializer = vint(r)
+        trials_legacy_recipe(r, serializer)
+        if r.bad { return }
+    }
+}

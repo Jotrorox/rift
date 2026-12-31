@@ -3,12 +3,10 @@ package rift
 import (
 	"go.bytecodealliance.org/cm"
 
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/types"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/types"
 )
 
-// Hook names an event a plugin receives. List the hooks a plugin implements
-// in Registration.Hooks. HookChat and HookKick are never implied by an empty
-// list.
+// Hook identifies one entry in Registration.Hooks.
 type Hook = types.Hook
 
 const (
@@ -60,16 +58,14 @@ type Context struct {
 	Args          string  // the text after the command name
 	Word          string  // suggest: the argument being completed
 	Position      uint32  // suggest: its 1-based position
-	// Language is the language set for the player with SetLanguage, known
-	// from login on, else the client's locale once it is known.
+	// Language is the player's preference or the client locale when available.
 	Language *string
-	// Console is true when the operator console runs the command (command,
-	// suggest): ConnectionID is 0, UUID is empty and Name is "CONSOLE". Only
-	// commands registered with CommandSpec.Console get here.
+	// Console is true when an authenticated operator runs a command. Name is
+	// the actor, ConnectionID is zero and UUID is empty.
 	Console bool
 }
 
-// Connection is the metadata available right after TCP accept.
+// Connection holds routing metadata. Missing addresses and ports are zero values.
 type Connection struct {
 	Listener       string
 	PeerAddr       string
@@ -109,10 +105,10 @@ func (d RouteDecision) lower() types.RouteDecision {
 	}
 }
 
-// Decision answers a decision hook. Each hook accepts a subset:
-//   - login, before-transfer, chat: Continue, Deny
-//   - initial-server, kick: Continue, Deny, Server
-//   - command: Continue, Message, Server, Queue, LeaveQueue
+// Decision answers a decision hook. Continue preserves the current outcome.
+// Login, transfer and chat can Deny. Initial server and kick can also
+// select a Server. A player command can reply with Message, Server, Queue
+// or LeaveQueue. Console commands can return Continue, Message or Deny.
 type Decision struct {
 	kind  uint8
 	value string
@@ -164,10 +160,12 @@ func (d Decision) lower() types.Decision {
 	}
 }
 
-// Suggestion is one completion offered by the suggest hook.
+// Suggestion is a completion of 1 to 256 UTF-8 bytes offered by OnSuggest.
 type Suggestion struct {
-	Text    string
-	Tooltip Text // the zero Text for no tooltip
+	Text string
+	// Tooltip is optional. Use up to 256 bytes of literal text or
+	// 32 KiB of component JSON.
+	Tooltip Text
 }
 
 // SuggestKind says how a command's arguments are completed.
@@ -208,7 +206,7 @@ func (s SuggestKind) lower() types.SuggestKind {
 
 // CommandSpec registers a proxy command.
 type CommandSpec struct {
-	Name string // 1..=64 bytes of a-z0-9_-; "server" and "hub" are reserved
+	Name string // 1 to 32 bytes, lowercase ASCII letters, digits, _ or -, starting with a letter or digit
 	// Aliases are other names for the command, each like Name, at most 16.
 	// The hooks always see Name in Context.Command.
 	Aliases    []string
@@ -222,9 +220,9 @@ type CommandSpec struct {
 // Registration is what the init hook returns.
 type Registration struct {
 	Commands []CommandSpec
-	// Hooks to deliver. An empty list delivers every hook except HookChat
-	// and HookKick; nil lets the SDK list the hooks that have a handler. The
-	// dialog, menu and job-done handlers need no entry.
+	// Leave Hooks nil to register each installed handler. A non-nil empty
+	// slice enables ordinary hooks, excluding chat, kick, HTTP and event.
+	// Menu, dialog and job completions require no entry.
 	Hooks []Hook
 }
 
@@ -283,14 +281,15 @@ func (s StatusOverride) lower() types.StatusOverride {
 	return out
 }
 
-// HTTPRequest is an authenticated request to /ext or /ext/* on the web server.
+// HTTPRequest carries the suffix and no headers for /api/plugins/NAME.
+// A web extension receives the full /ext path and filtered lowercase headers.
 type HTTPRequest struct {
 	Method      string
 	Path        string
 	Query       string
 	Body        string
 	Headers     [][2]string
-	ContextJSON string // the status object plus "operator", the authenticated caller, as a JSON object
+	ContextJSON string // actor and plugin, plus operator and network status for /ext
 }
 
 // HTTPResponse answers an HTTPRequest.
@@ -350,8 +349,7 @@ type Event struct {
 	PayloadJSON string // the event body as a JSON object
 }
 
-// ProfileProperty is one property of a player's profile, as the session
-// server signed it.
+// ProfileProperty holds a session service property and its optional signature.
 type ProfileProperty struct {
 	Name      string // for example "textures", the skin and cape
 	Value     string
@@ -365,8 +363,8 @@ type PlayerInfo struct {
 	Name         string
 	Server       string // the backend the player is connected to
 	Protocol     int32
-	IP           string // the address the player connected from, without the port
-	Properties   []ProfileProperty
+	IP           string            // the address the player connected from, without the port
+	Properties   []ProfileProperty // profile properties from the authenticated session
 	// VisibleTo is the permission node a viewer needs to see the player (their
 	// rift.visible-to meta), or nil when everyone sees them. Players and
 	// Player return hidden players too.
@@ -375,8 +373,7 @@ type PlayerInfo struct {
 	// spells it ("en_us"), or nil while Rift does not know it: the client
 	// sends it after login.
 	Locale *string
-	// Language is the language Rift's own messages use for the player: the
-	// one set with SetLanguage, else Locale.
+	// Language is the player's preference or the client locale when available.
 	Language *string
 }
 
@@ -387,7 +384,7 @@ type PlayerRecord struct {
 	Name       string // the name the player last joined with
 	FirstSeen  uint64 // Unix seconds
 	LastSeen   uint64 // Unix seconds: the last join or quit
-	LastIP     string // empty when players.record_ip is off
+	LastIP     string // empty when unavailable
 	LastServer string
 	Online     bool
 	Language   *string // the language set with SetLanguage, if any

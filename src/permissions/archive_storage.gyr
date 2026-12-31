@@ -1,0 +1,161 @@
+// The snapshot owns the committed byte cursor. Write an archive suffix
+// first. If publishing the snapshot fails or the process stops in between,
+// the old cursor hides that suffix and the next writer reuses its space.
+// The file backend holds the same sibling lock as the snapshot replacement.
+use config
+use database
+use encoding.base64
+use mem
+use os.file
+use os.path
+use os.sys
+use raft.disk
+use str
+
+pub struct AuditCursor { pub end: u64, pub revision: u64 }
+const EMPTY_AUDIT: AuditCursor = AuditCursor { end: 0, revision: 0 }
+static var MEMORY_LOG: Option<mem.Buffer<u8>> = None
+static var PEER_LOG: [u8; ..2100] = []
+
+fn memory_log() -> mem.Buffer<u8> {
+    let owned = MEMORY_LOG
+    MEMORY_LOG = None
+    match owned { Some(buf) => buf, None => mem.empty<u8>() }
+}
+
+fn archive_path(s: &State) -> [u8; ..2100] {
+    if s.replicated { return PEER_LOG }
+    var name: [u8; ..2100] = []
+    if s.path.len() != 0 { name.extend(&s.path); name.extend(".audit") }
+    name
+}
+
+fn write_archive_file(name: &[u8], offset: u64, data: &[u8]) -> bool {
+    let exists = match file.lstat(name) {
+        Ok(info) => {
+            if info.kind != file.Kind.File || info.size < offset { return false }
+            true
+        }
+        Err(e) => {
+            if offset != 0 || e.code != sys.ENOENT { return false }
+            false
+        }
+    }
+    let create = if exists { 0 } else { sys.O_CREAT | sys.O_EXCL | disk.CREATE_FLAGS }
+    var f = match file.open_with(name, sys.O_RDWR | create, 0x180) { Ok(f) => f, Err(_) => return false }
+    var magic: [u8; 4] = [0; 4]
+    // Refuse to overwrite an unrelated file at a derived path.
+    let known = !exists || file.size(&f).unwrap_or(1) == 0 ||
+        (file.read_exact_at(&f, &mut magic, 0).is_ok() && equal(&magic, "RPA1"))
+    let ok = known && file.seek(&mut f, file.Seek.Start(offset)).is_ok() &&
+        file.write(&mut f, data).is_ok() && file.truncate(&mut f, offset + data.len() as u64).is_ok() &&
+        file.sync(&f).is_ok()
+    file.close(f).is_ok() && ok && (exists || disk.sync_directory(path.dirname(name)).is_ok())
+}
+
+// Permission archives may exceed a single SQL worker response. Each
+// numbered row holds one base64 page. Only the last page can be partial.
+const AUDIT_PAGE: usize = 196608
+static var PAGE_DATA: [u8; AUDIT_PAGE] = [0; AUDIT_PAGE]
+static var PAGE_TEXT: [u8; 262144] = [0; 262144]
+static var PAGE_NUMBER: usize = 0
+static var PAGE_USED: usize = 0
+
+fn read_page(page: usize) -> usize {
+    if PAGE_USED > 0 && PAGE_NUMBER == page { return PAGE_USED }
+    PAGE_USED = 0
+    var raw: [u8; >..] = []
+    if !database.read(database.Component.Audit, &mut raw, page) { return 0 }
+    let (index, encoded) = match str.split_once(&raw, 10) { Some(p) => p, None => return 0 }
+    if str.parse_u64(index) != Some(page as u64) || encoded.len() > PAGE_TEXT.len() { return 0 }
+    PAGE_NUMBER = page
+    PAGE_USED = base64.decode(encoded, &mut PAGE_DATA).unwrap_or(0)
+    PAGE_USED
+}
+
+fn write_pages(offset: u64, data: &[u8]) -> bool {
+    var at: usize = 0
+    var page = (offset / AUDIT_PAGE as u64) as usize
+    var used = (offset % AUDIT_PAGE as u64) as usize
+    if used > 0 && read_page(page) < used { return false }
+    PAGE_USED = 0
+    while at < data.len() {
+        let n = (AUDIT_PAGE - used).min(data.len() - at)
+        for i in 0..n { PAGE_DATA[used + i] = data[at + i] }
+        let size = base64.encode(&PAGE_DATA[0..used + n], &mut PAGE_TEXT).unwrap_or(0)
+        if size == 0 { return false }
+        var encoded: [u8; >..] = []
+        str.push_u64(&mut encoded, page as u64)
+        encoded.push(10)
+        encoded.extend(&PAGE_TEXT[0..size])
+        if !database.write(database.Component.Audit, &encoded) { return false }
+        at += n
+        used = 0
+        page += 1
+    }
+    true
+}
+
+fn append_archive(s: &State, data: &[u8]) -> bool {
+    if data.len() == 0 {
+        // A missing archive is as unsafe to publish as a missing store.
+        if s.audit.end == 0 || s.path.len() == 0 { return true }
+        let name = archive_path(s)
+        return match file.lstat(&name) {
+            Ok(info) => info.kind == file.Kind.File && info.size >= s.audit.end,
+            Err(_) => false,
+        }
+    }
+    let offset = s.audit.end - data.len() as u64
+    if !s.replicated && database.permissions() { return write_pages(offset, data) }
+    let name = archive_path(s)
+    if name.len() > 0 { return write_archive_file(&name, offset, data) }
+    var buf = memory_log()
+    if offset == 0 { mem.clear(&mut buf) }
+    let ok = offset == mem.len(&buf) as u64 && mem.try_extend(&mut buf, data).is_ok()
+    MEMORY_LOG = Some(buf)
+    ok
+}
+
+fn archive_bytes(s: &State, offset: u64, size: usize, out: &mut [u8; >..]) -> bool {
+    if offset > s.audit.end || size as u64 > s.audit.end - offset { return false }
+    // Cluster initialization reads the old standalone database even
+    // though its target configuration has database.permissions disabled.
+    if !s.replicated && (database.permissions() || (config.SEEDING && database.enabled() && s.path.len() == 0)) {
+        var at: usize = 0
+        while at < size {
+            let pos = offset + at as u64
+            let page = (pos / AUDIT_PAGE as u64) as usize
+            let first = (pos % AUDIT_PAGE as u64) as usize
+            let n = (AUDIT_PAGE - first).min(size - at)
+            if read_page(page) < first + n { return false }
+            out.extend(&PAGE_DATA[first..first + n])
+            at += n
+        }
+        return true
+    }
+    let name = archive_path(s)
+    if name.len() == 0 {
+        let buf = memory_log()
+        let ok = offset + size as u64 <= mem.len(&buf) as u64
+        let start = offset as usize
+        if ok { out.extend(&mem.values(&buf)[start..start + size]) }
+        MEMORY_LOG = Some(buf)
+        return ok
+    }
+    read_archive_file(&name, PORTABLE_OFFSET + offset, size, out)
+}
+
+fn read_archive_file(name: &[u8], offset: u64, size: usize, out: &mut [u8; >..]) -> bool {
+    if file.is_link(name) || !file.is_file(name) { return false }
+    let f = match file.open(name) { Ok(f) => f, Err(_) => return false }
+    var block: [u8; 8192] = [0; 8192]
+    var at: usize = 0
+    while at < size {
+        let n = block.len().min(size - at)
+        if file.read_exact_at(&f, &mut block[0..n], offset + at as u64).is_err() { break }
+        out.extend(&block[0..n])
+        at += n
+    }
+    file.close(f).is_ok() && at == size
+}

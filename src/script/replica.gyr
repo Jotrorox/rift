@@ -1,0 +1,158 @@
+// A replicated Lua counter is an operation, not a follower's proposed
+// post-increment value. Every replica computes it in log order. Carry the
+// admission limits in the command so even witnesses use identical quotas.
+use bus
+use bytes
+use cluster
+use database
+use logger
+use kv
+use mem
+use history
+use lua
+use lua.HostValue
+use str
+
+const STORE_NON_INTEGER: u8 = cluster.WRITE_NON_INTEGER
+const STORE_OVERFLOW: u8 = cluster.WRITE_OVERFLOW
+const UNCONFIRMED_STORE: [u8] = "Lua storage commit unconfirmed after quorum timeout"
+static var STORE_PROJECTION: bool = false
+
+pub fn initialize_store() {
+    var image = kv.empty()
+    let ready = kv.initialize(&mut image)
+    assert(ready)
+    kv.replace(0, image)
+    STORE_PROJECTION = true
+}
+
+pub fn store_image(out: &mut [u8; >..]) {
+    if store_size() == 0 { initialize_store() }
+    var image = kv.take(0)
+    kv.snapshot_image(out, &mut image)
+    kv.replace(0, image)
+}
+
+pub fn restore_store(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    var raw = mem.empty<u8>()
+    let ok = kv.restore(r, &mut raw).is_ok() && decode_store(mem.values(&raw))
+    let _ = mem.release(raw)
+    if !ok { return Err(bytes.Error.Tag) }
+    STORE_PROJECTION = true
+    Ok(())
+}
+
+pub fn project_store() {
+    if !STORE_PROJECTION || database.CHECK_ONLY || cluster.is_witness() || database.recovering() { return }
+    STORE_PROJECTION = false
+    if !STORAGE.sql { return }
+    var image = kv.take(0)
+    let ok = save_store(&mut image)
+    kv.replace(0, image)
+    if !ok {
+        // Retry the latest committed image, never the counter operation.
+        STORE_PROJECTION = database.recovering()
+        logger.error("cannot mirror the committed Lua store to SQL")
+    }
+}
+
+pub fn apply_store(r: &mut bytes.Reader) -> Result<cluster.Outcome, bytes.Error> {
+    if store_size() == 0 { initialize_store() }
+    var image = kv.take(0)
+    let outcome = apply_lua_record(r, &mut image)
+    kv.replace(0, image)
+    outcome
+}
+
+fn apply_lua_record(r: &mut bytes.Reader, image: &mut kv.Image) -> Result<cluster.Outcome, bytes.Error> {
+    let op = r.read_u8()? as u32
+    let entries = r.read_u32be()? as usize
+    let quota_bytes = r.read_u32be()? as usize
+    let name = bus.read_string(r)?
+    let key = bus.read_string(r)?
+    let arg = r.rest()
+    if entries == 0 || entries > STORE_ENTRIES || quota_bytes == 0 || quota_bytes > STORE_BYTES ||
+        !valid_key(name, key) || arg.len() > STORE_VALUE || (op != STORE_ADD && op != STORE_PUT && op != STORE_DELETE) {
+        return Err(bytes.Error.Tag)
+    }
+    let (i, found) = kv.lookup(image, name, key)
+    var reply = cluster.APPLIED_WRITE
+    if op == STORE_DELETE && !found { return Ok(reply) }
+    var number: [u8; >..] = []
+    if op == STORE_ADD {
+        let delta = match str.parse_i64(arg) { Some(n) => n, None => return Err(bytes.Error.Tag) }
+        let current = if found {
+            match str.parse_i64(kv.value(image, i)) {
+                Some(n) => n,
+                None => return Ok(cluster.Outcome { status: STORE_NON_INTEGER, value: 0 }),
+            }
+        } else { 0 }
+        if current < -MAX_EXACT || current > MAX_EXACT || delta < -MAX_EXACT || delta > MAX_EXACT ||
+            current + delta < -MAX_EXACT || current + delta > MAX_EXACT {
+            return Ok(cluster.Outcome { status: STORE_OVERFLOW, value: 0 })
+        }
+        reply.value = current + delta
+        str.push_i64(&mut number, reply.value)
+    } else if op == STORE_DELETE { reply.value = 1 }
+    let value: &[u8] = if op == STORE_ADD { &number } else { arg }
+    let limits = kv.Quota { entries: entries, bytes: quota_bytes }
+    if !kv.edit(image, "", name, key, value, op == STORE_DELETE, limits)? {
+        return Ok(cluster.REFUSED_WRITE)
+    }
+    STORE_PROJECTION = true
+    Ok(reply)
+}
+
+async fn replicated_call(m: &mut lua.VM, req: lua.Request) -> Result<HostValue, lua.Error> {
+    if req.id == SET_LANGUAGE {
+        if req.count < 1 || req.count > 2 { return Err(error("expected a player and an optional language")) }
+        let target = lua.value_bytes(m, lua.arg_value(m, 0)?)?
+        let b = if req.count == 2 { lua.arg_value(m, 1)? } else { HostValue.Nil }
+        let tag: &[u8] = if is_nil(b) { "" } else { lua.value_bytes(m, b)? }
+        if !history.valid_language(tag) { return Err(error("invalid language tag")) }
+        return Ok(HostValue.Bool(await history.change_language(target, tag)))
+    }
+    let data = lua_entry(m, req)?
+    let ack = await cluster.write_data(&data)
+    match ack.status {
+        cluster.ACCEPTED_WRITE => {}
+        cluster.WRITE_DENIED => return Err(error("Lua storage quota exceeded")),
+        STORE_NON_INTEGER => return Err(error("stored value is not an integer")),
+        STORE_OVERFLOW => return Err(error("storage counter out of range")),
+        _ => return Err(error(&UNCONFIRMED_STORE)),
+    }
+    if req.id == STORE_DELETE { return Ok(HostValue.Bool(ack.value != 0)) }
+    if req.id == STORE_ADD { return Ok(HostValue.Integer(ack.value)) }
+    Ok(HostValue.Nil)
+}
+
+fn lua_entry(m: &mut lua.VM, req: lua.Request) -> Result<[u8; ..STORE_VALUE + 270], lua.Error> {
+    if req.count != (if req.id == STORE_DELETE { 2 } else { 3 }) { return Err(error("invalid storage argument count")) }
+    let name = lua.value_bytes(m, lua.arg_value(m, 0)?)?
+    let key = lua.value_bytes(m, lua.arg_value(m, 1)?)?
+    if !valid_key(name, key) { return Err(error("invalid or reserved storage namespace or key")) }
+    var data: [u8; >..] = []
+    data.push(cluster.STORE_LUA)
+    data.push(req.id as u8)
+    var limits: [u8; 8] = [0; 8]
+    // Older voters reject larger admission limits during log replay.
+    let extended = cluster.external_payloads()
+    let entries = if extended { STORAGE.entries } else { STORAGE.entries.min(65536) }
+    let size = if extended { STORAGE.bytes } else { STORAGE.bytes.min(8388608) }
+    bytes.set_u32be(&mut limits, 0, entries as u32)
+    bytes.set_u32be(&mut limits, 4, size as u32)
+    data.extend(&limits)
+    bus.put_string(&mut data, name)
+    bus.put_string(&mut data, key)
+    if req.id == STORE_PUT {
+        let value = lua.value_bytes(m, lua.arg_value(m, 2)?)?
+        if value.len() > STORE_VALUE { return Err(error("storage value exceeds 64 KiB")) }
+        data.extend(value)
+    } else if req.id == STORE_ADD {
+        let delta = match lua.arg_value(m, 2)? { HostValue.Integer(n) => n, _ => return Err(error("increment requires an integer delta")) }
+        str.push_i64(&mut data, delta)
+    }
+    var result: [u8; ..STORE_VALUE + 270] = []
+    result.extend(&data)
+    Ok(result)
+}

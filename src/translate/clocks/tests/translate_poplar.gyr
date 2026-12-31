@@ -1,0 +1,204 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+#[test]
+fn translation_poplar_particles() {
+    let header: [u8; 38] = [1, 0, 64, 81, 224, 0, 0, 0, 0, 0, 64, 68, 160, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 62, 0, 0, 0, 62, 128, 0, 0, 63, 0, 0, 0]
+    for version in 775..777 {
+        var up = translate.new(777, version)
+        var down = translate.new(version, 777)
+        var old: [u8; >..] = [47]
+        old.extend(&header)
+        old.extend(&[63, 64, 0, 0, 0, 0, 0, 128])
+        old.push(if version == 775 { 60 } else { 67 })
+        var new: [u8; >..] = [48, 70]
+        new.extend(&header)
+        new.extend(&[63, 64, 0, 0, 63, 64, 0, 0, 63, 64, 0, 0, 128, 1, 0])
+        check_translation(&mut up, true, &old, &new)
+        check_translation(&mut down, true, &new, &old)
+        // Different axis speeds collapse to the largest one.
+        new[40] = 62
+        new[48] = 61
+        new[54] = 2
+        check_translation(&mut down, true, &new, &old)
+        reject_translation(&mut down, true, &new[0..54])
+        new[54] = 3
+        reject_translation(&mut down, true, &new)
+        new[54] = 0
+        new[2] = 2
+        reject_translation(&mut down, true, &new)
+        reject_translation(&mut up, true, &old[0..47])
+    }
+}
+
+#[test]
+fn translation_poplar_block_particle() {
+    var up = translate.new(777, 775)
+    var down = translate.new(775, 777)
+    var old: [u8; >..] = [47]
+    var new: [u8; >..] = [48, 1]
+    wire.put_varint(&mut new, 6865)
+    for _i in 0..46 { old.push(0) }
+    for _i in 0..52 { new.push(0) }
+    old.push(1)
+    wire.put_varint(&mut old, 5309)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+}
+
+#[test]
+fn translation_poplar_items() {
+    // All items with a common registry name, including the two-step hop.
+    for old in 775..777 {
+        let n: i32 = if old == 775 { 1506 } else { 1537 }
+        var up = translate.new(777, old)
+        var down = translate.new(old, 777)
+        var older: [u8; >..] = [18, 0, 0]
+        var newer: [u8; >..] = [18, 0, 0]
+        wire.put_varint(&mut older, n)
+        wire.put_varint(&mut newer, n)
+        for id in 0..n {
+            older.push(1)
+            newer.push(1)
+            wire.put_varint(&mut older, id)
+            wire.put_varint(&mut newer, catalog.remap_item(old, 777, id).unwrap())
+            older.extend(&[0, 0])
+            newer.extend(&[0, 0])
+        }
+        older.push(0)
+        newer.push(0)
+        check_translation(&mut up, true, &older, &newer)
+        check_translation(&mut down, true, &newer, &older)
+    }
+    var up = translate.new(777, 776)
+    var down = translate.new(776, 777)
+    // Attack and interaction animations inherit the old swing.
+    check_translation(&mut up, true, &[96, 1, 1, 2, 0, 40, 1, 6, 45, 0, 1, 2, 3], &[98, 1, 1, 2, 0, 40, 1, 6, 41, 1, 6])
+    check_translation(&mut down, true, &[98, 1, 1, 3, 0, 40, 1, 6, 41, 2, 3, 84, 1, 0, 0, 0, 1], &[96, 1, 1, 1, 0, 40, 1, 6])
+    check_translation(&mut up, false, &[57, 0, 1, 1, 1, 1, 0, 40, 2, 2, 6], &[56, 0, 1, 1, 1, 1, 0, 40, 2, 2, 6])
+    check_translation(&mut down, false, &[56, 0, 1, 1, 1, 1, 0, 40, 2, 2, 6], &[57, 0, 1, 1, 1, 2, 0, 40, 2, 2, 6, 41, 2, 2, 6])
+    // Bricks are empty pot sides in the template layout.
+    check_translation(&mut up, true, &[96, 1, 1, 1, 0, 74, 4, 158, 8, 1, 158, 8, 158, 8], &[98, 1, 1, 1, 0, 76, 0, 1, 1, 1, 0, 0, 0, 0])
+    check_translation(&mut down, true, &[98, 1, 1, 1, 0, 76, 0, 1, 1, 1, 0, 0, 0, 0], &[96, 1, 1, 1, 0, 74, 4, 158, 8, 1, 158, 8, 158, 8])
+    reject_translation(&mut down, true, &[98, 1, 1, 1, 0, 76, 0, 1, 1, 1, 0, 0, 0])
+    // A surviving sulfur cube template still needs the target's item IDs.
+    check_translation(&mut down, true, &[98, 1, 1, 1, 0, 80, 1, 1, 0, 0], &[96, 1, 1, 1, 0, 78, 1, 1, 0, 0])
+}
+
+#[test]
+fn translation_poplar_registry_cycle() {
+    var up = translate.new(777, 775)
+    var packet: [u8; >..] = [7]
+    wire.put_string(&mut packet, "minecraft:worldgen/biome")
+    packet.push(1)
+    wire.put_string(&mut packet, "minecraft:forest")
+    packet.push(0)
+    var registry: [u8; >..] = []
+    translate.rewrite(&mut up, &packet, true, translate.CONFIG, &mut registry).unwrap()
+    assert(str.contains(&registry, "minecraft:forest"))
+    assert(str.contains(&registry, "minecraft:sulfur_caves"))
+    assert(str.contains(&registry, "minecraft:dappled_forest"))
+    var tags: [u8; >..] = [13, 2]
+    wire.put_string(&mut tags, "minecraft:worldgen/biome")
+    tags.push(0)
+    wire.put_string(&mut tags, "minecraft:block")
+    tags.push(0)
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &tags, true, translate.CONFIG, &mut data, &mut cuts).unwrap()
+    assert(cuts.len() == 3 && data[cuts[2]] == 14)
+    assert(str.contains(&data[0..cuts[0]], "minecraft:worldgen/block_state_provider"))
+    assert(str.contains(&data[cuts[0]..cuts[1]], "minecraft:block_transformer"))
+    assert(str.contains(&data[cuts[1]..cuts[2]], "minecraft:decorated_pot_pattern"))
+    assert(str.contains(&data[cuts[2]..data.len()], "minecraft:blocks_motion"))
+    assert(str.contains(&data[cuts[2]..data.len()], "minecraft:has_structure/abandoned_camp_dappled_forest\x01\x02"))
+    var finish: [u8; >..] = []
+    translate.rewrite(&mut up, &[3], true, translate.CONFIG, &mut finish).unwrap()
+    assert(str.eq(&finish, &[3]))
+    var down = translate.new(775, 777)
+    var dropped: [u8; >..] = []
+    translate.rewrite(&mut down, &data[cuts[0]..cuts[1]], true, translate.CONFIG, &mut dropped).unwrap()
+    assert(dropped.len() == 0)
+}
+
+#[test]
+fn translation_poplar_movement() {
+    var up = translate.new(777, 776)
+    var down = translate.new(776, 777)
+    check_translation(&mut up, true, &[54, 25, 255, 205, 0, 0, 0, 0, 160, 240, 1], &[55, 25, 1, 255, 205, 0, 0, 0, 0, 160, 240])
+    check_translation(&mut down, true, &[55, 25, 1, 255, 205, 0, 0, 0, 0, 160, 240], &[54, 25, 255, 205, 0, 0, 0, 0, 160, 240, 1])
+    check_translation(&mut up, true, &[56, 25, 160, 240, 1], &[57, 25, 1, 160, 240])
+    check_translation(&mut down, true, &[57, 25, 1, 160, 240], &[56, 25, 160, 240, 1])
+    // Two 24,576-unit steps span more than one signed short.
+    var raw: [u8; 20] = [55, 25, 5, 1, 96, 0, 0, 0, 0, 0, 1, 96, 0, 0, 0, 0, 0, 160, 240, 0]
+    var packets: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &raw[0..19], true, translate.PLAY, &mut packets, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 9)
+    assert(str.eq(&packets, &[53, 25, 96, 0, 0, 0, 0, 0, 1, 54, 25, 96, 0, 0, 0, 0, 0, 160, 240, 1]))
+    reject_translation(&mut down, true, &raw)
+    reject_translation(&mut down, true, &raw[0..18])
+    reject_translation(&mut down, true, &[35, 42, 1, 0])
+    // Echo a real position exactly once in the acknowledgement.
+    check_translation(&mut down, false, &[0, 9], &[])
+    var movement: [u8; 34] = [0; 34]
+    movement[0] = 31
+    movement[1] = 64
+    movement[32] = 8
+    movement[33] = 1
+    var accepted: [u8; >..] = [0, 9]
+    accepted.extend(&movement[1..33])
+    check_translation(&mut down, false, &movement, &accepted)
+    var echo: [u8; >..] = []
+    var at: [usize; >..] = []
+    translate.batch(&mut down, &[13], false, translate.PLAY, &mut echo, &mut at).unwrap()
+    assert(at.len() == 1 && at[0] == 34 && str.eq(&echo[0..34], &movement) && echo[34] == 13)
+    check_translation(&mut down, false, &[13], &[13])
+}
+
+#[test]
+fn translation_poplar_world_and_actions() {
+    var up = translate.new(777, 775)
+    var down = translate.new(775, 777)
+    var old = release_join(775)
+    var new = release_join(777)
+    new[0] = 50
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, true, &[2, 42, 0], &[123, 42, 0, 1, 6])
+    check_translation(&mut down, true, &[123, 42, 1, 2, 8], &[2, 42, 3])
+    check_translation(&mut up, true, &[2, 42, 5], &[2, 42, 2])
+    check_translation(&mut down, true, &[2, 42, 2], &[2, 42, 5])
+    check_translation(&mut up, false, &[46], &[63, 0])
+    check_translation(&mut down, false, &[63, 0], &[46])
+    check_translation(&mut down, false, &[63, 1], &[])
+    check_translation(&mut up, false, &[41, 1, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0], &[])
+    check_translation(&mut up, false, &[41, 3, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0], &[41, 2, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0])
+    reject_translation(&mut up, false, &[41, 3, 0, 0, 0, 0, 0, 0, 0, 5, 7, 0])
+    check_translation(&mut down, false, &[61, 0, 0, 0, 0, 0, 0, 0, 5, 1, 1, 65, 0, 0, 0], &[62, 0, 0, 0, 0, 0, 0, 0, 5, 1, 65, 0, 0, 0, 1])
+    check_translation(&mut up, false, &[62, 0, 0, 0, 0, 0, 0, 0, 5, 1, 65, 0, 0, 0, 1], &[61, 0, 0, 0, 0, 0, 0, 0, 5, 1, 1, 65, 0, 0, 0])
+    check_translation(&mut down, true, &[83], &[])
+}
+
+#[test]
+fn translation_poplar_masks_and_palettes() {
+    var up = translate.new(777, 776)
+    var down = translate.new(776, 777)
+    let old: [u8; 17] = [48, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 2, 1, 0, 0, 0]
+    let new: [u8; 12] = [49, 0, 0, 0, 0, 3, 1, 2, 3, 0, 0, 0]
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    reject_translation(&mut down, true, &new[0..11])
+    var a: [u8; >..] = [45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 135, 64, 0, 2, 0, 0, 15, 0, 0, 0, 0, 64, 0, 0, 1]
+    var b: [u8; >..] = [46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 135, 64, 0, 2, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1]
+    for _i in 0..8193 {
+        a.push(0)
+        b.push(0)
+    }
+    check_translation(&mut up, true, &a, &b)
+    check_translation(&mut down, true, &b, &a)
+    b[16] = 15
+    reject_translation(&mut down, true, &b)
+}

@@ -1,0 +1,11 @@
+// The component runner can be cancelled by its outer hook deadline while
+// awaiting a broker operation. Drop the subscription or pending Raft reply
+// on every exit, including cancellation.
+use bus
+
+pub affine struct Guard { pub slot: usize, pub stream: bool }
+
+pub fn close(guard: Guard) {
+    let Guard { slot, stream } = guard
+    bus.end_call(slot, stream)
+}

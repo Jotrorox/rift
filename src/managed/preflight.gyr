@@ -1,0 +1,100 @@
+use collections.vec
+use config
+use crypto.sha256
+use fmt
+use os.dir
+use os.file
+use os.path
+use os.sys
+use os.temp
+use str
+
+pub fn check_state_file() -> &[u8] { &NEXT_STATE }
+
+// Corresponds to compatible() in settings.gyr. Keep mutable scaling rules,
+// templates and policy out of a group's fixed identity. Serialize only a
+// digest of these inputs, never a command, environment or directory name.
+pub fn launch_digest() -> [u8; 32] {
+    var state = sha256.new()
+    var buf: [u8; >..<] = []
+    fmt.push(&mut buf, "{} {} ", NEXT_HOST.instance_limit, NEXT_HOST.memory_limit_mb)
+    sha256.update(&mut state, &buf)
+    // A strict check starts with a compact table. Removing a preceding
+    // static backend may change the numeric slots of all managed games.
+    var slots: [usize; ..config.MAX_BACKENDS] = []
+    for i in 0..config.NBACKENDS { if NEXT[i].name.len() != 0 { slots.push(i) } }
+    vec.sort(&mut slots[0..slots.len()], fn(a: usize, b: usize) -> bool {
+        str.less(&config.BACKENDS[a].name, &config.BACKENDS[b].name)
+    })
+    for i in slots {
+        let d = &NEXT[i]
+        let p = d.policy
+        let l = &d.limits
+        buf.clear()
+        fmt.push(&mut buf, "{} {} {} {} {} {} {} {} {} {} ", d.place.mobile, d.reservation_mb,
+            p.storage == Storage.Ephemeral, p.storage == Storage.Disposable, p.keep_ms, if d.group.slots > 0 { i - d.group.first } else { 0 }, d.group.slots,
+            l.isolate, l.memory_mb, l.pids)
+        // A group's live instance may have a new generation name and
+        // directory. Compare the configured slot and directory pattern.
+        // The last cgroup component also includes the running process id.
+        let fields: [&[u8]; 6] = [&config.BACKENDS[i].name, &d.address, &d.pattern, &d.place.owner, &l.grants, path.dirname(&l.cgroup)]
+        for field in fields { buf.extend(&sha256.digest_of(field)) }
+        if d.group.slots == 0 { buf.extend(&sha256.digest_of(&d.directory)) }
+        if d.group.slots == 0 || p.keep_ms != 0 {
+            fmt.push(&mut buf, "{} {} {} {} {} {} {} {} {} ", p.autostart, p.wake, p.inherit, p.idle_ms,
+                p.start_ms, p.stop_ms, p.retry_ms, p.retries, d.env_start)
+            buf.extend(&sha256.digest_of(&d.argv))
+            buf.extend(&sha256.digest_of(&d.stop))
+        }
+        sha256.update(&mut state, &buf)
+    }
+    sha256.finish(&mut state)
+}
+
+pub fn check_standby() -> bool { NEXT_DATABASE.standby }
+
+fn control_writable(folder: &[u8], name: &[u8]) -> bool {
+    let dest = fmt.text(n = 1100, "{}/{}", folder, name)
+    if !file.is_file(dest.bytes()) || file.is_link(dest.bytes()) { return false }
+    let f = match file.open_with(dest.bytes(), sys.O_WRONLY | sys.O_NONBLOCK, 0) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    file.close(f).is_ok()
+}
+
+// Probe the same delegated subtree that will host the game. A controller
+// listed at the parent may still be disabled for children. Never change
+// the parent's controls, attach tasks or write limits during a check.
+fn probe_limits(folder: &[u8], memory: bool, pids: bool) -> bool {
+    if !file.is_file(fmt.text(n = 1100, "{}/cgroup.controllers", folder).bytes()) { return false }
+    var child: [u8; >..] = []
+    if temp.create_dir_in(folder, "rift-check-", &mut child).is_err() { return false }
+    let ok = control_writable(&child, "cgroup.procs") &&
+        (!memory || control_writable(&child, "memory.max")) &&
+        (!pids || control_writable(&child, "pids.max"))
+    dir.remove(&child).is_ok() && ok
+}
+
+pub fn check_limits() -> bool {
+    for i in 0..config.NBACKENDS {
+        let d = &NEXT[i]
+        if d.name.len() == 0 || d.limits.cgroup.len() == 0 || d.place.owner.len() > 0 && !NEXT_EXPORT[i] { continue }
+        let folder = path.dirname(&d.limits.cgroup)
+        let memory = d.limits.memory_mb > 0
+        let pids = d.limits.pids > 0
+        // A service group commonly shares one delegation across all slots.
+        var known = false
+        for j in 0..i {
+            let other = &NEXT[j]
+            if other.name.len() == 0 || other.place.owner.len() > 0 && !NEXT_EXPORT[j] { continue }
+            if (!memory || other.limits.memory_mb > 0) && (!pids || other.limits.pids > 0) &&
+                str.eq(folder, path.dirname(&other.limits.cgroup)) { known = true; break }
+        }
+        if !known && !probe_limits(folder, memory, pids) {
+            fmt.eprintln("rift: error: delegated cgroup {} cannot apply the requested limits for {}", folder, &d.name)
+            return false
+        }
+    }
+    true
+}

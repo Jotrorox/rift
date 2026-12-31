@@ -1,0 +1,49 @@
+use str
+use translate
+use wire
+
+fn padded_column(out: &mut [u8; >..], tail: usize, mixed: bool) {
+    out.extend(&[34, 0, 0, 0, 3, 0, 0, 0, 4, 10, 0, 0, 0])
+    let large: usize = if mixed { 2050 } else { 0 }
+    wire.put_varint(out, (24 * 8 + tail + large) as i32)
+    if mixed {
+        // A non-singleton wire container reserves no padding even when
+        // all 4096 values happen to refer to the same entry.
+        out.extend(&[0, 0, 4, 1, 0, 128, 2])
+        for _i in 0..2048 { out.push(0) }
+        out.extend(&[0, 0, 0])
+    }
+    let rest: usize = if mixed { 23 } else { 24 }
+    for _i in 0..rest * 8 + tail { out.push(0) }
+    out.extend(&[0, 1, 0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn caves18_singleton_padding_and_exact_height() {
+    var down = translate.new(756, 757)
+    var join: [u8; >..] = []
+    var joined: [u8; >..] = []
+    world(&mut join, 757, true, true, "forest")
+    translate.rewrite(&mut down, &join, true, translate.PLAY, &mut joined).unwrap()
+    var expected: [u8; >..] = [37, 3, 4, 1, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 3, 0, 0, 0, 4, 0, 10, 0, 0, 0]
+    wire.put_varint(&mut expected, 1536)
+    for _i in 0..1538 { expected.push(0) }
+    for mode in 0..2 {
+        let bytes: usize = if mode == 0 { 24 } else { 23 }
+        for i in 0..4 {
+            let tail: usize = if i == 0 { 0 } else if i == 1 { bytes } else if i == 2 { bytes - 1 } else { bytes + 1 }
+            var packet: [u8; >..] = []
+            padded_column(&mut packet, tail, mode != 0)
+            if i > 1 { reject(&mut down, true, &packet); continue }
+            var out: [u8; >..] = []
+            var cuts: [usize; >..] = []
+            translate.batch(&mut down, &packet, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+            assert(cuts.len() == 1 && cuts[0] == 10 && str.eq(&out, &expected))
+            if i == 1 {
+                let last = packet.len() - 9
+                packet[last] = 1
+                reject(&mut down, true, &packet)
+            }
+        }
+    }
+}

@@ -1,0 +1,223 @@
+// 1.21.2 splits periodic entity sync from teleports, carries a velocity
+// with each teleport and encodes movement and vehicle keys as bit sets.
+use encoding.num
+use fmt.float
+use math.scalar64
+use wire
+
+fn trials_position(r: &mut Reader) -> [f64; 3] {
+    var p: [f64; 3] = [0.0; 3]
+    for i in 0..3 { p[i] = trials_double(r) }
+    p
+}
+
+fn trials_velocity(out: &mut [u8; >..], id: i32, delta: &[f64]) {
+    out.push(90)
+    wire.put_varint(out, id)
+    for i in 0..3 {
+        let v = delta[i]
+        let n: i32 = if v > 3.9 { 31200 } else if v < -3.9 { -31200 } else { (v * 8000.0) as i32 }
+        out.extend(&[(n >> 8) as u8, n as u8])
+    }
+}
+
+fn trials_ground(t: &mut State) {
+    t.slots[2] = 0
+    t.mode = 0
+    for i in 3..8 {
+        if t.backend == 768 { t.pending[i] = 0 }
+    }
+}
+
+fn trials_passengers(t: &mut State, r: &mut Reader, removal: bool) {
+    let vehicle = if removal { 0 } else { vint(r) }
+    var rides = false
+    for _i in 0..count(r) {
+        let id = vint(r)
+        if r.bad { return }
+        if removal {
+            if t.slots[2] != 0 && id == t.slots[1] { trials_ground(t) }
+            untrack(t, id)
+        } else if t.slots[5] != 0 && id == t.player { rides = true }
+    }
+    if removal { return }
+    if rides {
+        if t.slots[2] != 0 && t.slots[1] != vehicle { trials_ground(t) }
+        t.slots[1] = vehicle
+        t.slots[2] = 1
+    } else if t.slots[2] != 0 && t.slots[1] == vehicle { trials_ground(t) }
+}
+
+fn trials_vehicle(t: &mut State, r: &mut Reader) {
+    // When the older side is the backend, pending[] belongs to the ping
+    // ring. Only a newer backend can send a relative vehicle teleport.
+    for i in 0..3 { t.pending[3 + i] = num.to_bits(trials_double(r)) as i64 }
+    for i in 0..2 { t.pending[6 + i] = num.to_bits(angle(r) as f64) as i64 }
+}
+
+fn trials_pack_degrees(v: f32) -> u8 {
+    // Reduce in double precision before narrowing even for an unusually
+    // large (but finite) rotation. Negative small angles round downward.
+    let turns = (v as f64) / 360.0
+    ((turns - turns.floor()) * 256.0).floor() as i32 as u8
+}
+
+fn trials_sync(t: &mut State, r: &mut Reader, teleport: bool) {
+    let id = vint(r)
+    var pos = trials_position(r)
+    if r.source == 767 {
+        let yaw = byte(r) as i8 as f32
+        let pitch = byte(r) as i8 as f32
+        let ground = flag(r)
+        if !done(r) { return }
+        r.out.push(32)
+        wire.put_varint(r.out, id)
+        for i in 0..3 { trials_put_double(r.out, pos[i]) }
+        for _i in 0..3 { trials_put_double(r.out, 0.0) }
+        put_bits(r.out, float.f32_bits(yaw * 360.0 / 256.0))
+        put_bits(r.out, float.f32_bits(pitch * 360.0 / 256.0))
+        r.out.push(if ground { 1 } else { 0 })
+        r.mark = r.at
+        return
+    }
+    let _ = trials_position(r)
+    var rotation = [angle(r), angle(r)]
+    let flags = if teleport { int32(r) } else { 0 }
+    let ground = flag(r)
+    if !done(r) { return }
+    r.mark = r.at
+    let relative = flags & 31 != 0
+    let vehicle = t.slots[2] != 0 && id == t.slots[1]
+    if relative && !vehicle { return }
+    if relative { r.out.push(49) } else {
+        r.out.push(112)
+        wire.put_varint(r.out, id)
+    }
+    for i in 0..3 {
+        if flags & (1 << (i as i32)) != 0 { pos[i] += num.from_bits(t.pending[3 + i] as u64) }
+        if (num.to_bits(pos[i]) >> 52) & 2047 == 2047 { r.bad = true; return }
+        if vehicle { t.pending[3 + i] = num.to_bits(pos[i]) as i64 }
+        trials_put_double(r.out, pos[i])
+    }
+    for i in 0..2 {
+        if flags & (8 << (i as i32)) != 0 { rotation[i] += num.from_bits(t.pending[6 + i] as u64) as f32 }
+        if float.f32_bits(rotation[i]) & 0x7f800000 == 0x7f800000 { r.bad = true; return }
+        if vehicle { t.pending[6 + i] = num.to_bits(rotation[i] as f64) as i64 }
+        if relative { put_bits(r.out, float.f32_bits(rotation[i])) } else { r.out.push(trials_pack_degrees(rotation[i])) }
+    }
+    if !relative { r.out.push(if ground { 1 } else { 0 }) }
+}
+
+fn trials_minecart(r: &mut Reader, cuts: &mut [usize; >..]) {
+    let id = vint(r)
+    let n = count(r)
+    if n == 0 { r.mark = r.at; return }
+    // A client without track interpolation can still see the end point
+    // and motion of the last step.
+    skip(r, (n - 1) * 54)
+    let pos = trials_position(r)
+    let delta = trials_position(r)
+    let yaw = byte(r)
+    let pitch = byte(r)
+    let _ = angle(r)
+    if !done(r) { return }
+    r.out.push(112)
+    wire.put_varint(r.out, id)
+    for i in 0..3 { trials_put_double(r.out, pos[i]) }
+    r.out.extend(&[yaw, pitch, 0])
+    cuts.push(r.out.len())
+    trials_velocity(r.out, id, &delta)
+    r.mark = r.at
+}
+
+fn trials_rotation(t: &mut State, r: &mut Reader) {
+    t.yaw = angle(r)
+    t.pitch = angle(r)
+    if !done(r) { return }
+    let (sy, cy) = scalar64.sincos_f64((t.yaw as f64) * scalar64.DEG_TO_RAD_F64)
+    let (sp, cp) = scalar64.sincos_f64((t.pitch as f64) * scalar64.DEG_TO_RAD_F64)
+    r.out.extend(&[63, 1]) // Look from the player's eyes at a distant point.
+    trials_put_double(r.out, num.from_bits(t.pending[0] as u64) - 100000.0 * sy * cp)
+    trials_put_double(r.out, num.from_bits(t.pending[1] as u64) + 1.62 - 100000.0 * sp)
+    trials_put_double(r.out, num.from_bits(t.pending[2] as u64) + 100000.0 * cy * cp)
+    r.out.push(0)
+    r.mark = r.at
+}
+
+fn trials_teleport_new(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let _ = trials_position(r)
+    let _ = angle(r)
+    let _ = angle(r)
+    let flags = byte(r) & 31
+    let teleport = vint(r)
+    if !done(r) { return }
+    // A physical 1.21.2/3 client answers with motion before acceptance.
+    // Mark that response with a ping and keep the pair in one bundle.
+    let ping = t.origin == 768
+    if ping {
+        let id = 0x52696600 | (t.serial & 255)
+        t.pending[(t.serial & 15) as usize] = id as i64
+        t.serial = (t.serial + 1) & 255
+        if !t.immediate {
+            r.out.push(0)
+            cuts.push(r.out.len())
+        }
+        r.out.push(55)
+        put_bits(r.out, id as u32)
+        cuts.push(r.out.len())
+    }
+    r.out.push(66)
+    wire.put_varint(r.out, teleport)
+    r.out.extend(&r.bytes[0..24])
+    for _i in 0..3 { trials_put_double(r.out, 0.0) }
+    r.out.extend(&r.bytes[24..32])
+    put_bits(r.out, (flags as u32) | (((flags & 7) as u32) << 5))
+    if ping && !t.immediate {
+        cuts.push(r.out.len())
+        r.out.push(0)
+    }
+    r.mark = r.at
+}
+
+fn trials_teleport_old(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let teleport = vint(r)
+    let pos = trials_position(r)
+    let delta = trials_position(r)
+    let yaw = angle(r)
+    let pitch = angle(r)
+    let flags = int32(r)
+    if !done(r) { return }
+    r.out.push(64)
+    var moving = false
+    for i in 0..3 {
+        var value = pos[i]
+        trials_put_double(r.out, value)
+        if flags & (1 << (i as i32)) != 0 { value += num.from_bits(t.pending[i] as u64) }
+        if (num.to_bits(value) >> 52) & 2047 == 2047 { r.bad = true; return }
+        t.pending[i] = num.to_bits(value) as i64
+        if delta[i] != 0.0 { moving = true }
+    }
+    t.yaw = if flags & 8 == 0 { yaw } else { t.yaw + yaw }
+    t.pitch = if flags & 16 == 0 { pitch } else { t.pitch + pitch }
+    put_bits(r.out, float.f32_bits(yaw))
+    put_bits(r.out, float.f32_bits(pitch))
+    r.out.push((flags & 31) as u8)
+    wire.put_varint(r.out, teleport)
+    r.mark = r.at
+    let relative = flags & 7
+    let relative_delta = (flags >> 5) & 7
+    if t.slots[5] == 0 || !moving && relative == relative_delta { return }
+    cuts.push(r.out.len())
+    if relative == 7 && relative_delta == 7 {
+        // Old clients only expose an additive impulse via an explosion.
+        // Emit a silent, zero-power explosion with no block changes.
+        r.out.push(32)
+        trials_put_double(r.out, num.from_bits(t.pending[0] as u64))
+        trials_put_double(r.out, 20000.0)
+        trials_put_double(r.out, num.from_bits(t.pending[2] as u64))
+        r.out.extend(&[0, 0, 0, 0, 0])
+        for i in 0..3 { put_bits(r.out, float.f32_bits(delta[i] as f32)) }
+        r.out.extend(&[0, 22, 22])
+        wire.put_varint(r.out, 941)
+    } else { trials_velocity(r.out, t.player, &delta) }
+}

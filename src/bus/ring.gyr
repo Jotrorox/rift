@@ -1,0 +1,250 @@
+// The offset table and byte ring have fixed logical sizes and independently
+// mapped pages. Appending a record can never move the rest of the journal.
+// A page lives only while an unexpired record uses it. In particular a
+// stream with a low record count and a high byte ceiling stays small as
+// the write offset advances through the ring.
+use bytes
+use mem
+
+const SLOT_BYTES: usize = 24
+const PAGE_SLOTS: usize = 4096
+const PAGE_BYTES: usize = 1024 * 1024
+
+// Table entries store one-based page IDs. An unused descriptor is linked
+// into the free list through its former reference count.
+affine struct RingPages {
+    tables: mem.Rows<usize>, pages: mem.Rows<u8>, users: mem.Buffer<usize>, free: usize,
+}
+static var RINGS: Option<RingPages> = None
+
+fn take_data() -> RingPages {
+    let owned = RINGS
+    RINGS = None
+    match owned {
+        Some(p) => p,
+        None => RingPages { tables: mem.rows<usize>(), pages: mem.rows<u8>(), users: mem.empty<usize>(), free: 0 },
+    }
+}
+
+fn release_page(p: &mut RingPages, id: usize) {
+    var page = mem.empty<u8>()
+    mem.swap_row(&mut p.pages, id, &mut page)
+    let _ = mem.release(page)
+    mem.values_mut(&mut p.users)[id] = p.free
+    p.free = id + 1
+}
+
+fn clear_ring(bank: usize) {
+    var p = take_data()
+    for table in bank * 2..bank * 2 + 2 {
+        if table >= mem.count(&p.tables) { break }
+        var ids = mem.empty<usize>()
+        mem.swap_row(&mut p.tables, table, &mut ids)
+        for id in mem.values(&ids) { if id != 0 { release_page(&mut p, id - 1) } }
+        let _ = mem.release(ids)
+    }
+    RINGS = Some(p)
+}
+
+fn set_page(p: &mut RingPages, table: usize, at: usize, id: usize) -> bool {
+    while table >= mem.count(&p.tables) { if mem.add_row(&mut p.tables).is_err() { return false } }
+    var ids = mem.empty<usize>()
+    mem.swap_row(&mut p.tables, table, &mut ids)
+    while at >= mem.len(&ids) {
+        if mem.try_push(&mut ids, 0).is_err() { break }
+    }
+    let ok = at < mem.len(&ids)
+    if ok { mem.values_mut(&mut ids)[at] = id }
+    mem.swap_row(&mut p.tables, table, &mut ids)
+    let _ = mem.release(ids)
+    ok
+}
+
+fn page_id(p: &RingPages, table: usize, at: usize) -> usize {
+    mem.row(&p.tables, table)[at] - 1
+}
+
+fn drop_page(p: &mut RingPages, table: usize, at: usize) {
+    let id = page_id(p, table, at)
+    mem.values_mut(&mut p.users)[id] -= 1
+    if mem.values(&p.users)[id] == 0 {
+        let _ = set_page(p, table, at, 0)
+        release_page(p, id)
+    }
+}
+
+fn pin_page(p: &mut RingPages, table: usize, at: usize, end: usize) -> bool {
+    var entry: usize = 0
+    if table < mem.count(&p.tables) && at < mem.row(&p.tables, table).len() {
+        entry = mem.row(&p.tables, table)[at]
+    }
+    if entry == 0 {
+        if p.free == 0 {
+            if mem.try_reserve(&mut p.users, 1).is_err() || mem.add_row(&mut p.pages).is_err() { return false }
+            mem.try_push(&mut p.users, 0).unwrap()
+            entry = mem.count(&p.pages)
+        } else {
+            entry = p.free
+            p.free = mem.values(&p.users)[entry - 1]
+            mem.values_mut(&mut p.users)[entry - 1] = 0
+        }
+        if !set_page(p, table, at, entry) { release_page(p, entry - 1); return false }
+    }
+    let id = entry - 1
+    mem.values_mut(&mut p.users)[id] += 1
+    let size = mem.row(&p.pages, id).len()
+    if size >= end { return true }
+    // Use fixed growth steps within a page so a first tiny record does
+    // not commit an entire MiB on Windows.
+    var target: usize = if table % 2 == 0 { SLOT_BYTES * 512 } else { 4096 }
+    while target < end { target *= 2 }
+    var page = mem.empty<u8>()
+    mem.swap_row(&mut p.pages, id, &mut page)
+    let ok = mem.try_extend_zeroed(&mut page, target - size).is_ok()
+    mem.swap_row(&mut p.pages, id, &mut page)
+    let _ = mem.release(page)
+    if !ok { drop_page(p, table, at) }
+    ok
+}
+
+fn span(s: &Journal, offset: usize, count: usize) -> usize {
+    count.min(s.capacity - offset).min(PAGE_BYTES - offset % PAGE_BYTES)
+}
+
+fn drop_bytes(p: &mut RingPages, s: &Journal, var offset: usize, var count: usize) {
+    while count > 0 {
+        let n = span(s, offset, count)
+        drop_page(p, s.bank * 2 + 1, offset / PAGE_BYTES)
+        offset = (offset + n) % s.capacity
+        count -= n
+    }
+}
+
+// Pin the full new range before evicting any old records. This protects
+// a page shared by the head and tail and lets a failed allocation unwind
+// without moving cursors or losing the old contents.
+fn pin_record(p: &mut RingPages, s: &Journal, size: usize) -> bool {
+    let slot = s.next as usize % s.slots
+    if !pin_page(p, s.bank * 2, slot / PAGE_SLOTS, (slot % PAGE_SLOTS + 1) * SLOT_BYTES) { return false }
+    var done: usize = 0
+    var offset = s.written
+    while done < size {
+        let n = span(s, offset, size - done)
+        if !pin_page(p, s.bank * 2 + 1, offset / PAGE_BYTES, offset % PAGE_BYTES + n) {
+            drop_bytes(p, s, s.written, done)
+            drop_page(p, s.bank * 2, slot / PAGE_SLOTS)
+            return false
+        }
+        offset = (offset + n) % s.capacity
+        done += n
+    }
+    true
+}
+
+struct Location { time: u64, offset: usize, payload: usize, subject: usize, reply: usize }
+
+fn location(p: &RingPages, s: &Journal, sequence: u64) -> Location {
+    let slot = sequence as usize % s.slots
+    let at = slot % PAGE_SLOTS * SLOT_BYTES
+    let page = mem.row(&p.pages, page_id(p, s.bank * 2, slot / PAGE_SLOTS))
+    Location {
+        time: bytes.get_u64be(page, at), offset: bytes.get_u64be(page, at + 8) as usize,
+        payload: bytes.get_u32be(page, at + 16) as usize, subject: bytes.get_u16be(page, at + 20) as usize,
+        reply: bytes.get_u16be(page, at + 22) as usize,
+    }
+}
+
+fn materialize(s: &Journal, needed: usize, first: u64) -> bool {
+    var p = take_data()
+    if !pin_record(&mut p, s, needed - OVERHEAD) { RINGS = Some(p); return false }
+    for seq in s.first..first {
+        let old = location(&p, s, seq)
+        drop_bytes(&mut p, s, old.offset, old.subject + old.reply + old.payload)
+        drop_page(&mut p, s.bank * 2, (seq as usize % s.slots) / PAGE_SLOTS)
+    }
+    RINGS = Some(p)
+    true
+}
+
+fn write_ring(p: &mut RingPages, s: &mut Journal, data: &[u8]) {
+    var done: usize = 0
+    while done < data.len() {
+        let n = span(s, s.written, data.len() - done)
+        let at = s.written % PAGE_BYTES
+        let id = page_id(p, s.bank * 2 + 1, s.written / PAGE_BYTES)
+        var page = mem.empty<u8>()
+        mem.swap_row(&mut p.pages, id, &mut page)
+        let dest = mem.values_mut(&mut page)
+        for i in 0..n { dest[at + i] = data[done + i] }
+        mem.swap_row(&mut p.pages, id, &mut page)
+        let _ = mem.release(page)
+        s.written = (s.written + n) % s.capacity
+        done += n
+    }
+}
+
+fn append_record(index: usize, subject: &[u8], reply: &[u8], timestamp: u64, payload: &[u8]) {
+    let s = &mut LOG[index]
+    let slot = s.next as usize % s.slots
+    let at = slot % PAGE_SLOTS * SLOT_BYTES
+    var p = take_data()
+    let id = page_id(&p, s.bank * 2, slot / PAGE_SLOTS)
+    var page = mem.empty<u8>()
+    mem.swap_row(&mut p.pages, id, &mut page)
+    let data = mem.values_mut(&mut page)
+    bytes.set_u64be(data, at, timestamp)
+    bytes.set_u64be(data, at + 8, s.written as u64)
+    bytes.set_u32be(data, at + 16, payload.len() as u32)
+    bytes.set_u16be(data, at + 20, subject.len() as u16)
+    bytes.set_u16be(data, at + 22, reply.len() as u16)
+    mem.swap_row(&mut p.pages, id, &mut page)
+    let _ = mem.release(page)
+    write_ring(&mut p, s, subject)
+    write_ring(&mut p, s, reply)
+    write_ring(&mut p, s, payload)
+    RINGS = Some(p)
+    s.size += payload.len()
+    s.occupied += subject.len() + reply.len() + payload.len() + OVERHEAD
+    s.next += 1
+}
+
+fn read_label(p: &RingPages, s: &Journal, var offset: usize, var count: usize, out: &mut [u8; ..SUBJECT]) -> usize {
+    while count > 0 {
+        let n = span(s, offset, count)
+        let at = offset % PAGE_BYTES
+        let page = mem.row(&p.pages, page_id(p, s.bank * 2 + 1, offset / PAGE_BYTES))
+        out.extend(&page[at..at + n])
+        offset = (offset + n) % s.capacity
+        count -= n
+    }
+    offset
+}
+
+fn record_at(index: usize, sequence: u64) -> Record {
+    let s = &LOG[index]
+    let p = take_data()
+    let old = location(&p, s, sequence)
+    var item = Record { subject: [], reply: [], time: old.time, offset: old.offset, size: old.payload }
+    let mid = read_label(&p, s, old.offset, old.subject, &mut item.subject)
+    item.offset = read_label(&p, s, mid, old.reply, &mut item.reply)
+    RINGS = Some(p)
+    item
+}
+
+fn record_body(index: usize, r: &Record, out: &mut [u8; >..]) {
+    put_string(out, &r.subject)
+    put_string(out, &r.reply)
+    let p = take_data()
+    let s = &LOG[index]
+    var offset = r.offset
+    var count = r.size
+    while count > 0 {
+        let n = span(s, offset, count)
+        let at = offset % PAGE_BYTES
+        let page = mem.row(&p.pages, page_id(&p, s.bank * 2 + 1, offset / PAGE_BYTES))
+        out.extend(&page[at..at + n])
+        offset = (offset + n) % s.capacity
+        count -= n
+    }
+    RINGS = Some(p)
+}

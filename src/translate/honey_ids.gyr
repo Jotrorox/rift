@@ -1,0 +1,99 @@
+// 1.15 adds bees and honey products. Use parrots, hay and barrels for
+// the missing content and support all other item and sound IDs by name.
+static HONEY_ITEM_UP: [i32; 4] = [
+    0, 0, 698, 1,
+]
+static HONEY_ITEM_DOWN: [i32; 18] = [
+    0, 0, 698, 25, 699, -1, 878, -233, 879, -580, 880, -16, 881, -194, 882, -561,
+    883, -598,
+]
+static HONEY_SOUND_EVENT_UP: [i32; 30] = [
+    0, 0, 50, 11, 290, 18, 332, 19, 334, 20, 446, 10, 447, 19, 454, 2,
+    455, 18, 457, -1, 458, 17, 470, -14, 471, 16, 472, -16, 473, 15,
+]
+static HONEY_SOUND_EVENT_DOWN: [i32; 50] = [
+    0, 0, 50, 387, 51, 389, 52, 387, 53, 386, 54, 443, 55, 384, 56, 558,
+    57, -18, 59, 505, 60, 707, 61, -11, 301, 302, 306, 301, 307, -66, 308, -18,
+    350, -17, 351, -19, 353, -339, 354, -20, 466, -19, 473, -18, 475, -17, 487, -16,
+    488, -15,
+]
+static HONEY_ENTITY_TYPE_UP: [i32; 4] = [
+    0, 0, 4, 1,
+]
+static HONEY_ENTITY_TYPE_DOWN: [i32; 6] = [
+    0, 0, 4, 49, 5, -1,
+]
+static HONEY_BLOCK_DOWN: [i32; 10] = [
+    0, 0, 676, -294, 677, -17, 678, -309, 679, -340,
+]
+static HONEY_PARTICLE_TYPE_DOWN: [i32; 6] = [
+    0, 0, 58, -49, 61, -51,
+]
+
+static HONEY_TAGS: [Tag; 12] = [
+    Tag { registry: "minecraft:block", key: "minecraft:bee_growables", entries: &[489, 298, 299, 150, 240, 239, 672] },
+    Tag { registry: "minecraft:block", key: "minecraft:beehives", entries: &[676, 677] },
+    Tag { registry: "minecraft:block", key: "minecraft:crops", entries: &[489, 298, 299, 150, 240, 239] },
+    Tag { registry: "minecraft:block", key: "minecraft:flowers", entries: &[118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 130, 129, 402, 403, 405, 404] },
+    Tag { registry: "minecraft:block", key: "minecraft:portals", entries: &[194, 254, 491] },
+    Tag { registry: "minecraft:block", key: "minecraft:shulker_boxes", entries: &[501, 517, 513, 514, 511, 509, 515, 505, 510, 507, 504, 503, 508, 512, 516, 502, 506] },
+    Tag { registry: "minecraft:block", key: "minecraft:tall_flowers", entries: &[402, 403, 405, 404] },
+    Tag { registry: "minecraft:item", key: "minecraft:flowers", entries: &[98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 323, 324, 326, 325] },
+    Tag { registry: "minecraft:item", key: "minecraft:lectern_books", entries: &[759, 758] },
+    Tag { registry: "minecraft:item", key: "minecraft:tall_flowers", entries: &[323, 324, 326, 325] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:arrows", entries: &[2, 72] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:beehive_inhabitors", entries: &[4] },
+]
+
+static FIELD_TAGS: [Tag; 1] = [
+    Tag { registry: "minecraft:block", key: "minecraft:dirt_like", entries: &[9, 8, 11, 10, 245] },
+]
+
+fn honey_id(source: i32, kind: Registry, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    let up = source < 573
+    match kind {
+        Registry.Item => {
+            if id >= (if up { 877 } else { 884 }) { return -1 }
+            if up { shift(&HONEY_ITEM_UP, id) } else { shift(&HONEY_ITEM_DOWN, id) }
+        }
+        Registry.Sound => {
+            if id >= (if up { 795 } else { 810 }) { return -1 }
+            if up { shift(&HONEY_SOUND_EVENT_UP, id) } else { shift(&HONEY_SOUND_EVENT_DOWN, id) }
+        }
+        Registry.Entity => {
+            if id >= (if up { 102 } else { 103 }) { return -1 }
+            if up { shift(&HONEY_ENTITY_TYPE_UP, id) } else { shift(&HONEY_ENTITY_TYPE_DOWN, id) }
+        }
+        Registry.Block => {
+            if id >= (if up { 676 } else { 680 }) { return -1 }
+            if up { id } else { shift(&HONEY_BLOCK_DOWN, id) }
+        }
+        Registry.BlockState => honey_state(up, id),
+        Registry.Stat => if id < 69 { id } else { -1 },
+        Registry.Plain | Registry.Effect => id,
+    }
+}
+
+fn honey_state(up: bool, id: i32) -> i32 {
+    if id < 0 || id >= (if up { 11271 } else { 11337 }) { return -1 }
+    if id < 11198 { return id }
+    // Bells gained a powered property. Use the unpowered state.
+    if up {
+        if id < 11214 { return 11199 + 2 * (id - 11198) }
+        return id + 16
+    }
+    if id < 11230 { return 11198 + (id - 11198) / 2 }
+    if id < 11287 { return id - 16 }
+    if id < 11311 { return 7328 } // bee nest -> vertical hay
+    if id < 11335 {
+        // Preserve the horizontal facing on the closed barrel.
+        return match (id - 11311) / 6 {
+            0 => 11136,
+            1 => 11140,
+            2 => 11142,
+            _ => 11138,
+        }
+    }
+    if id == 11335 { 6999 } else { 6315 }
+}

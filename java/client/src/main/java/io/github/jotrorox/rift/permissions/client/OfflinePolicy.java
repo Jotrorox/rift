@@ -5,11 +5,11 @@ import java.util.Objects;
 
 /**
  * What a player gets when no snapshot came from the proxy, because it is unreachable or did not
- * answer within the join timeout. Players whose snapshot is already in the replica keep being
- * served from it either way. The files are the Rust client's ({@code docs/permissions-clients.md}).
+ * answer within the join timeout. Java and Rust share both formats
+ * ({@code docs/permissions-backends.md}).
  */
 public sealed interface OfflinePolicy {
-    /** @return answer undefined, so plugin defaults and operator status still apply */
+    /** @return deny checks without a synchronized snapshot */
     static OfflinePolicy deny() {
         return new Deny();
     }

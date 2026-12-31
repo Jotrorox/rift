@@ -1,0 +1,418 @@
+// The durable Raft snapshot is either the inline application image or a
+// manifest of immutable SHA-256 blocks. Publish blocks *before* compacting
+// or accepting a snapshot. A peer can therefore restart at every durable
+// boundary, and a disconnected peer can skip blocks it has already saved.
+use bus
+use bytes
+use collections.set as digests
+use crypto.sha256
+use encoding.hex
+use hal.timer
+use kv
+use os.clock
+use os.dir
+use os.file
+use os.mmap
+use quic.peers
+use raft
+use raft.wire
+use str
+
+const BLOCK_RPC: u8 = 21
+const BLOCK: usize = 1024 * 1024
+const INLINE_IMAGE: usize = 4 * BLOCK
+const MAX_IMAGE: usize = 2048 * BLOCK
+const MANIFEST: [u8] = "RBL1"
+const PAYLOAD: usize = 9 + wire.REQUEST_HEADER
+const MORE: u8 = 3
+const BLOCK_PROBE: usize = 0xffffffff
+const SCAN_MORE: usize = 0xfffffffe
+const BLOB_NAME: [u8] = "raft.blob."
+static var RECEIVING: u64 = 0
+static var RECEIVING_IMAGE: [u8; 32] = [0; 32]
+static var VERIFIED_PREFIX: usize = 0
+static var VERIFIED_CATALOG: bool = false
+static var COLLECT_PENDING: bool = false
+
+fn external_image(data: &[u8]) -> bool {
+    data.len() >= 8 && (equal_bytes(&data[0..4], &MANIFEST) || paged_manifest(data))
+}
+
+fn image_size(data: &[u8]) -> usize {
+    if !external_image(data) { return 0 }
+    let size = bytes.get_u32be(data, 4) as usize
+    if size == 0 || size > MAX_IMAGE { return 0 }
+    if paged_manifest(data) {
+        if !valid_catalog(data, size) { return 0 }
+    } else if data.len() != 8 + metadata_count(size) * 32 { return 0 }
+    size
+}
+
+fn block_path(root: &[u8], hash: &[u8]) -> [u8; ..4200] {
+    var path: [u8; ..4200] = []
+    var name: [u8; 64] = [0; 64]
+    let _ = hex.encode(hash, &mut name)
+    path.extend(root)
+    path.push(b'/')
+    path.extend(&BLOB_NAME)
+    path.extend(&name)
+    path
+}
+
+fn regular_block(path: &[u8], size: usize) -> bool {
+    if let Ok(stat) = file.lstat(path) { return stat.kind == file.Kind.File && stat.size == size as u64 }
+    false
+}
+
+// A stale file bearing the expected name and size can still contain bad
+// bytes. Verify immutable blocks before a new manifest references them.
+fn verified_block(path: &[u8], size: usize, hash: &[u8], expected: &[u8]) -> bool {
+    if !regular_block(path, size) { return false }
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let mapped = mmap.map(&f)
+    let _ = file.close(f)
+    let block = match mapped { Ok(m) => m, Err(_) => return false }
+    let data = mmap.bytes(&block)
+    let valid = data.len() == size && (if expected.len() == 0 { equal_bytes(&sha256.digest_of(data), hash) } else { str.eq(expected, data) })
+    mmap.unmap(block).is_ok() && valid
+}
+
+fn begin_manifest(descriptor: &mut [u8; >..], size: usize) {
+    descriptor.extend(&MANIFEST)
+    var word: [u8; 4] = [0; 4]
+    bytes.set_u32be(&mut word, 0, size as u32)
+    descriptor.extend(&word)
+}
+
+fn record_block(root: &[u8], part: &[u8], descriptor: &mut [u8; >..]) -> bool {
+    let hash = sha256.digest_of(part)
+    if !save_payload(root, part, &hash) { return false }
+    descriptor.extend(&hash)
+    true
+}
+
+// Offline restore has exclusive ownership of the destination directory.
+fn compact_snapshot(root: &[u8], node: &mut raft.Node, index: u64, image: &[u8], refs: &mut [u8; >..]) -> bool {
+    if refs.len() != 0 {
+        if image.len() > MAX_IMAGE { return false }
+        for i in 0..metadata_count(image.len()) {
+            if !append_metadata(root, &image[i * BLOCK..((i + 1) * BLOCK).min(image.len())], refs) { return false }
+        }
+        return publish_catalog(root, image.len(), refs, node, index)
+    }
+    if image.len() <= INLINE_IMAGE { return raft.compact(node, index, image).is_ok() }
+    if image.len() > MAX_IMAGE || root.len() > 4096 { return false }
+    var descriptor: [u8; >..] = []
+    begin_manifest(&mut descriptor, image.len())
+    var pos: usize = 0
+    while pos < image.len() {
+        let end = (pos + BLOCK).min(image.len())
+        if !record_block(root, &image[pos..end], &mut descriptor) { return false }
+        pos = end
+    }
+    sync_directory(root) && raft.compact(node, index, &descriptor).is_ok()
+}
+
+// Validate the complete image before applying even the first section.
+// Only one block at a time is mapped in addition to the owned image.
+fn load_blocks(root: &[u8], data: &[u8], image: &mut [u8; >..]) -> bool {
+    let size = image_size(data)
+    if size == 0 || root.len() > 4096 || !image.try_reserve(size) { return false }
+    for i in 0..metadata_count(size) {
+        let hash = &data[8 + 32 * i..40 + 32 * i]
+        if !load_payload(root, &block_reference((size - i * BLOCK).min(BLOCK), hash), image) { return false }
+    }
+    image.len() == size
+}
+
+fn restore_snapshot(root: &[u8], data: &[u8], image: &mut [u8; >..]) -> bool {
+    if !external_image(data) { return restore_application(data, &[]) }
+    if paged_manifest(data) { return load_paged_snapshot(root, data, image) }
+    load_blocks(root, data, image) && restore_application(image, &[])
+}
+
+fn equal_snapshot(root: &[u8], data: &[u8], image: &[u8], refs: &[u8]) -> bool {
+    if refs.len() != 0 || paged_manifest(data) {
+        return refs.len() != 0 && image_size(data) == image.len() && verify_catalog(root, data, refs)
+    }
+    if !external_image(data) { return equal_bytes(data, image) }
+    if image.len() == 0 || image_size(data) != image.len() || root.len() > 4096 { return false }
+    // Verify the published manifest and each on-disk block against the
+    // expected bytes without materializing another complete checkpoint.
+    for i in 0..(data.len() - 8) / 32 {
+        let hash = &data[8 + 32 * i..40 + 32 * i]
+        let part = &image[i * BLOCK..((i + 1) * BLOCK).min(image.len())]
+        if !equal_bytes(&sha256.digest_of(part), hash) ||
+            !verified_block(&block_path(root, hash), part.len(), hash, part) { return false }
+    }
+    true
+}
+
+// Index the active manifests once per collection. A slow learner can
+// still be reading an older image. A linear search for each file scales
+// quadratically in image size, multiplied by all simultaneous transfers.
+// A pin addresses the original digest in a mailbox or the current snapshot.
+// The supervisor never awaits while these addresses are in use.
+const IMAGE_BLOCKS: usize = MAX_IMAGE / BLOCK
+const PIN_COUNT: usize = (bus.PEERS + 1) * IMAGE_BLOCKS
+const PIN_TABLE: usize = 2 * PIN_COUNT
+static var BLOCK_PINS: [u32; PIN_TABLE] = [0; PIN_TABLE]
+
+fn pin_position(current: &[u8], hash: &[u8]) -> usize {
+    var pos = bytes.get_u32be(hash, 0) as usize % PIN_TABLE
+    while BLOCK_PINS[pos] != 0 {
+        let key = BLOCK_PINS[pos] as usize - 1
+        let owner = key / IMAGE_BLOCKS
+        let at = 8 + 32 * (key % IMAGE_BLOCKS)
+        if owner == bus.PEERS {
+            if equal_bytes(&current[at..at + 32], hash) { break }
+        } else if equal_bytes(&OUT[owner].data[PAYLOAD + at..PAYLOAD + at + 32], hash) { break }
+        pos = (pos + 1) % PIN_TABLE
+    }
+    pos
+}
+
+fn pin_manifest(current: &[u8], owner: usize, data: &[u8], used: &mut [u32; >..]) {
+    if image_size(data) == 0 || paged_manifest(data) { return }
+    for i in 0..(data.len() - 8) / 32 {
+        let pos = pin_position(current, &data[8 + 32 * i..40 + 32 * i])
+        if BLOCK_PINS[pos] != 0 { continue }
+        BLOCK_PINS[pos] = (1 + owner * IMAGE_BLOCKS + i) as u32
+        used.push(pos as u32)
+    }
+}
+
+// A crash can leave unreferenced blocks, but must never orphan a published
+// manifest. Call only *after* disk.flush and protect in-flight transfers.
+// If any directory cannot be verified or indexed, skip this collection.
+type PayloadPins = digests.Slot<[u8; 32]>
+
+fn pin_digest(pins: &mut [PayloadPins; >..], hash: &[u8]) -> bool {
+    var key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = hash[i] }
+    digests.try_insert(pins, key).is_ok()
+}
+
+fn pin_references(pins: &mut [PayloadPins; >..], refs: &[u8]) -> bool {
+    if refs.len() % REFERENCE != 0 { return false }
+    for i in 0..refs.len() / REFERENCE {
+        if !pin_digest(pins, &refs[i * REFERENCE + 4..(i + 1) * REFERENCE]) { return false }
+    }
+    true
+}
+
+fn pin_catalog(pins: &mut [PayloadPins; >..], data: &[u8]) -> bool {
+    if !paged_manifest(data) { return true }
+    if image_size(data) == 0 { return false }
+    var page: [u8; >..<] = []
+    for i in 0..page_count(bytes.get_u32be(data, 8) as usize) {
+        page.clear()
+        let key = page_reference(data, i)
+        if !pin_digest(pins, &key[4..REFERENCE]) || !load_payload(&LIVE.store, &key, &mut page) ||
+            !pin_references(pins, &page) { return false }
+    }
+    true
+}
+
+fn collect_blocks(node: &raft.Node) {
+    COLLECT_PENDING = CHECK.hashing || EXPORTING || APPLYING.len() != 0 ||
+        RECEIVING != 0 && clock.monotonic_us() < RECEIVING + 10000000
+    if COLLECT_PENDING { return }
+    let snap = match raft.snapshot(node) { Some(s) => s, None => return }
+    var pins: [PayloadPins; >..] = []
+    var cached: [u8; >..] = []
+    bus.cached_refs(&mut cached)
+    kv.cached_refs(&mut cached)
+    private_upload_refs(&mut cached)
+    if !pin_references(&mut pins, &cached) || !pin_trees(&mut pins) || !pin_catalog(&mut pins, snap.data) { return }
+    for i in 0..LIVE.members.len() {
+        let slot = &OUT[i]
+        if !slot.blocks || slot.len <= PAYLOAD { continue }
+        let data = &slot.data[PAYLOAD..slot.len]
+        if !str.eq(data, snap.data) && !pin_catalog(&mut pins, data) { return }
+    }
+    var folder = match dir.open(&LIVE.store) { Ok(d) => d, Err(_) => return }
+    var used: [u32; >..] = []
+    pin_manifest(snap.data, bus.PEERS, snap.data, &mut used)
+    for i in 0..LIVE.members.len() {
+        let slot = &OUT[i]
+        if !slot.blocks || slot.len <= PAYLOAD { continue }
+        let data = &slot.data[PAYLOAD..slot.len]
+        if !str.eq(data, snap.data) { pin_manifest(snap.data, i, data, &mut used) }
+    }
+    var name: [u8; 256] = [0; 256]
+    var hash: [u8; 32] = [0; 32]
+    loop {
+        let entry = match dir.next(&mut folder, &mut name) { Ok(Some(e)) => e, _ => break }
+        if entry.kind != dir.Kind.File || entry.len != BLOB_NAME.len() + 64 || !str.starts_with(&name, &BLOB_NAME) { continue }
+        if hex.decode(&name[BLOB_NAME.len()..entry.len], &mut hash).is_err() ||
+            BLOCK_PINS[pin_position(snap.data, &hash)] != 0 || digests.contains(&pins, hash) { continue }
+        let _ = file.remove(&block_path(&LIVE.store, &hash))
+    }
+    let _ = dir.close(folder)
+    for pos in used { BLOCK_PINS[pos as usize] = 0 }
+}
+
+// Transfers take a fresh ticket for each RPC, so a learner joining
+// during a long transfer can start before that transfer finishes.
+const BLOCK_SLOTS: usize = 32
+const BLOCK_FRAME: usize = CONTROL_FRAME + 4 + BLOCK
+static var BLOCK_SEND: [[u8; BLOCK_FRAME]; BLOCK_SLOTS] = [[0; BLOCK_FRAME]; BLOCK_SLOTS]
+static var BLOCK_BUSY: [bool; BLOCK_SLOTS] = [false; BLOCK_SLOTS]
+static var BLOCK_TICKET: u64 = 0
+static var BLOCK_TURN: u64 = 0
+
+async fn claim_block_buffer() -> usize {
+    let ticket = BLOCK_TICKET
+    BLOCK_TICKET += 1
+    loop {
+        if ticket == BLOCK_TURN {
+            let lease = acquire_buffer(&mut BLOCK_BUSY, BLOCK_SLOTS)
+            if lease != 0 { BLOCK_TURN += 1; return lease - 1 }
+        }
+        await timer.after(1.ms())
+    }
+}
+
+async fn send_block(slot: &mut Outbox, route: &mut peers.Route, size: usize, index: usize, frame: &mut [u8], reply: &mut [u8]) -> bool {
+    let n = slot.len
+    for i in 0..n { frame[i] = slot.data[i] }
+    let data = &slot.data[PAYLOAD..n]
+    let paged = paged_manifest(data)
+    if paged { bytes.set_u32be(frame, n, index as u32) } else {
+        bytes.set_u16be(frame, n, if index == BLOCK_PROBE { 65535 } else { index as u16 })
+    }
+    var end = n + if paged { 4 } else { 2 }
+    if index != BLOCK_PROBE {
+        let key = match transfer_reference(data, size, index) { Some(r) => r, None => return false }
+        let path = block_path(&LIVE.store, &key[4..REFERENCE])
+        let count = reference_size(&key)
+        if !regular_block(&path, count) { return false }
+        let f = match file.open(&path) { Ok(f) => f, Err(_) => return false }
+        let ok = file.read_exact_at(&f, &mut frame[end..end + count], 0).is_ok()
+        if file.close(f).is_err() || !ok { return false }
+        end += count
+    }
+    let kind = peers.Kind { code: BLOCK_RPC, class: peers.Class.Control }
+    slot.sent = clock.monotonic_us()
+    (await peers.call(route, kind, &frame[0..end], reply, 5.s())).unwrap_or(0) == reply.len()
+}
+
+// A u16 after the encoded request identifies a legacy block. RBL2 uses
+// u32 indices for directory pages followed by all referenced blocks.
+// A probe asks which block to send next. A MORE response carries only
+// progress, never a Raft acknowledgement or a quorum lease.
+async fn send_blocks(peer: usize, slot: &mut Outbox, route: &mut peers.Route) -> bool {
+    let size = image_size(&slot.data[PAYLOAD..slot.len])
+    let paged = paged_manifest(&slot.data[PAYLOAD..slot.len])
+    if size == 0 || paged && !peer_supports(peer, PAYLOAD_FEATURE) { return false }
+    let term = TERM
+    var index = BLOCK_PROBE
+    while LEADER == LIVE.id && term == TERM && current_route(peer) {
+        let i = await claim_block_buffer()
+        if LEADER != LIVE.id || term != TERM || !current_route(peer) { BLOCK_BUSY[i] = false; break }
+        var buf: [u8; wire.REPLY_SIZE + 1] = [0; wire.REPLY_SIZE + 1]
+        let sent = await send_block(slot, route, size, index, &mut BLOCK_SEND[i], &mut buf)
+        BLOCK_BUSY[i] = false
+        if !sent { return false }
+        if buf[1] == MORE {
+            let next = if paged { bytes.get_u32be(&buf, 2) as usize } else { bytes.get_u16be(&buf, 2) as usize }
+            if next == SCAN_MORE { index = BLOCK_PROBE; continue }
+            if index != BLOCK_PROBE && next <= index { return false }
+            index = next
+            continue
+        }
+        for j in 0..wire.REPLY_SIZE { slot.result[j] = buf[j + 1] }
+        slot.answered = true
+        break
+    }
+    true
+}
+
+fn receive_blocks(node: &mut raft.Node, request: &raft.Request, part: &[u8], out: &mut [u8]) -> bool {
+    let data = request.data
+    let size = image_size(data)
+    if size == 0 || part.len() < 2 { return false }
+    VERIFIED_CATALOG = false
+    match raft.observe_snapshot(node, request) {
+        Ok(Some(reply)) => { let _ = wire.encode_reply(&reply, out); return false }
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let paged = paged_manifest(data)
+    let header: usize = if paged { 4 } else { 2 }
+    if part.len() < header { return false }
+    let index = if paged { bytes.get_u32be(part, 0) as usize } else {
+        let n = bytes.get_u16be(part, 0) as usize
+        if n == 65535 { BLOCK_PROBE } else { n }
+    }
+    if index == BLOCK_PROBE {
+        if part.len() != header { return false }
+    } else {
+        let key = match transfer_reference(data, size, index) { Some(r) => r, None => return false }
+        let block = &part[header..part.len()]
+        let hash = &key[4..REFERENCE]
+        if reference_size(&key) != block.len() || !equal_bytes(&sha256.digest_of(block), hash) ||
+            file.write_atomic_mode(&block_path(&LIVE.store, hash), block, 0x180).is_err() { return false }
+    }
+    let now = clock.monotonic_us()
+    let image = sha256.digest_of(data)
+    // Only advance across a prefix verified locally against this manifest.
+    // A changed transfer or a gap long enough for garbage collection
+    // invalidates that evidence, even if the sender continues mid-image.
+    if RECEIVING == 0 || now >= RECEIVING + 10000000 || !equal_bytes(&RECEIVING_IMAGE, &image) {
+        VERIFIED_PREFIX = 0
+        RECEIVING_IMAGE = image
+    }
+    RECEIVING = now
+    let total = if paged {
+        let count = bytes.get_u32be(data, 8) as usize
+        page_count(count) + count
+    } else { metadata_count(size) }
+    // A resumed multi-GiB transfer may have thousands of local hits.
+    // Yield to heartbeats between small groups, even with no missing data.
+    let stop = if paged { (VERIFIED_PREFIX + 8).min(total) } else { total }
+    for i in VERIFIED_PREFIX..stop {
+        let key = match transfer_reference(data, size, i) { Some(r) => r, None => return false }
+        if i == index || payload_valid(&LIVE.store, &key) {
+            VERIFIED_PREFIX = i + 1
+            continue
+        }
+        out[0] = MORE
+        if paged { bytes.set_u32be(out, 1, i as u32) } else { bytes.set_u16be(out, 1, i as u16) }
+        return false
+    }
+    if stop < total {
+        out[0] = MORE
+        bytes.set_u32be(out, 1, SCAN_MORE as u32)
+        return false
+    }
+    RECEIVING = 0
+    if !sync_directory(&LIVE.store) { return false }
+    VERIFIED_CATALOG = paged
+    true
+}
+
+fn handle_inbox(node: &mut raft.Node, remote_id: usize, blocks: bool, packet: &[u8], result: &mut [u8]) {
+    var end = packet.len()
+    if blocks {
+        if end < PAYLOAD { return }
+        end = PAYLOAD + bytes.get_u32be(packet, 9 + 48) as usize
+        if end > packet.len() { return }
+    }
+    let request = match wire.decode_request(&packet[9..end]) { Ok(r) => r, Err(_) => return }
+    if retired(remote_id) || request.sender != remote_id || request.target != LIVE.id { return }
+    if blocks {
+        if request.kind != raft.Kind.Snapshot || !receive_blocks(node, &request, &packet[end..packet.len()], result) { return }
+    } else if request.kind == raft.Kind.Snapshot && external_image(request.data) { return }
+    if let Ok(reply) = raft.receive(node, &request) {
+        if reply.success && request.kind != raft.Kind.Vote &&
+            raft.leader(node) == remote_id && reply.term == request.term {
+            OBSERVED_LEADER = if packet[0] == 1 { remote_id } else { 0 }
+            OBSERVED_TERM = request.term
+            OBSERVED_INDEX = bytes.get_u64be(packet, 1)
+            OBSERVED_AT = clock.monotonic_us()
+        }
+        let _ = wire.encode_reply(&reply, result)
+    }
+}

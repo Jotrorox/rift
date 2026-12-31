@@ -1,0 +1,111 @@
+// Process-wide state. A drain stops admission immediately, while established
+// sessions can still use their backends until the deadline.
+use config
+use exec.event
+use hal.host.Errno
+use hal.timer
+use os.socket
+use os.sys
+
+pub static var READY: bool = false
+pub static var STARTED: u64 = 0
+pub static var DRAINING: bool = false
+pub static var CLOSING: bool = false
+static var LISTENING: usize = 0
+pub static var FORCED: bool = false
+pub static SIGNALS: Atomic<u8> = Atomic.new(0)
+// A hangup can arrive during an asynchronous deployment. Coalesce pending
+// requests and consume them only on the supervisor's executor.
+pub static RELOAD: Atomic<bool> = Atomic.new(false)
+static var FIRST_SIGNAL: u8 = 0
+pub static var MAINTENANCE: bool = false
+pub static var CORDON: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var MAINTENANCE_OVERRIDE: Option<bool> = None
+static var DRAIN_OVERRIDES: [Option<bool>; config.MAX_BACKENDS] = [None; config.MAX_BACKENDS]
+// A pool's first slot also names the group route. A numbered game in that
+// slot can be drained independently while its siblings remain available.
+static var FIRST_MEMBER: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var FIRST_CONFIGURED: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var FIRST_OVERRIDE: [Option<bool>; config.MAX_BACKENDS] = [None; config.MAX_BACKENDS]
+pub static var HEALTHY: [bool; config.MAX_BACKENDS] = [true; config.MAX_BACKENDS]
+
+// Route admission precedes member selection. The supervisor checks the
+// chosen member's own drain separately, including for an exact transfer.
+pub fn available(backend: usize) -> bool {
+    config.present(backend) && !CORDON[backend] && !REPORTS[backend].draining && HEALTHY[backend]
+}
+
+pub fn maintenance(on: bool) {
+    MAINTENANCE_OVERRIDE = Some(on)
+    MAINTENANCE = on
+}
+
+// Live deployment preserves backend indices. An explicit off is just as
+// significant as on. Replicated controls are reapplied after this step.
+pub fn configure(maintenance_mode: bool, drains: &[bool], first: &[bool]) {
+    MAINTENANCE = MAINTENANCE_OVERRIDE.unwrap_or(maintenance_mode)
+    for i in 0..config.NBACKENDS {
+        FIRST_CONFIGURED[i] = first[i]
+        restore_drain(i, drains[i])
+    }
+}
+
+pub fn restore_drain(i: usize, configured: bool) {
+    CORDON[i] = DRAIN_OVERRIDES[i].unwrap_or(configured)
+    FIRST_MEMBER[i] = FIRST_OVERRIDE[i].unwrap_or(FIRST_CONFIGURED[i])
+}
+
+pub fn retire_drain(i: usize, first: bool, configured: bool) {
+    if first {
+        FIRST_MEMBER[i] = FIRST_CONFIGURED[i]
+        FIRST_OVERRIDE[i] = None
+    } else {
+        DRAIN_OVERRIDES[i] = None
+        CORDON[i] = configured
+    }
+}
+
+pub fn stop() {
+    if DRAINING { FORCED = true } else { FIRST_SIGNAL = SIGNALS.load().min(1) }
+    DRAINING = true
+    event.wake()
+}
+
+pub fn forced() -> bool { FORCED || (DRAINING && SIGNALS.load() > FIRST_SIGNAL) }
+
+pub async fn draining() {
+    while !DRAINING { await event.pending() }
+}
+
+// A process killed during an outstanding accept cannot disarm it. Give the
+// kernel a short window to release that socket on an immediate restart.
+pub async fn listen(addr: socket.SocketAddr) -> Result<socket.TcpListener, Errno> {
+    for _i in 0..5 {
+        match socket.listen(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => if e.code != sys.EADDRINUSE { return Err(e) },
+        }
+        await timer.after(10.ms())
+    }
+    socket.listen(addr)
+}
+
+// Keep the operator endpoints open throughout the drain. Before exiting,
+// let each listener cancel its outstanding accept and close its socket.
+// In particular, a pending io_uring accept can outlive a process briefly.
+pub fn listening() { LISTENING += 1 }
+pub fn closed() {
+    LISTENING -= 1
+    if LISTENING == 0 { event.wake() }
+}
+
+pub async fn closing() {
+    while !CLOSING { await event.pending() }
+}
+
+pub async fn close_listeners() {
+    DRAINING = true
+    CLOSING = true
+    event.wake()
+    while LISTENING > 0 { await event.pending() }
+}

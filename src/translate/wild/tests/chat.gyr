@@ -1,0 +1,136 @@
+use str
+use translate
+use wire
+
+fn wild_player(out: &mut [u8; >..], protocol: i32, filter: u8, signed: bool = false) {
+    if protocol == 761 { out.push(49) } else { out.extend(&[51, 0]) }
+    for i in 0..16 { out.push(i as u8) }
+    if protocol == 761 {
+        out.extend(&[3, if signed { 1 } else { 0 }])
+        if signed { for _i in 0..256 { out.push(0) } }
+    } else { out.push(0) }
+    wire.put_string(out, "a😀b")
+    if protocol == 760 { out.push(0) }
+    for i in 0..16 { out.push(i as u8) }
+    out.extend(&[0, 1])
+    wire.put_string(out, "{\"text\":\"formatted\"}")
+    out.push(filter)
+    if filter == 2 { out.extend(&[1, 0, 0, 0, 0, 0, 0, 0, 4]) }
+    out.push(0)
+    wire.put_string(out, "\"Alex\"")
+    out.push(0)
+}
+
+#[test]
+fn wild_filtered_chat_does_not_expose_unfiltered_components() {
+    var newer = translate.new(761, 760)
+    var older = translate.new(760, 761)
+    var chat: [u8; >..] = []
+    wild_player(&mut chat, 760, 2)
+    var expected: [u8; >..] = [24]
+    wire.put_string(&mut expected, "{\"text\":\"a##b\"}")
+    expected.push(0)
+    wire.put_string(&mut expected, "\"Alex\"")
+    expected.push(0)
+    wild_expect(&mut newer, true, &chat, &expected)
+    var partial: [u8; >..] = []
+    wild_player(&mut partial, 761, 2)
+    var decorated: [u8; >..] = [98]
+    wire.put_string(&mut decorated, "{\"translate\":\"chat.type.text\",\"with\":[\"Alex\",{\"text\":\"a##b\"}]}")
+    decorated.push(0)
+    wild_expect(&mut older, true, &partial, &decorated)
+    var hidden: [u8; >..] = []
+    wild_player(&mut hidden, 761, 1)
+    wild_expect(&mut older, true, &hidden, &[])
+    wild_reject(&mut older, true, &partial[0..partial.len() - 3])
+}
+
+#[test]
+fn wild_chat_offsets_are_per_connection_and_do_not_claim_signatures() {
+    var a = translate.new(760, 761)
+    var b = translate.new(760, 761)
+    var hidden: [u8; >..] = []
+    wild_player(&mut hidden, 761, 1, true)
+    wild_expect(&mut a, true, &hidden, &[])
+    wild_expect(&mut a, true, &hidden, &[])
+    let chat: [u8; 26] = [5, 1, 97, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 3, 9, 8, 7, 1, 0, 0]
+    let none: [u8; 24] = [5, 1, 97, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0]
+    var offset = none
+    offset[20] = 2
+    wild_expect(&mut b, false, &chat, &none)
+    wild_expect(&mut a, false, &chat, &offset)
+    wild_expect(&mut a, false, &chat, &none)
+    wild_reject(&mut a, false, &chat[0..chat.len() - 1])
+    var reverse = translate.new(761, 760)
+    wild_expect(&mut reverse, false, &none, &none[0..23])
+    wild_expect(&mut reverse, false, &[3, 7], &[])
+    wild_expect(&mut reverse, true, &[66, 0, 0, 1, 1], &[65, 0, 0, 0])
+}
+
+#[test]
+fn wild_player_info_splits_combinations_and_discards_chat_keys() {
+    var older = translate.new(760, 761)
+    var newer = translate.new(761, 760)
+    let id: [u8; 16] = [87, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    var add: [u8; >..] = [55, 0, 1]
+    add.extend(&id)
+    wire.put_string(&mut add, "Alex")
+    add.extend(&[1, 1, 97, 1, 98, 1, 1, 99, 2, 42, 0])
+    let key = add.len()
+    add.extend(&[1, 0, 0, 0, 1, 0, 0, 0, 2, 2, 7, 1, 2, 8, 2])
+    var current: [u8; >..] = [54, 61, 1]
+    current.extend(&add[3..key - 2])
+    current.extend(&[1, 42, 0])
+    wild_expect(&mut newer, true, &add, &current)
+    add[key] = 0
+    wild_expect(&mut older, true, &current, &add[0..key + 1])
+    var update: [u8; >..] = [54, 60, 2]
+    for i in 0..2 {
+        update.extend(&id)
+        update[update.len() - 1] = i as u8
+        update.extend(&[i as u8, 1, 47, 0])
+    }
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut older, &update, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2 && cuts[0] == 37 && cuts[1] == 74 && out.len() == 111)
+    for i in 0..3 {
+        let start = 37 * i
+        assert(out[start] == 55 && out[start + 1] == i as u8 + 1 && out[start + 2] == 2)
+        assert(out[start + 18] == 0 && out[start + 35] == 1)
+    }
+    assert(out[19] == 0 && out[36] == 1 && out[56] == 47 && out[73] == 47)
+    wild_reject(&mut older, true, &[54, 64, 0])
+    wild_reject(&mut newer, true, &[55, 0, 1, 2])
+}
+
+#[test]
+fn wild_respawn_only_replaces_dead_health_once() {
+    var newer = translate.new(761, 760)
+    wild_expect(&mut newer, true, &[85, 0, 0, 0, 0, 5, 65, 0, 0, 0], &[83, 0, 0, 0, 0, 5, 65, 0, 0, 0])
+    let respawn: [u8; 19] = [62, 1, 97, 1, 98, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0]
+    let expected: [u8; 19] = [61, 1, 97, 1, 98, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 2, 0]
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut newer, &respawn, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 19)
+    assert(str.eq(&out[0..19], &expected))
+    assert(str.eq(&out[19..out.len()], &[83, 65, 160, 0, 0, 5, 65, 0, 0, 0]))
+    wild_expect(&mut newer, true, &respawn, &expected)
+}
+
+#[test]
+fn wild_explosion_coordinates_and_retired_door_events() {
+    var newer = translate.new(761, 760)
+    var older = translate.new(760, 761)
+    let tail: [u8; 20] = [64, 128, 0, 0, 1, 0, 1, 255, 0, 0, 0, 0, 0, 0, 0, 0, 63, 128, 0, 0]
+    var before: [u8; >..] = [27, 63, 128, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0]
+    var after: [u8; >..] = [26, 63, 240, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    before.extend(&tail)
+    after.extend(&tail)
+    wild_expect(&mut newer, true, &before, &after)
+    wild_expect(&mut older, true, &after, &before)
+    wild_reject(&mut older, true, &after[0..after.len() - 3])
+    wild_expect(&mut newer, true, &[34, 0, 0, 3, 238, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0],
+        &[94, 195, 10, 4, 255, 255, 255, 252, 255, 255, 255, 252, 255, 255, 255, 252, 63, 128, 0, 0, 63, 115, 51, 51, 0, 0, 0, 0, 0, 0, 0, 0])
+}

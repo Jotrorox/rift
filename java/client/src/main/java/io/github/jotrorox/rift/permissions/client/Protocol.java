@@ -1,10 +1,13 @@
 package io.github.jotrorox.rift.permissions.client;
 
 import io.github.jotrorox.rift.permissions.Change;
+import io.github.jotrorox.rift.permissions.CommandReply;
 import io.github.jotrorox.rift.permissions.CompiledSubject;
 import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.ErrorCode;
 import io.github.jotrorox.rift.permissions.GroupInfo;
+import io.github.jotrorox.rift.permissions.Node;
+import java.nio.charset.StandardCharsets;
 import io.github.jotrorox.rift.permissions.Uuids;
 import java.util.List;
 import java.util.Objects;
@@ -14,7 +17,7 @@ import java.util.regex.Pattern;
 
 /**
  * Bus subjects and messages of the permission protocol, version {@link #VERSION}
- * ({@code docs/permissions-protocol.md}). {@link Codec} maps them to and from JSON.
+ * ({@code docs/permissions-backends.md}). {@link Codec} maps them to and from JSON.
  */
 public final class Protocol {
     /** The protocol version announced in the {@code hello} reply. */
@@ -46,11 +49,11 @@ public final class Protocol {
     public static final String EVENTS = "rift.events.permissions";
     /** The proxy's retained stream of change events. */
     public static final String CHANGES = "rift.perms.changes";
-    /** Backend → proxy, PUBLISH_ACK a list of {@link RegisteredPermission}. */
+    /** Backend → proxy, REQUEST a list of {@link RegisteredPermission}. */
     public static final String REGISTER = "rift.perms.register";
     /** Backend → proxy, REQUEST {@link CommandRequest} → {@link CommandReply}. */
     public static final String COMMAND = "rift.perms.command";
-    /** Backend → proxy, PUBLISH {@link ContextReport}. */
+    /** Backend → proxy, REQUEST {@link ContextReport}. */
     public static final String CONTEXT = "rift.perms.context";
 
     private Protocol() {}
@@ -96,7 +99,7 @@ public final class Protocol {
      * @param limits the store limits
      * @param externalContexts the custom keys backends may report
      */
-    public record HelloReply(long revision, int protocol, long now, Limits limits, List<String> externalContexts) {
+    public record HelloReply(long revision, int protocol, long now, Limits limits, List<String> externalContexts, long resync) {
         public HelloReply {
             externalContexts = List.copyOf(externalContexts);
         }
@@ -118,7 +121,8 @@ public final class Protocol {
             int groups, int groupNodes, int userNodes, int parents, int contexts, int tracks, int compiledEntries,
             int batch) {
         /** The proxy's defaults, used for absent fields. */
-        public static final Limits DEFAULT = new Limits(1024, 256, 512, 16, 32, 64, 4096, 256);
+        public static final Limits DEFAULT =
+                new Limits(65_536, 65_536, 65_536, 65_536, 256, 4096, Compiler.MAX_ENTRIES, 16);
     }
 
     /**
@@ -225,37 +229,33 @@ public final class Protocol {
      */
     public record RegisteredPermission(String node, String description, PermissionDefault defaultValue, String plugin) {
         public RegisteredPermission {
-            Objects.requireNonNull(node, "node");
+            node = Node.normalizePattern(node);
             Objects.requireNonNull(defaultValue, "defaultValue");
+            if (description != null && description.getBytes(StandardCharsets.UTF_8).length > 256) {
+                throw new IllegalArgumentException("Permission descriptions are at most 256 bytes");
+            }
+            if (plugin != null && plugin.getBytes(StandardCharsets.UTF_8).length > 64) {
+                throw new IllegalArgumentException("Plugin names are at most 64 bytes");
+            }
         }
     }
 
-    /**
-     * {@code rift.perms.command} request: a forwarded {@code /perms} line split into arguments.
-     *
-     * @param actorUuid the player who typed it, or null for the console
-     * @param args the arguments without the command name
-     */
-    public record CommandRequest(UUID actorUuid, List<String> args) {
-        public CommandRequest {
-            args = List.copyOf(args);
-        }
+    /** Forward one command line without the leading /perms. */
+    public record CommandRequest(UUID actor, String line) {
+        public CommandRequest { Objects.requireNonNull(line, "line"); }
     }
 
-    /**
-     * {@code rift.perms.command} reply data.
-     *
-     * @param revision the proxy's revision after the command
-     * @param component Adventure component JSON to show the sender
-     */
-    public record CommandReply(long revision, String component) {}
+    /** Forward the backend's arguments without the command name and request a formatted reply. */
+    public record CommandArgsRequest(UUID actor, List<String> args) {
+        public CommandArgsRequest { args = List.copyOf(args); }
+    }
 
     /**
      * {@code rift.perms.update.resync} payload.
      *
      * @param revision the proxy's revision when the resync was requested
      */
-    public record ResyncRequest(long revision) {}
+    public record ResyncRequest(long revision, long resync) {}
 
     /**
      * {@code rift.perms.context} payload: custom contexts for a player on this backend.

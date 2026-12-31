@@ -1,0 +1,126 @@
+// A service reply can delegate read-only liveness checks for a kept game.
+// Neither the verifier nor the probe key enters the log or a snapshot.
+// The keeper can renew only an existing delegation for this exact launch.
+use bytes
+use cluster
+use config
+use crypto.hkdf
+use crypto.storage
+use exec.full.with_timeout
+use hal.timer
+use managed
+use os.clock
+use os.socket
+use os.socket.udp
+
+struct Keeper { key: [u8; 32], port: u16, until: u64, detached: bool, restoring: bool, registry: u64 }
+const NO_KEEPER: Keeper = Keeper { key: [0; 32], port: 0, until: 0, detached: false, restoring: false, registry: 0 }
+static var KEEPERS: [Keeper; config.MAX_BACKENDS] = [NO_KEEPER; config.MAX_BACKENDS]
+static var CHECKING: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+
+pub fn confirm_keeper(i: usize, key: [u8; 32], port: u16) {
+    KEEPERS[i] = Keeper { key: key, port: port, ..NO_KEEPER }
+}
+
+pub fn export_keeper(i: usize, out: &mut [u8]) {
+    if !ISSUED[i] && managed.login_pending(i) { out[0] = 1; return }
+    if !ISSUED[i] || !managed.running(i) || KEEPERS[i].port == 0 { return }
+    bytes.set_u16be(out, 1, KEEPERS[i].port)
+    for j in 0..32 { out[3 + j] = KEEPERS[i].key[j] }
+}
+
+fn start_probe(i: usize) -> bool {
+    if !CHECKING[i] && (spawn connection(None, i)).is_ok() { CHECKING[i] = true }
+    CHECKING[i]
+}
+
+pub fn import_keeper(i: usize, data: &[u8], sent: u64) {
+    if ROUTES[i] == 0 { return }
+    let port = bytes.get_u16be(data, 1)
+    if KEEPERS[i].restoring || port != KEEPERS[i].port || !hkdf.ct_eq(&KEEPERS[i].key, &data[3..35]) {
+        changed_keepers(KEEPERS[i].port != 0)
+    }
+    KEEPERS[i] = NO_KEEPER
+    if port == 0 || hkdf.ct_eq(&data[3..35], &NIL_LOGIN) { return }
+    for j in 0..32 { KEEPERS[i].key[j] = data[3 + j] }
+    KEEPERS[i].port = port
+    KEEPERS[i].until = sent + managed.FRESH_MS * 1000
+    let _ = start_probe(i)
+}
+
+fn live_keeper(i: usize) -> bool {
+    let route = ROUTES[i]
+    if route == 0 || KEEPERS[i].port == 0 || KEEPERS[i].until <= clock.monotonic_us() ||
+        !managed.on_peer(i, route - 1) || !cluster.login_member(route - 1) { return false }
+    if KEEPERS[i].registry == 0 || KEEPERS[i].registry != cluster.REGISTRY_EPOCH {
+        if !cluster.registered_login(route - 1, i) { return false }
+        KEEPERS[i].registry = cluster.REGISTRY_EPOCH
+    }
+    true
+}
+
+pub fn owner_lost(i: usize) {
+    if KEEPERS[i].restoring { return }
+    if live_keeper(i) { KEEPERS[i].detached = true } else { drop_remote_login(i) }
+}
+
+fn direct_login(i: usize) -> bool {
+    ROUTES[i] != 0 && !KEEPERS[i].detached && managed.current_owner(i, ROUTES[i] - 1)
+}
+
+async fn query_keeper(channel: &mut udp.Udp, target: socket.SocketAddr, key: &[u8; 32]) -> bool {
+    let challenge = match storage.generate_key() { Ok(v) => v, Err(_) => return false }
+    var packet: [u8; managed.LOGIN_FRAME + 1] = [0; managed.LOGIN_FRAME + 1]
+    let n = storage.seal(key, managed.LOGIN_ASK, &challenge, &mut packet).unwrap_or(0)
+    if n == 0 { return false }
+    match await with_timeout(100.ms(), udp.send_to(channel, &packet[0..n], target)) {
+        Ok(Ok(_)) => {}
+        _ => return false,
+    }
+    let d = match await with_timeout(250.ms(), udp.recv_from(channel, &mut packet)) {
+        Ok(Ok(d)) => d,
+        _ => return false,
+    }
+    d.len == n && config.same(d.peer, target) &&
+        storage.open_in_place(key, managed.LOGIN_REPLY, &mut packet[0..d.len]).unwrap_or(0) == 32 &&
+        hkdf.ct_eq(&challenge, &packet[0..32])
+}
+
+async fn check_keeper(i: usize) {
+    while ROUTES[i] != 0 && KEEPERS[i].port != 0 {
+        let sent = clock.monotonic_us()
+        if KEEPERS[i].restoring {
+            if !cluster.login_quorum() { await timer.after(250.ms()); continue }
+            if KEEPERS[i].until == 0 { KEEPERS[i].until = sent + managed.FRESH_MS * 1000 }
+        }
+        // A crash can strand a service RPC until its five-second timeout.
+        // Start probing before the last owner approval expires, even when
+        // the QUIC transport has not noticed the loss yet.
+        if !KEEPERS[i].restoring && sent + 2000000 < KEEPERS[i].until { await timer.after(250.ms()); continue }
+        if !live_keeper(i) {
+            if !direct_login(i) { drop_remote_login(i) }
+            break
+        }
+        if cluster.login_quorum() {
+            let k = KEEPERS[i]
+            let target = socket.SocketAddr { ip: config.BACKENDS[i].addr.ip, port: k.port }
+            let bind = match target.ip { socket.IpAddr.V4(_) => socket.any(0), socket.IpAddr.V6(_) => socket.any6(0) }
+            if let Ok(u) = udp.bind(bind) {
+                var channel = u
+                let ok = await query_keeper(&mut channel, target, &k.key)
+                udp.close(channel)
+                // A stop, reload or placement change can land during the RPC.
+                if ok && k.port == KEEPERS[i].port && hkdf.ct_eq(&k.key, &KEEPERS[i].key) &&
+                    live_keeper(i) && cluster.login_quorum() {
+                    KEEPERS[i].until = KEEPERS[i].until.max(sent + managed.FRESH_MS * 1000)
+                    if KEEPERS[i].restoring {
+                        KEEPERS[i].restoring = false
+                        changed_keepers(false)
+                    }
+                }
+            }
+        }
+        await timer.after(250.ms())
+    }
+    CHECKING[i] = false
+}

@@ -1,0 +1,162 @@
+// Hiding a tool's default modifiers in 1.20.5 requires writing the
+// modifiers themselves. Store the exact double bits from the item report.
+use wire
+
+struct ArmoredDefault { id: i32, weapon: bool, damage: u64, speed: u64 }
+static ARMORED_TOOLS: [ArmoredDefault; 31] = [
+    ArmoredDefault { id: 814, weapon: true, damage: 0x4008000000000000, speed: 0xc003333340000000 }, // wooden_sword
+    ArmoredDefault { id: 815, weapon: false, damage: 0x3ff8000000000000, speed: 0xc008000000000000 }, // wooden_shovel
+    ArmoredDefault { id: 816, weapon: false, damage: 0x3ff0000000000000, speed: 0xc006666660000000 }, // wooden_pickaxe
+    ArmoredDefault { id: 817, weapon: false, damage: 0x4018000000000000, speed: 0xc0099999a0000000 }, // wooden_axe
+    ArmoredDefault { id: 818, weapon: false, damage: 0x0000000000000000, speed: 0xc008000000000000 }, // wooden_hoe
+    ArmoredDefault { id: 819, weapon: true, damage: 0x4010000000000000, speed: 0xc003333340000000 }, // stone_sword
+    ArmoredDefault { id: 820, weapon: false, damage: 0x4004000000000000, speed: 0xc008000000000000 }, // stone_shovel
+    ArmoredDefault { id: 821, weapon: false, damage: 0x4000000000000000, speed: 0xc006666660000000 }, // stone_pickaxe
+    ArmoredDefault { id: 822, weapon: false, damage: 0x4020000000000000, speed: 0xc0099999a0000000 }, // stone_axe
+    ArmoredDefault { id: 823, weapon: false, damage: 0x0000000000000000, speed: 0xc000000000000000 }, // stone_hoe
+    ArmoredDefault { id: 824, weapon: true, damage: 0x4008000000000000, speed: 0xc003333340000000 }, // golden_sword
+    ArmoredDefault { id: 825, weapon: false, damage: 0x3ff8000000000000, speed: 0xc008000000000000 }, // golden_shovel
+    ArmoredDefault { id: 826, weapon: false, damage: 0x3ff0000000000000, speed: 0xc006666660000000 }, // golden_pickaxe
+    ArmoredDefault { id: 827, weapon: false, damage: 0x4018000000000000, speed: 0xc008000000000000 }, // golden_axe
+    ArmoredDefault { id: 828, weapon: false, damage: 0x0000000000000000, speed: 0xc008000000000000 }, // golden_hoe
+    ArmoredDefault { id: 829, weapon: true, damage: 0x4014000000000000, speed: 0xc003333340000000 }, // iron_sword
+    ArmoredDefault { id: 830, weapon: false, damage: 0x400c000000000000, speed: 0xc008000000000000 }, // iron_shovel
+    ArmoredDefault { id: 831, weapon: false, damage: 0x4008000000000000, speed: 0xc006666660000000 }, // iron_pickaxe
+    ArmoredDefault { id: 832, weapon: false, damage: 0x4020000000000000, speed: 0xc008ccccc0000000 }, // iron_axe
+    ArmoredDefault { id: 833, weapon: false, damage: 0x0000000000000000, speed: 0xbff0000000000000 }, // iron_hoe
+    ArmoredDefault { id: 834, weapon: true, damage: 0x4018000000000000, speed: 0xc003333340000000 }, // diamond_sword
+    ArmoredDefault { id: 835, weapon: false, damage: 0x4012000000000000, speed: 0xc008000000000000 }, // diamond_shovel
+    ArmoredDefault { id: 836, weapon: false, damage: 0x4010000000000000, speed: 0xc006666660000000 }, // diamond_pickaxe
+    ArmoredDefault { id: 837, weapon: false, damage: 0x4020000000000000, speed: 0xc008000000000000 }, // diamond_axe
+    ArmoredDefault { id: 838, weapon: false, damage: 0x0000000000000000, speed: 0x0000000000000000 }, // diamond_hoe
+    ArmoredDefault { id: 839, weapon: true, damage: 0x401c000000000000, speed: 0xc003333340000000 }, // netherite_sword
+    ArmoredDefault { id: 840, weapon: false, damage: 0x4016000000000000, speed: 0xc008000000000000 }, // netherite_shovel
+    ArmoredDefault { id: 841, weapon: false, damage: 0x4014000000000000, speed: 0xc006666660000000 }, // netherite_pickaxe
+    ArmoredDefault { id: 842, weapon: false, damage: 0x4022000000000000, speed: 0xc008000000000000 }, // netherite_axe
+    ArmoredDefault { id: 843, weapon: false, damage: 0x0000000000000000, speed: 0x0000000000000000 }, // netherite_hoe
+    ArmoredDefault { id: 1178, weapon: false, damage: 0x4020000000000000, speed: 0xc007333340000000 }, // trident
+]
+
+static ARMORED_SLOTS: [&[u8]; 10] = [
+    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
+]
+
+fn armored_tool(old: i32) -> ArmoredDefault {
+    for i in 0..ARMORED_TOOLS.len() { if ARMORED_TOOLS[i].id == old { return ARMORED_TOOLS[i] } }
+    ArmoredDefault { id: -1, weapon: false, damage: 0, speed: 0 }
+}
+
+fn armored_hidden_modifiers(r: &mut Reader, old: i32, b: &mut ArmoredBuilder) {
+    if !armored_add(r, b, 12) { return }
+    let tool = armored_tool(old)
+    if tool.id < 0 { r.out.extend(&[0, 0]); return }
+    wire.put_varint(r.out, 2)
+    for i in 0..2 {
+        wire.put_varint(r.out, if i == 0 { 2 } else { 4 })
+        r.out.extend(&TRIALS_MODIFIERS[i].id)
+        wire.put_string(r.out, if tool.weapon { "Weapon modifier" } else { "Tool modifier" })
+        armored_u64(r.out, if i == 0 { tool.damage } else { tool.speed })
+        r.out.extend(&[0, 1])
+    }
+    r.out.push(0)
+}
+
+struct ArmoredModifier { key: i32, uuid: usize, name: usize, amount: u64, operation: i32, slot: i32 }
+
+fn armored_modifiers_up(r: &mut Reader, old: i32, f: Field, b: &mut ArmoredBuilder, hidden: i32) -> bool {
+    let n = armored_list_count(r, f, 10)
+    if n < 0 || n > 256 || n == 0 && hidden & 2 == 0 && armored_tool(old).id < 0 { return false }
+    var parts: Fields = []
+    var list: [ArmoredModifier; ..256] = []
+    let at = r.at
+    let end = r.end
+    r.at = f.value + 5
+    r.end = f.stop
+    for _i in 0..n as usize {
+        parts.clear()
+        fields(r, &mut parts)
+        let raw = field_text(r, field(r, &parts, "AttributeName"))
+        let old_key = armored_attribute(raw)
+        let key = if old_key >= 0 { armored_map(r, ArmoredSet.Attribute, old_key) } else { armored_name_id(&ARMORED_NAMES_ATTRIBUTE, raw) }
+        let uuid = field(r, &parts, "UUID")
+        let name = field(r, &parts, "Name")
+        let group = field(r, &parts, "Slot")
+        let slot = if group.kind == 0 { 0 } else { armored_name_id(&ARMORED_SLOTS, field_text(r, group)) }
+        let op = armored_numeric(r, field(r, &parts, "Operation"))
+        let amount = field(r, &parts, "Amount")
+        if r.bad || key < 0 || slot < 0 || uuid.kind != 11 || uuid.stop - uuid.value != 20 || amount.kind != 6 { break }
+        var bits: u64 = 0
+        for i in amount.value..amount.stop { bits = (bits << 8) | r.bytes[i] as u64 }
+        list.push(ArmoredModifier { key: key, uuid: uuid.value + 4, name: if name.kind == 8 { name.value } else { 0 },
+            amount: bits, operation: if op < 0 || op > 2 { 0 } else { op }, slot: slot })
+    }
+    r.at = at
+    r.end = end
+    if list.len() != n as usize { return false }
+    if !armored_add(r, b, 12) { return true }
+    wire.put_varint(r.out, n)
+    for i in 0..list.len() {
+        let v = list[i]
+        wire.put_varint(r.out, v.key)
+        r.out.extend(&r.bytes[v.uuid..v.uuid + 16])
+        if v.name != 0 { let _ = armored_text_to_component(r, v.name, true) } else { r.out.push(0) }
+        armored_u64(r.out, v.amount)
+        wire.put_varint(r.out, v.operation)
+        wire.put_varint(r.out, v.slot)
+    }
+    r.out.push(if hidden & 2 == 0 { 1 } else { 0 })
+    true
+}
+
+fn armored_modifiers_down(r: &mut Reader, old: i32, hidden: &mut i32) -> bool {
+    let tool = armored_tool(old)
+    var list: [ArmoredModifier; ..256] = []
+    let n = count(r, 256)
+    var defaults = n == 2 && tool.id >= 0
+    var precise = true
+    for i in 0..n {
+        let key = vint(r)
+        let mapped = armored_map(r, ArmoredSet.Attribute, key)
+        let uuid = r.at
+        skip(r, 16)
+        let name = r.at
+        let label = string(r)
+        let amount = ((int32(r) as u32 as u64) << 32) | int32(r) as u32 as u64
+        let operation = vint(r)
+        let slot = vint(r)
+        if r.bad || slot < 0 || slot > 9 || operation < 0 || operation > 2 { r.bad = true; return false }
+        if defaults {
+            defaults = key == (if i == 0 { 2 } else { 4 }) && operation == 0 && slot == 1 &&
+                amount == (if i == 0 { tool.damage } else { tool.speed }) &&
+                wire.equal(&r.bytes[uuid..uuid + 16], &TRIALS_MODIFIERS[i].id) &&
+                armored_equal(label, if tool.weapon { "Weapon modifier" } else { "Tool modifier" })
+        }
+        if mapped < 0 || slot == 3 || slot > 7 { precise = false }
+        if mapped >= 0 { list.push(ArmoredModifier { key: mapped, uuid: uuid, name: name, amount: amount, operation: operation, slot: slot }) }
+    }
+    let shown = flag(r)
+    if !shown { hidden |= 2 }
+    if defaults && !shown || n == 0 && tool.id < 0 { return true }
+    let end = r.at
+    tag_name(r.out, 9, "AttributeModifiers")
+    r.out.push(10)
+    put_bits(r.out, list.len() as u32)
+    for i in 0..list.len() {
+        let v = list[i]
+        name_field(r.out, "AttributeName", ARMORED_ATTRIBUTES[v.key as usize])
+        tag_name(r.out, 8, "Name")
+        r.at = v.name
+        armored_read_string(r)
+        tag_name(r.out, 6, "Amount")
+        armored_u64(r.out, v.amount)
+        tag_name(r.out, 3, "Operation")
+        put_bits(r.out, v.operation as u32)
+        tag_name(r.out, 11, "UUID")
+        put_bits(r.out, 4)
+        r.out.extend(&r.bytes[v.uuid..v.uuid + 16])
+        if v.slot != 0 && v.slot != 3 && v.slot <= 7 { name_field(r.out, "Slot", ARMORED_SLOTS[v.slot as usize]) }
+        r.out.push(0)
+    }
+    r.at = end
+    precise
+}

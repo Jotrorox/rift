@@ -1,0 +1,39 @@
+use admission
+use config
+use os.socket
+use policy
+use proxyproto
+use session
+
+#[test]
+fn address_limits_and_login_buckets_are_independent() {
+    policy.CURRENT.per_address = 1
+    let ip = proxyproto.parse_ip("2001:db8::1").unwrap()
+    let neighbor = proxyproto.parse_ip("2001:db8::abcd").unwrap()
+    let other = proxyproto.parse_ip("2001:db8:0:1::abcd").unwrap()
+    let a = admission.begin(ip).unwrap()
+    assert(admission.begin(neighbor).is_err())
+    let b = admission.begin(other).unwrap()
+    assert(admission.login(a))
+    admission.end(a)
+    admission.end(b)
+    policy.CURRENT.logins.enabled = true
+    policy.CURRENT.logins.per_ip = 1
+    policy.CURRENT.logins.per_ip_burst = 1
+    let c = admission.begin(neighbor).unwrap()
+    assert(admission.login(c))
+    assert(!admission.login(c))
+    admission.end(c)
+    let d = admission.begin(ip).unwrap()
+    assert(!admission.login(d))
+    admission.end(d)
+    policy.CURRENT.rate.enabled = true
+    policy.CURRENT.rate.global_burst = 1
+    policy.CURRENT.rate.global = 1
+    let f = admission.begin(socket.localhost(0).ip).unwrap()
+    assert(admission.begin(ip).is_err())
+    config.REVISION += 1
+    let refreshed = admission.begin(ip).unwrap()
+    admission.end(f)
+    admission.end(refreshed)
+}

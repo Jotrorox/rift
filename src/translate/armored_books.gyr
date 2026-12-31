@@ -1,0 +1,112 @@
+use wire
+
+fn armored_take(r: &Reader, tag: &mut Fields, name: &[u8]) -> Field {
+    for i in 0..tag.len() {
+        if tag[i].kind != 0 && armored_equal(field_key(r, tag[i]), name) {
+            let item = tag[i]
+            tag[i].kind = 0
+            return item
+        }
+    }
+    ARMORED_EMPTY
+}
+
+fn armored_page_name(index: usize) -> [u8; ..3] {
+    var name: [u8; ..3] = []
+    if index >= 100 { name.push(48 + (index / 100) as u8) }
+    if index >= 10 { name.push(48 + ((index / 10) % 10) as u8) }
+    name.push(48 + (index % 10) as u8)
+    name
+}
+
+fn armored_write_string(r: &mut Reader, key: Field) {
+    if key.kind == 8 { let _ = armored_text_to_component(r, key.value, true) } else { r.out.push(0) }
+}
+
+fn armored_read_string(r: &mut Reader, limit: usize = 32767) {
+    let value = string(r, limit)
+    if !wire.mutf(r.out, value) { r.bad = true }
+}
+
+fn armored_book_up(r: &mut Reader, tag: &mut Fields, b: &mut ArmoredBuilder, written: bool) {
+    let pages = field(r, tag, "pages")
+    if pages.kind == 0 && (!written || field(r, tag, "title").kind == 0) { return }
+    let n = if pages.kind == 0 { 0 } else { armored_list_count(r, pages, 8) }
+    if n < 0 || n > 100 || !armored_add(r, b, if written { 34 } else { 33 }) { return }
+    let _ = armored_take(r, tag, "pages")
+    let filtered = armored_take(r, tag, "filtered_pages")
+    var alternatives: Fields = []
+    children(r, filtered, &mut alternatives)
+    if written {
+        let title = armored_take(r, tag, "title")
+        armored_write_string(r, title)
+        let alt = armored_take(r, tag, "filtered_title")
+        r.out.push(if alt.kind == 8 { 1 } else { 0 })
+        if alt.kind == 8 { armored_write_string(r, alt) }
+        let author = armored_take(r, tag, "author")
+        armored_write_string(r, author)
+        let edition = armored_take(r, tag, "generation")
+        wire.put_varint(r.out, armored_numeric(r, edition).max(0).min(3))
+    }
+    wire.put_varint(r.out, n)
+    var pos = pages.value + 5
+    for i in 0..n as usize {
+        pos = armored_text_to_component(r, pos, !written)
+        let key = armored_page_name(i)
+        let alt = field(r, &alternatives, &key)
+        if alt.kind == 8 {
+            r.out.push(1)
+            let _ = armored_text_to_component(r, alt.value, !written)
+        } else { r.out.push(0) }
+        if r.bad { return }
+    }
+    if written {
+        let resolved = armored_take(r, tag, "resolved")
+        r.out.push(if armored_numeric(r, resolved) != 0 { 1 } else { 0 })
+    }
+}
+
+fn armored_book_down(r: &mut Reader, written: bool) {
+    if written {
+        tag_name(r.out, 8, "title")
+        armored_read_string(r, 32)
+        if flag(r) {
+            tag_name(r.out, 8, "filtered_title")
+            armored_read_string(r, 32)
+        }
+        tag_name(r.out, 8, "author")
+        armored_read_string(r)
+        tag_name(r.out, 3, "generation")
+        put_bits(r.out, vint(r) as u32)
+    }
+    let n = count(r, 100)
+    tag_name(r.out, 9, "pages")
+    r.out.push(8)
+    put_bits(r.out, n as u32)
+    var filtered: [usize; 100] = [0; 100]
+    var any = false
+    for i in 0..n {
+        if written { armored_text_to_tag(r) } else { armored_read_string(r, 1024) }
+        if flag(r) {
+            filtered[i] = r.at
+            any = true
+            if written { nbt(r) } else { let _ = string(r, 1024) }
+        }
+        if r.bad { return }
+    }
+    if any {
+        let finish = r.at
+        tag_name(r.out, 10, "filtered_pages")
+        for i in 0..n {
+            if filtered[i] == 0 { continue }
+            let key = armored_page_name(i)
+            tag_name(r.out, 8, &key)
+            r.at = filtered[i]
+            if written { armored_text_to_tag(r) } else { armored_read_string(r, 1024) }
+            if r.bad { return }
+        }
+        r.at = finish
+        r.out.push(0)
+    }
+    if written { put_flag(r.out, "resolved", flag(r)) }
+}

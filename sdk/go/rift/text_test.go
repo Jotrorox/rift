@@ -26,24 +26,24 @@ func same(t *testing.T, got, want string) {
 func TestTextBuilders(t *testing.T) {
 	mini := Mini(`<gold>Hi "<player>"</gold>`).
 		Arg("player", "St<b>eve\n\x01").
-		ArgComponent("rank", Legacy("&cAdmin")).
+		Arg("rank", "Admin").
 		Arg("player", "Alex\\")
-	same(t, mini.JSON(), `{"mini":"<gold>Hi \"<player>\"</gold>","args":{"player":"Alex\\","rank":{"legacy":"&cAdmin","marker":"&"}}}`)
+	same(t, mini.JSON(), `{"mini":"<gold>Hi \"<player>\"</gold>","args":{"player":"Alex\\","rank":"Admin"}}`)
 	if got := Mini("<red>x").String(); got != `{"mini":"<red>x"}` {
 		t.Errorf("Mini without args = %s", got)
 	}
-	if got := Legacy("§aHi").Marker('§').JSON(); got != `{"legacy":"§aHi","marker":"§"}` {
+	if got := Legacy("§aHi").JSON(); got != `{"legacy":"§aHi"}` {
 		t.Errorf("Legacy = %s", got)
 	}
 	component := Component(`[a"b]`).Color("#ff8800").Bold().Italic().Underlined().Strikethrough().Obfuscated().
-		SuggestCommand("/msg ").Hover(Mini("<green>Hover")).Insertion("ins").
+		SuggestCommand("/msg ").Hover(Component("Hover").Color("green")).Insertion("ins").
 		Extra(Plain("plain"), Component("child").OpenURL("https://example.org")).
 		Field("font", `"minecraft:uniform"`)
 	same(t, component.JSON(), `{
 		"text": "[a\"b]", "color": "#ff8800", "bold": true, "italic": true,
 		"underlined": true, "strikethrough": true, "obfuscated": true,
 		"click_event": {"action": "suggest_command", "command": "/msg "},
-		"hover_event": {"action": "show_text", "value": {"mini": "<green>Hover"}},
+		"hover_event": {"action": "show_text", "value": {"text":"Hover","color":"green"}},
 		"insertion": "ins",
 		"extra": ["plain", {"text": "child", "click_event": {"action": "open_url", "url": "https://example.org"}}],
 		"font": "minecraft:uniform"
@@ -69,28 +69,12 @@ func TestEscape(t *testing.T) {
 	}
 }
 
-func TestMessagesAndStyleArguments(t *testing.T) {
-	invited := Msg("party:invited").
-		Arg("from", "Alex").
-		ArgComponent("server", Component("lobby").Color("aqua")).
-		ArgStyle("team", "<#55ffff><bold>")
-	same(t, invited.JSON(), `{
-		"message": "party:invited",
-		"args": {
-			"from": "Alex",
-			"server": {"text": "lobby", "color": "aqua"},
-			"team": {"style": "<#55ffff><bold>"}
-		}
-	}`)
+func TestMessages(t *testing.T) {
+	invite := Msg("invited").Arg("from", "<red>Alex").Arg("server", "lobby")
+	same(t, invite.JSON(), `{"message":"invited","args":{"from":"<red>Alex","server":"lobby"}}`)
 	if got := Msg("created").Text().JSON(); got != `{"message":"created"}` {
 		t.Errorf("Msg without args = %s", got)
 	}
-	if got := Msg("created").String(); got != `{"message":"created"}` {
-		t.Errorf("Msg.String = %s", got)
-	}
-	same(t, Mini("<team>x</team>").ArgStyle("team", "<red>").JSON(),
-		`{"mini":"<team>x</team>","args":{"team":{"style":"<red>"}}}`)
-	same(t, Mini("<m>").ArgComponent("m", Msg("hi")).JSON(), `{"mini":"<m>","args":{"m":{"message":"hi"}}}`)
 }
 
 func TestComponentContentsStylesAndEvents(t *testing.T) {
@@ -133,8 +117,8 @@ func TestComponentContentsStylesAndEvents(t *testing.T) {
 	pig := `{"text":"x","hover_event":{"action":"show_entity","id":"minecraft:pig","uuid":"` + uuid + `"}}`
 	same(t, Component("x").HoverEntity("minecraft:pig", uuid, nil).JSON(), pig)
 	same(t, Component("x").HoverEntity("minecraft:pig", uuid, Text{}).JSON(), pig)
-	same(t, Component("x").HoverEntity("minecraft:pig", uuid, Mini("<red>Bob")).JSON(),
-		`{"text":"x","hover_event":{"action":"show_entity","id":"minecraft:pig","uuid":"`+uuid+`","name":{"mini":"<red>Bob"}}}`)
+	same(t, Component("x").HoverEntity("minecraft:pig", uuid, Component("Bob").Color("red")).JSON(),
+		`{"text":"x","hover_event":{"action":"show_entity","id":"minecraft:pig","uuid":"`+uuid+`","name":{"text":"Bob","color":"red"}}}`)
 	// JSON does not change the builder, so it can be called twice.
 	c := Translate("k").With(Plain("a")).Extra(Plain("b"))
 	if first, second := c.JSON(), c.JSON(); first != second || first != `{"translate":"k","with":["a"],"extra":["b"]}` {

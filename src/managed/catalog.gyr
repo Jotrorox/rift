@@ -1,0 +1,202 @@
+// Resolve a request to one concrete artifact. A remote catalog may only
+// point to HTTPS downloads. An operator can supply a loopback mirror for a
+// complete catalog, including the metadata and the artifact files.
+use config
+use encoding.json
+use fmt
+use hal.host.Errno
+use outbound
+use str
+
+struct Release {
+    url: [u8; ..2048],
+    version: [u8; ..64],
+    build: [u8; ..144],
+    digest: [u8; ..64],
+    legacy: [u8; ..64],
+    size: usize,
+}
+
+const NO_RELEASE: Release = Release { url: [], version: [], build: [], digest: [], legacy: [], size: 0 }
+static var CATALOG_NODES: [json.Node; 65536] = [json.NODE; 65536]
+
+fn catalog() -> Result<json.Value, Errno> {
+    match json.parse(&DOCUMENT[0..DOCUMENT_SIZE], &mut CATALOG_NODES) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(install_failed("invalid or oversized software catalog JSON")),
+    }
+}
+
+fn catalog_url(entry: json.Value, p: &Package) -> Result<[u8; ..2048], Errno> {
+    var data: [u8; 2048] = [0; 2048]
+    let text = json.text(entry, &mut data).unwrap_or("")
+    if text.len() > 2048 || outbound.parse(text).is_none() || str.starts_with(&p.origin, "https:") && !str.starts_with(text, "https:") {
+        return Err(install_failed("missing or insecure URL in software catalog"))
+    }
+    var url: [u8; ..2048] = []
+    url.extend(text)
+    Ok(url)
+}
+
+fn catalog_hash(v: json.Value, length: usize) -> Result<[u8; ..64], Errno> {
+    let text = v.as_str().unwrap_or("")
+    if !valid_digest(text, length) { return Err(install_failed("missing or invalid software provider checksum")) }
+    var digest: [u8; ..64] = []
+    for c in text { digest.push(str.lower(c)) }
+    Ok(digest)
+}
+
+fn catalog_size(v: json.Value) -> Result<usize, Errno> {
+    if !v.exists() { return Ok(0) }
+    let size = v.as_u64().unwrap_or(0)
+    if size == 0 || size > JAR_LIMIT as u64 { return Err(install_failed("invalid software catalog file size")) }
+    Ok(size as usize)
+}
+
+fn catalog_build(v: json.Value) -> Result<[u8; ..64], Errno> {
+    let text = if v.is_number() { v.raw() } else { v.as_str().unwrap_or("") }
+    if !release_name(text) { return Err(install_failed("unknown server build number")) }
+    var id: [u8; ..64] = []
+    id.extend(text)
+    Ok(id)
+}
+
+// Numeric order makes 1.21.10 newer than 1.21.9. Only release names
+// participate in automatic selection, never an RC or a snapshot.
+fn newer(a: &[u8], b: &[u8]) -> bool {
+    if a.len() == 0 || a.len() > 64 { return false }
+    var x = str.split(a, b'.')
+    var y = str.split(b, b'.')
+    var different = false
+    var greater = false
+    while let Some(part) = x.next() {
+        let n = match str.parse_u32(part) { Some(n) => n, None => return false }
+        let other = y.next()
+        let m = str.parse_u32(other.unwrap_or("")).unwrap_or(0)
+        if !different && (other.is_none() || n != m) { greater = other.is_none() || n > m; different = true }
+    }
+    greater
+}
+
+fn releases(list: json.Value, best: &mut [u8; ..64]) {
+    if !list.is_array() { return }
+    var it = list.iter()
+    while let Some(v) = it.next() {
+        let entry = v.as_str().unwrap_or("")
+        if newer(entry, best) { best.clear(); best.extend(entry) }
+    }
+}
+
+fn latest_build() -> Result<[u8; ..64], Errno> {
+    let versions = catalog()?.get("versions")
+    var best: [u8; ..64] = []
+    if versions.is_object() {
+        var groups = versions.iter()
+        while let Some(group) = groups.next() { releases(group, &mut best) }
+    } else { releases(versions, &mut best) }
+    if best.len() == 0 { return Err(install_failed("provider advertises no stable release")) }
+    Ok(best)
+}
+
+async fn paper(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    if config.equal(&r.version, "latest") {
+        let project = fmt.text(n = 1200, "{}/v3/projects/{}", &p.origin, &p.kind)
+        await metadata_request(project.bytes(), "")?
+        r.version = latest_build()?
+    }
+    let url = fmt.text(n = 1280, "{}/v3/projects/{}/versions/{}/builds/latest", &p.origin, &p.kind, &r.version)
+    await metadata_request(url.bytes(), "")?
+    let data = catalog()?
+    let files = data.get("downloads")
+    let entry = if files.get("server:default").is_object() { files.get("server:default") } else { files.get("server:mojang") }
+    r.url = catalog_url(entry.get("url"), p)?
+    r.digest = catalog_hash(entry.get("checksums").get("sha256"), 64)?
+    r.size = catalog_size(entry.get("size"))?
+    if data.get("id").exists() { r.build.extend(&catalog_build(data.get("id"))?) }
+    Ok(())
+}
+
+async fn purpur(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    if config.equal(&r.version, "latest") {
+        let project = fmt.text(n = 1200, "{}/v2/purpur", &p.origin)
+        await metadata_request(project.bytes(), "")?
+        r.version = latest_build()?
+    }
+    let url = fmt.text(n = 1200, "{}/v2/purpur/{}/latest", &p.origin, &r.version)
+    await metadata_request(url.bytes(), "")?
+    r.build.extend(&catalog_build(catalog()?.get("build"))?)
+    let artifact = fmt.text(n = 1280, "{}/v2/purpur/{}/{}/download", &p.origin, &r.version, &r.build)
+    r.url.extend(artifact.bytes())
+    Ok(())
+}
+
+fn game_version(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    let manifest = catalog()?
+    let latest = config.equal(&r.version, "latest")
+    let advertised = manifest.get("latest").get("release").as_str().unwrap_or("")
+    let versions = manifest.get("versions")
+    if !versions.is_array() { return Err(install_failed("invalid Minecraft version manifest")) }
+    var it = versions.iter()
+    while let Some(entry) = it.next() {
+        let version = entry.get("id").as_str().unwrap_or("")
+        if latest {
+            if advertised.len() > 0 && !config.equal(version, advertised) || !entry.get("type").eq("release") { continue }
+        } else if !config.equal(version, &r.version) { continue }
+        if !release_name(version) { continue }
+        r.version.clear()
+        r.version.extend(version)
+        r.url = catalog_url(entry.get("url"), p)?
+        if entry.get("sha1").exists() { r.legacy = catalog_hash(entry.get("sha1"), 40)? }
+        return Ok(())
+    }
+    Err(install_failed("unknown Minecraft server version"))
+}
+
+async fn vanilla(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    let url = fmt.text(n = 1200, "{}/mc/game/version_manifest_v2.json", &p.origin)
+    await metadata_request(url.bytes(), "")?
+    game_version(p, r)?
+    await metadata_request(&r.url, &r.legacy)?
+    let entry = catalog()?.get("downloads").get("server")
+    r.url = catalog_url(entry.get("url"), p)?
+    r.legacy = catalog_hash(entry.get("sha1"), 40)?
+    r.size = catalog_size(entry.get("size"))?
+    Ok(())
+}
+
+async fn fabric_release(p: &Package, component: &[u8]) -> Result<[u8; ..64], Errno> {
+    let url = fmt.text(n = 1200, "{}/v2/versions/{}", &p.origin, component)
+    await metadata_request(url.bytes(), "")?
+    let entries = catalog()?
+    if entries.is_array() {
+        var it = entries.iter()
+        while let Some(row) = it.next() {
+            if row.get("stable").as_bool().unwrap_or(false) { return catalog_build(row.get("version")) }
+        }
+    }
+    Err(install_failed("no stable Fabric version available"))
+}
+
+async fn fabric(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    if config.equal(&r.version, "latest") { r.version = await fabric_release(p, "game")? }
+    let loader = await fabric_release(p, "loader")?
+    let installer = await fabric_release(p, "installer")?
+    let url = fmt.text(n = 1400, "{}/v2/versions/loader/{}/{}/{}/server/jar", &p.origin, &r.version, &loader, &installer)
+    r.url.extend(url.bytes())
+    r.build.extend(&loader)
+    r.build.push(b'+')
+    r.build.extend(&installer)
+    Ok(())
+}
+
+async fn resolve_release(p: &Package, r: &mut Release) -> Result<(), Errno> {
+    r.version = p.version
+    match &p.kind[0..p.kind.len()] {
+        "paper" | "folia" => await paper(p, r),
+        "purpur" => await purpur(p, r),
+        "vanilla" => await vanilla(p, r),
+        "fabric" => await fabric(p, r),
+        "url" => { r.url.extend(&p.origin); Ok(()) }
+        _ => Err(INVALID),
+    }
+}

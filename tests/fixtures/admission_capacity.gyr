@@ -1,0 +1,286 @@
+// Only tests/cluster_admission_capacity.py links this module. The queue
+// crosses every owner boundary before the final test fills every slot.
+use bus
+use bytes
+use config
+use fmt
+use players
+use str
+
+fn stress_settings() {
+    LIVE.claims = true
+    LIVE.queues = true
+    LIVE.id = SLOTS
+    ALLOCATED = SLOTS
+    clear_destinations()
+    for i in 1..3 {
+        DESTINATIONS[i].name.extend(fmt.text(n = 16, "line{}", i).bytes())
+        DESTINATIONS[i].group = i as u16
+        count_member(i)
+    }
+    LAST_CODE = 2
+    QUEUE_LIMIT = SEATS
+    config.NBACKENDS = 2
+    for i in 1..OWNERS { EPOCHS[i] = i as u64 + 1; BATCHES[i] = 1 }
+}
+
+fn stress_make(i: usize, order: usize) -> Seat {
+    var s = VACANT
+    s.owner = (i / players.MAX + 1) as u8
+    s.slot = (i % players.MAX) as u16
+    s.id = i as u64 + 1
+    s.identity.name = packed_name(fmt.text(n = 16, "s{}", i).bytes())
+    bytes.set_u64be(&mut s.identity.uuid, 8, s.id)
+    s.active = 1
+    if order != 0 { s.ticket = 2; s.order = order as u64 }
+    s
+}
+
+fn verify_ticket(k: usize, rank: usize) {
+    let a = seat_at(k)
+    assert(a.id == k as u64 + 1)
+    assert(duplicate(&a.identity))
+    assert(ticket_rank((k + 1) as u32, &a) == rank)
+    let l = ticket(a.left)
+    let r = ticket(a.right)
+    assert(l.height <= r.height + 1 && r.height <= l.height + 1)
+    assert(a.height == l.height.max(r.height) + 1 && a.size == l.size + r.size + 1)
+    if a.left != 0 { assert(l.parent == (k + 1) as u32 && ahead(&l, &a)) }
+    if a.right != 0 { assert(r.parent == (k + 1) as u32 && ahead(&a, &r)) }
+}
+
+fn stress_slot(pos: usize) -> usize {
+    seat_number(pos / PAGE + 1, players.MAX - PAGE + pos % PAGE)
+}
+
+fn stress_queue() {
+    stress_settings()
+    let n = SLOTS * PAGE
+    assert(SEATS == 16711425 && n == 65280 && stress_slot(n - 1) == SEATS - 1)
+    ORDER = n as u64
+    for i in 0..n {
+        let seat = stress_make(stress_slot(i), i + 1)
+        assert(!duplicate(&seat.identity))
+        assert(add_seat(seat))
+    }
+    assert(WAITING[2] == n && OCCUPIED[1] == n && seat_count() == n && HEAD[2] == stress_slot(0) + 1)
+    for i in 0..n { verify_ticket(stress_slot(i), i + 1) }
+    var buf: [u8; >..] = []
+    admission_image(&mut buf)
+    var r = bytes.reader(&buf)
+    restore_admission(&mut r).unwrap()
+    assert(r.is_done() && seat_count() == n)
+    assert(seat_at(SEATS - 1).owner == 255 && seat_at(SEATS - 1).slot == 65534)
+    for i in 0..n { verify_ticket(stress_slot(i), i + 1) }
+    // 7919 and 65280 are coprime. Remove half the entries out of order
+    // and independently verify every surviving rank and AVL invariant.
+    for i in 0..n / 2 {
+        let j = ((i + 1) * 7919) % n
+        let k = stress_slot(j)
+        let s = seat_at(k)
+        assert(s.id != 0)
+        remove_seat(k, &s)
+        assert(!duplicate(&s.identity))
+    }
+    var rank: usize = 0
+    for i in 0..n {
+        let k = stress_slot(i)
+        if seat_at(k).id == 0 { continue }
+        rank += 1
+        verify_ticket(k, rank)
+    }
+    assert(rank == n / 2)
+    for i in 1..OWNERS { begin_owner(i, i as u64 + 4) }
+    assert(seat_count() == 0 && WAITING[2] == 0 && OCCUPIED[1] == 0 && HEAD[2] == 0)
+}
+
+// Use the last slot of the last authenticated member. A profile page
+// received before its roster must never get attached to a prior session.
+fn stress_profiles() {
+    let peer = bus.PEERS - 1
+    let slot = players.MAX - 1
+    let page = slot / PAGE_SLOTS
+    let account: [u8; 16] = [1; 16]
+    var raw: [u8; >..] = []
+    put_number(&mut raw, 7)
+    put_number(&mut raw, 9)
+    raw.extend(&[0, 0, 3, 6, 0, 7])
+    raw.extend(&account)
+    bus.put_string(&mut raw, "Signed")
+    bus.put_string(&mut raw, "hub")
+    bus.put_string(&mut raw, "127.0.0.1")
+    bus.put_string(&mut raw, "en_us")
+    raw.push(bus.LIST_DETAILS | bus.LIST_ONLINE | bus.LIST_RANK)
+    raw.push((slot >> 8) as u8)
+    raw.push(slot as u8)
+    put_number(&mut raw, 123)
+    bus.put_string(&mut raw, "de")
+    bus.put_string(&mut raw, "host")
+    bus.put_string(&mut raw, "front")
+    raw.extend(&[0, 0, 0, 5])
+    bus.put_string(&mut raw, "VIP ")
+    bus.put_string(&mut raw, "!")
+    bus.put_string(&mut raw, "vip")
+    let properties: [u8; 8] = [1, 1, b'n', 1, b'v', 1, 1, b's']
+    var packet: [u8; >..] = []
+    packet.push((page >> 8) as u8)
+    packet.push(page as u8)
+    packet.push((slot % PAGE_SLOTS) as u8)
+    put_number(&mut packet, 9)
+    packet.extend(&account)
+    bus.put_string(&mut packet, &properties)
+    install_profiles(peer, &packet).unwrap()
+    replace_players(peer, &raw).unwrap()
+    let row = remote(0).unwrap()
+    assert(row.online && row.slot == slot && str.eq(remote_properties(0), &properties))
+    let d = details(&row)
+    assert(d.since == 123 && str.eq(&d.language, "de") && str.eq(&d.host, "host") && str.eq(&d.listener, "front"))
+    let rank = remote_rank(0).unwrap()
+    assert(rank.weight == 5 && str.eq(&rank.prefix, "VIP ") && str.eq(&rank.suffix, "!") && str.eq(&rank.group, "vip"))
+    packet[packet.len() - 3] = 2
+    assert(install_profiles(peer, &packet).is_err() && str.eq(remote_properties(0), &properties))
+    packet[packet.len() - 3] = 1
+    packet[11] = 2
+    install_profiles(peer, &packet).unwrap()
+    assert(remote_properties(0).len() == 0)
+    packet[11] = 1
+    bytes.set_u64be(&mut packet, 3, 10)
+    install_profiles(peer, &packet).unwrap()
+    assert(remote_properties(0).len() == 0)
+    bytes.set_u64be(&mut raw, 8, 10)
+    replace_players(peer, &raw).unwrap()
+    assert(str.eq(remote_properties(0), &properties))
+    clear_players(peer)
+    replace_players(peer, &raw).unwrap()
+    assert(remote_properties(0).len() == 0)
+    clear_players(peer)
+}
+
+fn stress_directory() {
+    stress_settings()
+    stress_profiles()
+    let peer = bus.PEERS - 1
+    var raw: [u8; >..] = []
+    put_number(&mut raw, 313)
+    var key: [u8; ..256] = []
+    for _ in 0..256 { key.push(b'x') }
+    for i in 0..players.MAX {
+        let s = stress_make(seat_number(SLOTS, i), 0)
+        let name = fmt.text(n = 16, "s{}", s.id)
+        put_number(&mut raw, s.id)
+        raw.extend(&[0, 0, 3, 6, 0, 7])
+        raw.extend(&s.identity.uuid)
+        bus.put_string(&mut raw, name.bytes())
+        bus.put_string(&mut raw, if i % 2 == 1 { "first" } else { "last" })
+        bus.put_string(&mut raw, "127.0.0.1")
+        bus.put_string(&mut raw, "fr_CA")
+        raw.push(1)
+        bus.put_string(&mut raw, &key)
+    }
+    replace_players(peer, &raw).unwrap()
+    assert(count() == players.MAX && restricted_rows() && remote_count("first") == players.MAX / 2)
+    let i = players.MAX - 1
+    let row = remote(i).unwrap()
+    assert(row.peer == peer && row.id == SEATS as u64 && str.eq(&row.backend, "last"))
+    assert(str.eq(&row.locale, "fr_CA") && row.port == 7 && row.protocol == 774 && str.eq(&row.ip, "127.0.0.1"))
+    assert(remote_index("S16711425").unwrap() == i && remote_connection(SEATS as u64).unwrap() == i)
+    assert(account_online(&row.uuid) && str.eq(&remote_rule(&row), &key))
+    assert(replace_players(peer, &raw[0..raw.len() - 1]).is_err())
+    assert(count() == players.MAX && str.eq(&remote_rule(&row), &key))
+    replace_players(0, &raw).unwrap()
+    assert(count() == 2 * players.MAX && remote_count("last") == players.MAX + 1)
+    var totals: [usize; bus.PEERS] = [0; bus.PEERS]
+    assert(add_player_counts("last", &mut totals) == players.MAX + 1)
+    assert(totals[0] == players.MAX / 2 + 1 && totals[peer] == players.MAX / 2 + 1)
+    assert(add_player_counts("first", &mut totals) == players.MAX - 1)
+    assert(totals[0] == players.MAX && totals[peer] == players.MAX)
+    assert(public_count("") == 0 && public_count("last") == 0)
+    assert(remote(2 * players.MAX - 1).unwrap().peer == peer)
+    clear_players(0)
+    assert(count() == players.MAX && remote(0).unwrap().peer == peer)
+    clear_players(peer)
+    assert(!restricted_rows() && count() == 0 && remote(0).is_none() && remote_rule(&row).len() == 0)
+}
+
+fn saturated_directory() {
+    // The local proxy occupies slot 255. Give each other member a full
+    // public roster, with distinct names, UUIDs and connection IDs.
+    LIVE.members.clear()
+    var raw: [u8; >..<] = []
+    var last: u64 = 0
+    for peer in 0..bus.PEERS {
+        var route = Peer { name: [], address: [], id: peer + 1 }
+        route.name.extend(fmt.text(n = 16, "peer{}", route.id).bytes())
+        LIVE.members.push(route)
+        raw.clear()
+        put_number(&mut raw, peer as u64 + 1)
+        for i in 0..players.MAX {
+            let serial = peer * players.MAX + i + 1
+            last = (route.id as u64 << 45) | (1 << 37) | (i as u64 + 1)
+            put_number(&mut raw, last)
+            raw.extend(&[0, 0, 3, 6, 0, 7])
+            put_number(&mut raw, 0)
+            put_number(&mut raw, serial as u64)
+            bus.put_string(&mut raw, fmt.text(n = 16, "n{}", serial).bytes())
+            bus.put_string(&mut raw, "hub")
+            bus.put_string(&mut raw, "127.0.0.1")
+            bus.put_string(&mut raw, "")
+            raw.push(0)
+        }
+        replace_players(peer, &raw).unwrap()
+    }
+    let total = bus.PEERS * players.MAX
+    assert(count() == 16645890 && remote_count("hub") == total)
+    assert(remote_index("N16645890").unwrap() == total - 1)
+    assert(remote_connection(last).unwrap() == total - 1)
+    let row = remote(total - 1).unwrap()
+    assert(row.peer == bus.PEERS - 1 && row.id == last && account_online(&row.uuid))
+    var response: [u8; >..] = []
+    assert(roster_page((total - 1) as u64, 4096, &mut response))
+    assert(str.contains(&response, "n16645890") && str.contains(&response, "peer254"))
+    clear_players(0)
+    assert(remote_connection(last).unwrap() == total - 1 - players.MAX)
+    for peer in 1..bus.PEERS { clear_players(peer) }
+    assert(count() == 0 && remote_connection(last).is_none())
+    fmt.eprintln("indexed {} remote rows and read the final page", total)
+}
+
+fn saturated_claims() {
+    stress_settings()
+    for i in 0..SEATS {
+        let s = stress_make(i, 0)
+        assert(!duplicate(&s.identity))
+        assert(add_seat(s))
+    }
+    assert(seat_count() == SEATS && OCCUPIED[1] == SEATS)
+    fmt.eprintln("saturated {} unique sessions, final ID {}", seat_count(), seat_at(SEATS - 1).id)
+    var buf: [u8; >..] = []
+    assert(buf.try_reserve(57 * SEATS + 16 * SLOTS + 12))
+    admission_image(&mut buf)
+    assert(buf.len() == 57 * SEATS + 16 * SLOTS + 12)
+    fmt.eprintln("checkpoint {} bytes", buf.len())
+    var r = bytes.reader(&buf)
+    restore_admission(&mut r).unwrap()
+    assert(r.is_done() && seat_count() == SEATS)
+    for i in 1..OWNERS {
+        let k = seat_number(i, players.MAX - 1)
+        let s = stress_make(k, 0)
+        assert(duplicate(&s.identity))
+        assert(seat_at(k).id == s.id)
+    }
+    begin_owner(255, 0)
+    assert(seat_count() == SEATS - players.MAX)
+    assert(!duplicate(&stress_make(SEATS - 1, 0).identity))
+    assert(!owner_has_seats(255) && owner_has_seats(254))
+    // The final slot on 254 and the first on 255 share a mapped page.
+    assert(seat_at(seat_number(254, players.MAX - 1)).owner == 254)
+    fmt.eprintln("released owner 255, remaining sessions {}", seat_count())
+}
+
+pub fn verify_capacity() {
+    stress_directory()
+    stress_queue()
+    fmt.eprintln("private roster, malformed replacement and 65,280 queue ranks passed")
+    saturated_directory()
+    saturated_claims()
+}

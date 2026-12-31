@@ -1,0 +1,9 @@
+// lstat rejects reparse points on Windows.
+pub const NOFOLLOW: i32 = 0
+
+use hal.host.{Errno, Fd}
+use os.sys
+
+pub fn local_fd(sa: &mut [u8; 110], length: usize) -> Result<Fd, Errno> {
+    Err(Errno { code: sys.EINVAL })
+}

@@ -21,7 +21,7 @@ public sealed interface UpdateOutcome {
     }
 
     /**
-     * A revision was skipped, so an event was lost: refetch every stored player and the groups.
+     * A revision was skipped or an event omitted affected subjects. Refetch every stored player and the groups.
      *
      * @param refetch every stored player
      */

@@ -1,0 +1,91 @@
+// The guest cannot change its deadline. Pick it once from the original
+// request before service calls begin reusing the transmit frame.
+use component_io as ipc
+use plugin_frames.tx
+use config
+use exec.event
+use lua
+
+const INIT: usize = ipc.COUNT
+const RELOAD: usize = INIT + 1
+const SHUTDOWN: usize = INIT + 2
+const WORK: usize = INIT + 3
+const BUDGETS: usize = INIT + 4
+
+fn budget_key(key: &[u8]) -> Option<usize> {
+    match key {
+        "init" => Some(INIT), "reload" => Some(RELOAD),
+        "shutdown" => Some(SHUTDOWN), "work" => Some(WORK),
+        "route" => Some(ipc.ROUTE), "login" => Some(ipc.LOGIN),
+        "initial-server" | "initial_server" => Some(ipc.INITIAL),
+        "before-transfer" | "before_transfer" => Some(ipc.TRANSFER),
+        "chat" => Some(ipc.CHAT), "command" => Some(ipc.COMMAND),
+        "kick" => Some(ipc.KICK), "status" => Some(ipc.STATUS),
+        "suggest" => Some(ipc.SUGGEST), "http" => Some(ipc.HTTP),
+        _ => None,
+    }
+}
+
+fn deadlines(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var at = lua.HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, v, at)? {
+        at = key
+        let kind = match budget_key(lua.value_bytes(m, key)?) {
+            Some(k) => k, None => return Ok(problem("unknown or non-blocking plugin deadline")),
+        }
+        let max: i64 = match kind {
+            ipc.HTTP | INIT => 60000,
+            WORK => 300000,
+            _ => 10000,
+        }
+        let n = match value { lua.HostValue.Integer(ms) => ms, _ => 0 }
+        if n < 1 || n > max || spec.budgets[kind] != 0 { return Ok(problem("invalid or duplicate plugin deadline")) }
+        spec.budgets[kind] = n as u32
+    }
+    Ok(true)
+}
+
+fn budget(i: usize, kind: usize) -> u32 {
+    if i == MAX { return 1000 }
+    let override = LIVE[i].budgets[kind]
+    if override != 0 { return override }
+    match kind {
+        INIT => 5000,
+        WORK => 30000,
+        SHUTDOWN => 200,
+        _ => worker_limit(i),
+    }
+}
+
+fn queue_deadline(i: usize, kind: usize) -> u32 {
+    var limit: u32 = 1000
+    if i < MAX {
+        limit = LIVE[i].budgets[kind]
+        if limit == 0 {
+            limit = if kind == ipc.STATUS || kind == ipc.SUGGEST { 250 } else { worker_limit(i) }
+        }
+    }
+    event.now() +% (limit * 1000)
+}
+
+fn exchange_limit(i: usize, boot: bool) -> u32 {
+    if boot { return budget(i, INIT) }
+    let frame = tx(i)
+    if frame.data[2] == ipc.RELOAD { return budget(i, RELOAD) }
+    if frame.data[2] == ipc.CALL && frame.end > 3 {
+        let kind = frame.data[3] as usize
+        if kind == ipc.CONSOLE { return budget(i, ipc.COMMAND) }
+        if kind < ipc.COUNT { return budget(i, kind) }
+    }
+    worker_limit(i)
+}
+
+fn runner_limit(i: usize) -> u32 {
+    var limit = worker_limit(i)
+    for n in &LIVE[i].budgets { limit = limit.max(n) }
+    limit
+}
+
+fn failed_decision(i: usize, timeout: bool) -> Decision {
+    if (timeout && LIVE[i].on_timeout) || (!timeout && LIVE[i].on_failure) { PASS } else { REJECT }
+}

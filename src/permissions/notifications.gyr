@@ -1,0 +1,86 @@
+// Handlers run on the interpreter task, outside the store transaction.
+// Queue complete values, never borrowed references into a bank being reused.
+use config
+use encoding.json
+use exec.event
+
+const MAX_NOTICES: usize = 256
+const NOTICE_BYTES: usize = 12288
+static var NOTICES: [[u8; ..NOTICE_BYTES]; MAX_NOTICES] = [[]; MAX_NOTICES]
+static var HEAD: usize = 0
+static var PENDING: usize = 0
+static var OBSERVED: bool = false
+static var MISSED: u64 = 0
+pub const CHANGE_ACTOR: &[u8] = "lua:permission_change"
+
+pub fn observe_changes(enabled: bool) {
+    OBSERVED = enabled
+    HEAD = 0
+    PENDING = 0
+}
+
+pub fn notices() -> bool { PENDING > 0 }
+
+pub fn take_notice() -> Option<json.Value> {
+    if PENDING == 0 { return None }
+    let i = HEAD
+    HEAD = (HEAD + 1) % MAX_NOTICES
+    PENDING -= 1
+    match json.parse(&NOTICES[i], &mut TAPE) { Ok(v) => Some(v), Err(_) => None }
+}
+
+fn describe_effect(s: &State, kind: EffectKind, j: usize, out: &mut [u8; >..]) {
+    out.extend(",\"subject\":\"")
+    var name: Text = []
+    var key: Text = []
+    match kind {
+        EffectKind.Node => {
+            let n = &s.nodes[j]
+            out.extend(if n.owner < GROUPS { "group:" } else { "user:" })
+            out.extend(subject_key(s, n.owner))
+            name.extend(kind_name(n.kind))
+            key = storage_key(n)
+        }
+        EffectKind.Primary => {
+            out.extend("user:")
+            out.extend(subject_key(s, j))
+            name.extend("primary_group")
+            key.extend("primary_group")
+        }
+        EffectKind.Group => {
+            out.extend("group:")
+            out.extend(&s.groups[j].name)
+            name.extend("group")
+            key.extend(&s.groups[j].name)
+        }
+        EffectKind.Track => {
+            out.extend("track:")
+            out.extend(&s.tracks[j].name)
+            name.extend("track")
+            key.extend(&s.tracks[j].name)
+        }
+    }
+    out.extend("\",\"kind\":")
+    quote(out, &name)
+    out.extend(",\"key\":")
+    quote(out, &key)
+}
+
+fn notify_effects(old: &State, next: &State, a: &Change) {
+    if config.WORKERS != 0 { event.wake_set(config.WORKERS) }
+    if !OBSERVED || equal(&a.actor, CHANGE_ACTOR) { return }
+    if EFFECTS.len() > 64 { MISSED +%= (EFFECTS.len() - 64) as u64 }
+    for i in 0..EFFECTS.len().min(64) {
+        if PENDING == MAX_NOTICES { MISSED +%= 1; continue }
+        let e = &EFFECTS[i]
+        var out: [u8; >..] = []
+        event_header(a, &mut out)
+        if e.new != NO { describe_effect(next, e.kind, e.new, &mut out) } else { describe_effect(old, e.kind, e.old, &mut out) }
+        effect_pair(old, next, e, &mut out)
+        if out.len() > NOTICE_BYTES { MISSED +%= 1; continue }
+        let index = (HEAD + PENDING) % MAX_NOTICES
+        NOTICES[index].clear()
+        NOTICES[index].extend(&out)
+        PENDING += 1
+    }
+}

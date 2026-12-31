@@ -1,0 +1,140 @@
+// The last identifier-based book (1.21) and the first display-based
+// book (1.21.2) have different lifetimes. One cache belongs to each
+// connection. All persistent offsets refer to validated, local records.
+use fmt
+use link
+use str
+use wire
+
+const TRIALS_BOOK_COUNT: usize = 32767
+const TRIALS_BOOK_FLUSH: i32 = 132
+const TRIALS_BOOK_TAGS: i32 = 133
+
+fn trials_word(b: &[u8], p: usize) -> usize {
+    ((b[p] as usize) << 24) | ((b[p + 1] as usize) << 16) | ((b[p + 2] as usize) << 8) | b[p + 3] as usize
+}
+
+fn trials_set_word(b: &mut [u8], p: usize, n: usize) {
+    b[p] = (n >> 24) as u8
+    b[p + 1] = (n >> 16) as u8
+    b[p + 2] = (n >> 8) as u8
+    b[p + 3] = n as u8
+}
+
+fn trials_book_name(out: &mut [u8; >..], prefix: &[u8], id: usize) {
+    var digits: [u8; 10] = [0; 10]
+    var w = fmt.writer(&mut digits)
+    fmt.add_u32(&mut w, id as u32)
+    let n = fmt.written(&w)
+    wire.put_varint(out, (prefix.len() + n) as i32)
+    out.extend(prefix)
+    out.extend(&digits[0..n])
+}
+
+fn trials_book_settings(t: &mut State, r: &mut Reader) {
+    for i in 0..8 { t.books[i] = if flag(r) { 1 } else { 0 } }
+}
+
+fn trials_book_action(t: &State, r: &mut Reader, key: i32, target: i32, book: &[u8]) {
+    let place = key == 36
+    var window: i32 = 0
+    if place {
+        window = if r.source == 768 { vint(r) } else { byte(r) as i8 as i32 }
+        if window < -128 || window > 127 { r.bad = true; return }
+    }
+    var id: i32 = -1
+    if r.source == 768 {
+        id = vint(r)
+    } else {
+        let name = string(r)
+        let prefix = "rift:recipe/"
+        if str.starts_with(name, prefix) {
+            if let Some(n) = str.parse_u32(&name[prefix.len()..name.len()]) {
+                if n <= 2147483647 && trials_known_id(book, t.slots[7] as usize, n as usize) { id = n as i32 }
+            }
+        }
+    }
+    let all = place && flag(r)
+    r.mark = r.at
+    if !done(r) || id < 0 { return }
+    if r.source == 768 {
+        if id >= t.slots[7] { return }
+        let row = (id as usize) * TRIALS_ROW
+        let a = trials_word(book, row)
+        let b = trials_word(book, row + 4)
+        wire.put_varint(r.out, target)
+        if place { r.out.push(window as u8) }
+        wire.put_string(r.out, &book[a..b])
+    } else {
+        wire.put_varint(r.out, target)
+        if place { wire.put_varint(r.out, window) }
+        wire.put_varint(r.out, id)
+    }
+    if place { r.out.push(if all { 1 } else { 0 }) }
+}
+
+// A fixed-size bit set deduplicates ingredients without changing the order
+// of their alternatives. 1.21.2 has 1375 item registry entries.
+struct TrialsIngredient {
+    seen: [u8; 172],
+    ids: [u16; ..1375],
+}
+
+const TRIALS_EMPTY_INGREDIENT: TrialsIngredient = TrialsIngredient { seen: [0; 172], ids: [] }
+
+fn trials_append_item(items: &mut TrialsIngredient, id: i32) {
+    if id < 0 || id >= 1375 { return }
+    let i = (id as usize) >> 3
+    let mask: u8 = 1 << ((id & 7) as u8)
+    if items.seen[i] & mask != 0 { return }
+    items.seen[i] |= mask
+    items.ids.push(id as u16)
+}
+
+fn trials_peek_item(r: &mut Reader) -> i32 {
+    let p = r.at
+    let quantity = vint(r)
+    let id = vint(r)
+    if quantity <= 0 || id < 0 { r.bad = true }
+    r.at = p
+    id
+}
+
+fn trials_book(t: &mut State, r: &mut Reader, key: i32, target: i32, cuts: &mut [usize; >..]) {
+    if key == 70 {
+        trials_book_settings(t, r)
+        r.mark = r.at
+        return
+    }
+    var book: [u8; >..] = []
+    if key == 126 && t.backend == 767 {
+        var input = reader(r.bytes, 767, 768, &mut book)
+        input.enchantments = r.enchantments
+        let n = trials_upgrade_recipes(&mut input, r.out)
+        if !done(&input) || book.len() > link.MAX_PACKET || store(t, &book).is_err() {
+            r.bad = true
+            return
+        }
+        t.slots[7] = n as i32
+        r.at = r.end
+        r.mark = r.end
+        return
+    }
+    restore(t, &mut book)
+    if key == TRIALS_BOOK_TAGS {
+        // Only 1.21.2 sends tag references inside its slot displays. Keep
+        // the converted item group in front of the current recipe records.
+        let start = target as usize
+        let records = t.slots[7] as usize
+        if start > r.out.len() || records > book.len() { r.bad = true; return }
+        if store(t, &r.out[start..r.out.len()]).is_err() || extend_store(t, &book[records..book.len()]).is_err() {
+            r.bad = true
+            return
+        }
+        t.slots[7] = (r.out.len() - start) as i32
+    } else if key == 36 || key == 43 {
+        trials_book_action(t, r, key, target, &book)
+    } else if t.backend == 767 {
+        if key == 57 { trials_upgrade_ghost(t, r, &book) } else { trials_upgrade_unlock(t, r, &mut book, cuts) }
+    } else { trials_downgrade_book(t, r, key, &mut book, cuts) }
+}

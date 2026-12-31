@@ -1,0 +1,124 @@
+use str
+use translate
+use wire
+
+fn wild_nbt_text(out: &mut [u8; >..], s: &[u8]) {
+    out.push((s.len() >> 8) as u8)
+    out.push(s.len() as u8)
+    out.extend(s)
+}
+
+fn wild_nbt_string(out: &mut [u8; >..], key: &[u8], s: &[u8]) {
+    out.push(8)
+    wild_nbt_text(out, key)
+    wild_nbt_text(out, s)
+}
+
+#[test]
+fn wild_double_sided_sign_keeps_filters_and_foreign_fields() {
+    var newer = translate.new(763, 762)
+    var older = translate.new(762, 763)
+    for i in 0..2 {
+        var old: [u8; >..] = [8, 0, 0, 0, 1, 0, 0, 0, 2, 7 + i as u8, 10, 0, 0]
+        wild_nbt_string(&mut old, "Text1", "\"hi\"")
+        wild_nbt_string(&mut old, "FilteredText1", "\"**\"")
+        wild_nbt_string(&mut old, "Custom", "opaque")
+        wild_nbt_string(&mut old, "Color", "green")
+        old.push(1)
+        wild_nbt_text(&mut old, "GlowingText")
+        old.extend(&[1, 0])
+        var new: [u8; >..] = []
+        translate.rewrite(&mut newer, &old, true, translate.PLAY, &mut new).unwrap()
+        assert(str.contains(&new, "front_text") && str.contains(&new, "back_text"))
+        assert(str.contains(&new, "filtered_messages") && str.contains(&new, "has_glowing_text"))
+        assert(str.contains(&new, "opaque") && str.contains(&new, "green"))
+        var back: [u8; >..] = []
+        translate.rewrite(&mut older, &new, true, translate.PLAY, &mut back).unwrap()
+        assert(!str.contains(&back, "back_text") && !str.contains(&back, "is_waxed"))
+        assert(str.contains(&back, "Text1\0\x04\"hi\""))
+        assert(str.contains(&back, "FilteredText1\0\x04\"**\""))
+        assert(str.contains(&back, "opaque") && str.contains(&back, "green"))
+        wild_reject(&mut newer, true, &old[0..old.len() - 1])
+    }
+}
+
+fn wild_global_fixture(out: &mut [u8; >..], state: u64, trust: bool) {
+    out.extend(&[36, 0, 0, 0, 1, 0, 0, 0, 2, 10, 0, 0, 0])
+    wire.put_varint(out, 8200)
+    out.extend(&[16, 0, 15])
+    wire.put_varint(out, 1024)
+    let word = state | (state << 15) | (state << 30) | (state << 45)
+    for _i in 0..1024 {
+        for j in 0..8 { out.push((word >> ((7 - j) * 8) as u64) as u8) }
+    }
+    out.extend(&[0, 0, 0, 0])
+    if trust { out.push(1) }
+    out.extend(&[0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn wild_global_palette_keeps_section_length_and_light_boundary() {
+    var newer = translate.new(763, 762)
+    var older = translate.new(762, 763)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    wild_global_fixture(&mut old, 4272, true)
+    wild_global_fixture(&mut new, 4276, false)
+    wild_expect(&mut newer, true, &old, &new)
+    wild_expect(&mut older, true, &new, &old)
+    old[18] = 127
+    wild_reject(&mut newer, true, &old)
+}
+
+#[test]
+fn wild_tags_retain_custom_values_and_fill_missing_groups() {
+    var newer = translate.new(763, 762)
+    var input: [u8; >..] = [110, 1]
+    wire.put_string(&mut input, "minecraft:block")
+    input.push(1)
+    wire.put_string(&mut input, "minecraft:all_hanging_signs")
+    input.push(2)
+    wire.put_varint(&mut input, 180)
+    wire.put_varint(&mut input, 180)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut newer, &input, true, translate.PLAY, &mut out).unwrap()
+    assert(out[0] == 110 && out[1] == 3)
+    let key = "minecraft:all_hanging_signs"
+    let pos = str.find_str(&out, key).unwrap() + key.len()
+    assert(out[pos] == 1 && out[pos + 1] == 181 && out[pos + 2] == 1)
+    assert(!str.contains(&out[pos..out.len()], key))
+    assert(str.contains(&out, "minecraft:item"))
+    assert(str.contains(&out, "minecraft:worldgen/biome"))
+    wild_reject(&mut newer, true, &input[0..input.len() - 1])
+}
+
+#[test]
+fn wild_inventory_sounds_and_statistics_follow_the_same_ids() {
+    var newer = translate.new(763, 762)
+    // Diamond and diamond block, entity IDs and item cooldowns.
+    wild_expect(&mut newer, true, &[5, 2, 0, 180, 1, 7, 1, 248, 5, 3], &[5, 2, 0, 181, 1, 7, 1, 252, 5, 3])
+    wild_expect(&mut newer, true, &[21, 248, 5, 10], &[21, 252, 5, 10])
+    wild_expect(&mut newer, true, &[48, 1, 21, 2, 123, 125], &[48, 1, 20, 2, 123, 125])
+    wild_expect(&mut newer, false, &[11, 0, 0, 0, 2, 1, 0, 1, 0, 1, 1, 252, 5, 1, 0, 0],
+        &[11, 0, 0, 0, 2, 1, 0, 1, 0, 1, 1, 248, 5, 1, 0, 0])
+    var old: [u8; >..] = [99, 3, 5]
+    var new: [u8; >..] = [99, 3, 5]
+    wire.put_string(&mut old, "minecraft:music.overworld.jungle_and_forest")
+    wire.put_string(&mut new, "minecraft:music.overworld.jungle")
+    wild_expect(&mut newer, true, &old, &new)
+    wild_reject(&mut newer, true, &[99, 4])
+}
+
+#[test]
+fn wild_entity_data_tracks_minecart_until_removed() {
+    var newer = translate.new(763, 762)
+    var cart: [u8; >..] = [1, 13]
+    for _i in 0..16 { cart.push(0) }
+    cart.push(64)
+    for _i in 0..34 { cart.push(0) }
+    wild_expect(&mut newer, true, &cart, &cart)
+    wild_expect(&mut newer, true, &[82, 13, 11, 1, 176, 33, 255], &[82, 13, 11, 1, 180, 33, 255])
+    wild_expect(&mut newer, true, &[62, 1, 13], &[62, 1, 13])
+    wild_expect(&mut newer, true, &[82, 13, 11, 1, 176, 33, 255], &[82, 13, 11, 1, 176, 33, 255])
+    wild_reject(&mut newer, true, &[82, 13, 11, 28, 255])
+}

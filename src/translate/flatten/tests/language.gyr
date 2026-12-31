@@ -1,0 +1,63 @@
+use translate
+use wire
+
+fn localized(t: &mut translate.State, prefix: &[u8], dest: &[u8], text: &[u8], want: &[u8], tail: &[u8]) -> bool {
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    before.extend(prefix)
+    after.extend(dest)
+    wire.put_string(&mut before, text)
+    wire.put_string(&mut after, want)
+    before.extend(tail)
+    after.extend(tail)
+    bridge(t, true, &before, &after)
+}
+
+#[test]
+fn legacy_localized_messages() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let stone = "{\"translate\":\"block.minecraft.stone\"}"
+    let old = "{\"translate\":\"tile.stone.stone.name\"}"
+    assert(localized(&mut up, &[15], &[14], old, stone, &[0]))
+    assert(localized(&mut down, &[14], &[15], stone, old, &[1]))
+    assert(localized(&mut down, &[27], &[26], "{\"transl\\u0061te\":\"block.minecraft.st\\u006fne\"}", old, ""))
+    assert(localized(&mut down, &[75, 2], &[72, 2], stone, old, ""))
+    assert(localized(&mut up, &[74], &[78], old, stone, b"\x02{}"))
+    let plugin = "{ \"translate\": \"plugin.custom\", \"text\": \"block.minecraft.stone\" }"
+    assert(localized(&mut down, &[27], &[26], plugin, plugin, ""))
+    let coral = "{\"translate\":\"chat.type.announcement\",\"with\":[\"Server\",{\"translate\":\"block.minecraft.stone\",\"extra\":[{\"translate\":\"block.minecraft.tube_coral\",\"color\":\"red\"}]}]}"
+    let plain = "{\"translate\":\"chat.type.announcement\",\"with\":[\"Server\",{\"translate\":\"tile.stone.stone.name\",\"extra\":[{\"text\":\"Tube Coral\",\"color\":\"red\"}]}]}"
+    assert(localized(&mut down, &[14], &[15], coral, plain, &[0]))
+}
+
+#[test]
+fn legacy_localized_arguments() {
+    var down = translate.new(340, 393)
+    let death = "{\"translate\":\"death.attack.cramming.player\",\"extra\":[\"!\"],\"with\":[{\"text\":\"Alex\",\"bold\":true},{\"translate\":\"entity.minecraft.zombie\"}]}"
+    let plain = "{\"text\":\"\",\"extra\":[{\"text\":\"Alex\",\"bold\":true},\" was squashed by \",{\"translate\":\"entity.Zombie.name\"},\"!\"]}"
+    assert(localized(&mut down, &[47, 2, 1, 0, 0, 0, 2], &[45, 2, 1, 0, 0, 0, 2], death, plain, ""))
+    let msg = "{\"translate\":\"argument.block.property.invalid\",\"with\":[{\"translate\":\"block.minecraft.tube_coral\"},\"a\",\"b\"]}"
+    let old = "{\"text\":\"\",\"extra\":[\"Block \",{\"text\":\"Tube Coral\"},\" does not accept '\",\"a\",\"' for \",\"b\",\" property\"]}"
+    assert(localized(&mut down, &[27], &[26], msg, old, ""))
+}
+
+#[test]
+fn legacy_tab_names_and_windows() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let stone = "{\"translate\":\"block.minecraft.stone\"}"
+    let old = "{\"translate\":\"tile.stone.stone.name\"}"
+    let oldtab = b"\x2e\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04Alex\0\0\0\x01"
+    let newtab = b"\x30\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04Alex\0\0\0\x01"
+    assert(localized(&mut up, oldtab, newtab, old, stone, ""))
+    assert(localized(&mut down, newtab, oldtab, stone, old, ""))
+    assert(translate.retained_bytes() > baseline)
+    converted(&mut down, true, b"\x30\x04\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", b"\x2e\x04\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    assert(translate.retained_bytes() == baseline)
+    let horse = b"\x13\x02\x0bEntityHorse"
+    let mount = b"\x14\x02\x0bEntityHorse"
+    assert(localized(&mut up, horse, mount, old, stone, &[5, 0, 0, 0, 9]))
+    assert(localized(&mut down, mount, horse, stone, old, &[5, 0, 0, 0, 9]))
+}

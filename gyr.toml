@@ -1,0 +1,33 @@
+[project]
+name = "rift"
+
+[target]
+host = "native"
+
+[threads]
+max = 4
+queue = 8
+
+[memory]
+# A full replicated journal, templates and admission tables share one
+# snapshot. Reserve its address space up front and fault pages in on use.
+data = "3072 MiB"
+tls = { connections = 32 }
+# Four session stacks serve 65,535 connections. Reserve supervisor space
+# for all 1,024 backends and peer space for simultaneous cluster and node
+# connections. Recheck frame sizes with gyr size --tasks after task changes.
+stacks = { sessions = "1024 MB", overflow = "1024 MB", sessions_c = "1024 MB", sessions_d = "1024 MB", http = "1 MB", listeners = "4 MB", managed = "16 MB", plugins = "128 MB", messaging = "8 MB", streams_a = "320 MB", streams_b = "320 MB", streams_c = "320 MB", streams_d = "320 MB", operators = "8 MB", peers = "256 MB", lookups = "1 MB" }
+
+[deps]
+process_guard = { path = "process_guard" }
+lua = { lib = "lua" }
+quic = { lib = "quic" }
+raft = { lib = "raft" }
+component_io = { path = "components/protocol" }
+database_io = { path = "database/protocol" }
+
+[std]
+features = { net = ["tls"] }
+
+[c.windows]
+shared = ["kernel32"]

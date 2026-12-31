@@ -1,0 +1,81 @@
+// Named template operations use the same dispatcher, permission checks,
+// installer and audit entries as the CLI. Never accept a catalog URL or
+// a filesystem path from an operator request.
+use cluster
+use config
+use encoding.json
+use fmt
+use http
+use managed
+use mem
+use str
+
+fn refresh_request(body: &[u8], sync: bool) -> Option<bool> {
+    if body.len() == 0 { return Some(false) }
+    var data: [u8; >..] = []
+    data.extend(body)
+    let request = match json.parse(&data, &mut EDIT_NODES) { Ok(v) => v, Err(_) => return None }
+    if !request.is_object() { return None }
+    if request.len() == 0 { return Some(false) }
+    if sync || request.len() != 1 { return None }
+    request.get("refresh").as_bool()
+}
+
+async fn template_route(who: &Actor, req: &http.MessageHead, body: &[u8], reply: &mut mem.Buffer<u8>, stop: &mut bool) -> u16 {
+    let (resource, rest) = str.split_once(&req.path[5..req.path.len()], b'/').unwrap_or(("", ""))
+    let (name, action) = str.split_once(rest, b'/').unwrap_or(("", ""))
+    let sync = str.eq(resource, "template-sources")
+    let op: &[u8] = if sync { "sync" } else { "download" }
+    if !str.eq(action, op) || !managed.valid_name(name) { return fail(reply, 404, "Unknown template action.") }
+    if req.method != http.Post { return fail(reply, 405, "Template actions require POST.") }
+    if who.grants & SERVERS == 0 || !within_scope(who, op, name) {
+        audit(who, op, "", 403)
+        return fail(reply, 403, "Permission denied.")
+    }
+    if req.query.len() > 0 { return fail(reply, 400, "Unexpected template query.") }
+    let refresh = match refresh_request(body, sync) {
+        Some(flag) => flag,
+        None => return fail(reply, 400, if sync { "A sync takes no arguments." } else { "Supply only an optional boolean refresh field." }),
+    }
+    if !sync {
+        match managed.downloadable(name) {
+            None => return fail(reply, 404, "Unknown template."),
+            Some(false) => return fail(reply, 409, "This template uses local files. Configure software to download a jar."),
+            Some(true) => {}
+        }
+    }
+    let line = fmt.text(n = 64, "{} {}{}", op, name, if refresh { " refresh" } else { "" })
+    let status = await command(who, line.bytes(), reply, stop)
+    if status == 200 { 202 } else { status }
+}
+
+async fn versions_route(who: &Actor, req: &http.MessageHead, reply: &mut mem.Buffer<u8>) -> u16 {
+    if req.method != http.Get && req.method != http.Head { return fail(reply, 405, "Use GET for software versions.") }
+    let (kind, action) = str.split_once(&req.path[14..req.path.len()], b'/').unwrap_or(("", ""))
+    if !str.eq(action, "versions") { return fail(reply, 404, "Unknown software resource.") }
+    let query = req.query
+    var name: &[u8] = ""
+    if query.len() > 0 {
+        if !str.starts_with(query, "template=") || !managed.valid_name(&query[9..query.len()]) {
+            return fail(reply, 400, "Use template=NAME for a configured mirror.")
+        }
+        name = &query[9..query.len()]
+    }
+    if who.grants & (SERVERS | CONFIG) == 0 || name.len() != 0 && !within_scope(who, "download", name) {
+        audit(who, "software_versions", "", 403)
+        return fail(reply, 403, "Permission denied.")
+    }
+    if cluster.is_witness() { return fail(reply, 409, "A witness has no software installer.") }
+    let revision = config.REVISION
+    let code = await managed.software_versions(kind, name, reply)
+    if revision != config.REVISION {
+        mem.clear(reply)
+        return fail(reply, 409, "The configuration changed. Reload the template before retrying.")
+    }
+    match code {
+        200 => 200,
+        404 => fail(reply, 404, "Unknown provider or no matching template."),
+        502 => fail(reply, 502, "The provider did not return a valid release catalog."),
+        _ => fail(reply, 503, "The software installer is busy or unavailable. Try again later."),
+    }
+}

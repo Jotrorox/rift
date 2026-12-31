@@ -1,0 +1,209 @@
+// Build an isolated Lua snapshot on the interpreter task. The web
+// listener never holds Lua values across a request or a reload.
+use cluster
+use collections.vec
+use config
+use control
+use crypto.hkdf
+use fmt
+use lua
+use lua.HostValue
+use managed
+use mem
+use os.socket
+use players
+use policy
+use stats
+use str
+use translate
+
+fn http_string(m: &mut lua.VM, t: HostValue, name: &[u8], s: &[u8]) -> Result<(), lua.Error> {
+    let v = lua.new_string(m, s)?
+    lua.set_field(m, t, name, v)
+}
+
+fn http_number(m: &mut lua.VM, t: HostValue, name: &[u8], n: u64) -> Result<(), lua.Error> {
+    lua.set_field(m, t, name, HostValue.Integer(n as i64))
+}
+
+fn http_grants(who: &Actor) -> [usize; ..32] {
+    var indices: [usize; ..32] = []
+    for i in 0..GRANTS.len() {
+        if who.grants & (1 << (i as u32)) != 0 { indices.push(i) }
+    }
+    vec.sort(&mut indices[0..indices.len()], fn(a: usize, b: usize) -> bool { str.less(GRANTS[a], GRANTS[b]) })
+    indices
+}
+
+fn http_operator(m: &mut lua.VM, t: HostValue, who: &Actor) -> Result<(), lua.Error> {
+    let operator = lua.new_table(m)?
+    http_string(m, operator, "name", &who.name)?
+    if who.grants != ALL {
+        let grants = lua.new_table(m)?
+        let indices = http_grants(who)
+        for pos, i in &indices {
+            let name = lua.new_string(m, GRANTS[i])?
+            lua.table_set(m, grants, HostValue.Integer(pos as i64 + 1), name)?
+        }
+        lua.set_field(m, operator, "permissions", grants)?
+    }
+    // A group-scoped account may not hold the extensions grant.
+    lua.set_field(m, t, "operator", operator)
+}
+
+fn http_backends(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
+    let rows = lua.new_table(m)?
+    var n: i64 = 0
+    for i in 0..config.NBACKENDS {
+        if !managed.registered(i) { continue }
+        let mark = lua.value_mark(m)
+        let row = lua.new_table(m)?
+        http_string(m, row, "name", config.instance(i))?
+        http_string(m, row, "display", &display_name(i))?
+        let version = translate.release_label(policy.CURRENT.versions[i])
+        if version.len() > 0 { http_string(m, row, "version", &version)? }
+        http_string(m, row, "address", &config.backend_label(i))?
+        lua.set_field(m, row, "healthy", HostValue.Bool(control.HEALTHY[i]))?
+        lua.set_field(m, row, "available", HostValue.Bool(available(i)))?
+        http_number(m, row, "players", (players.count(i) + cluster.remote_count(config.instance(i))) as u64)?
+        n += 1
+        lua.table_set(m, rows, HostValue.Integer(n), row)?
+        lua.release_values(m, mark)?
+    }
+    lua.set_field(m, t, "backends", rows)
+}
+
+fn http_listeners(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
+    let rows = lua.new_table(m)?
+    for i in 0..config.NLISTENERS {
+        let mark = lua.value_mark(m)
+        let row = lua.new_table(m)?
+        let l = &config.LISTENERS[i]
+        let addr = config.BOUND[i].unwrap_or(l.addr)
+        http_string(m, row, "name", &l.name)?
+        http_string(m, row, "address", socket.display_socket_addr(&addr).bytes())?
+        lua.table_set(m, rows, HostValue.Integer(i as i64 + 1), row)?
+        lua.release_values(m, mark)?
+    }
+    lua.set_field(m, t, "listeners", rows)
+}
+
+fn http_services(m: &mut lua.VM, t: HostValue) -> Result<(), lua.Error> {
+    let services = lua.new_table(m)?
+    for i in 0..3 {
+        let v = lua.new_table(m)?
+        let s = &LIVE.services[i]
+        lua.set_field(m, v, "enabled", HostValue.Bool(s.addr.is_some()))?
+        lua.set_field(m, v, "ui", HostValue.Bool(s.ui))?
+        lua.set_field(m, v, "metrics", HostValue.Bool(s.metrics))?
+        if i == WEB { lua.set_field(m, v, "api", HostValue.Bool(s.api))? }
+        if i == STATUS { http_string(m, v, "exposure", if PAGE.operator { "operator" } else { "public" })? }
+        if let Some(addr) = ACTIVE[i].bound { http_string(m, v, "listen", socket.display_socket_addr(&addr).bytes())? }
+        lua.set_field(m, services, SERVICES[i], v)?
+    }
+    if let Some(addr) = ACTIVE[METRICS_SERVICE].bound {
+        http_string(m, services, "metrics", socket.display_socket_addr(&addr).bytes())?
+    }
+    lua.set_field(m, t, "services", services)
+}
+
+pub fn http_context(m: &mut lua.VM, actor: &[u8], digest: &[u8; 32]) -> Result<Option<HostValue>, lua.Error> {
+    let t = lua.new_table(m)?
+    var allowed = false
+    for entry in &LIVE.accounts {
+        let who = &entry.actor
+        if entry.service == WEB && who.grants & EXTENSIONS != 0 && !scoped(who) &&
+            str.eq(&who.name, actor) && hkdf.ct_eq(&who.digest, digest) {
+            http_operator(m, t, who)?
+            allowed = true
+            break
+        }
+    }
+    if !allowed || !LIVE.on_http { return Ok(None) }
+    let now = timestamp()
+    let count = (players.count(config.NONE) + cluster.count()) as u64
+    let (_, accepting) = counts()
+    http_string(m, t, "version", str.trim(&RIFT_VERSION))?
+    http_string(m, t, "exposure", "operator")?
+    http_number(m, t, "revision", config.REVISION as u64)?
+    http_number(m, t, "uptime_seconds", now - now.min(control.STARTED))?
+    http_number(m, t, "players", count)?
+    http_number(m, t, "max_players", policy.maximum() as u64)?
+    lua.set_field(m, t, "ready", HostValue.Bool(ready(accepting)))?
+    lua.set_field(m, t, "maintenance", HostValue.Bool(control.MAINTENANCE))?
+    lua.set_field(m, t, "draining", HostValue.Bool(control.DRAINING))?
+    lua.set_field(m, t, "http_hook", HostValue.Bool(true))?
+    lua.set_field(m, t, "health_checks_enabled", HostValue.Bool(policy.CURRENT.health_ms > 0))?
+    let metrics = lua.new_table(m)?
+    http_number(m, metrics, "accepted", stats.CONNECTIONS)?
+    http_number(m, metrics, "active", stats.ACTIVE)?
+    http_number(m, metrics, "switches", stats.SWITCHES)?
+    http_number(m, metrics, "bytes_up", stats.UP)?
+    http_number(m, metrics, "bytes_down", stats.DOWN)?
+    http_number(m, metrics, "players", count)?
+    lua.set_field(m, t, "metrics", metrics)?
+    http_listeners(m, t)?
+    http_backends(m, t)?
+    http_services(m, t)?
+    Ok(Some(t))
+}
+
+// Persistent plugins get a copy of the same operator snapshot as the Lua
+// hook. Neither the bearer token nor its digest leaves the proxy.
+fn plugin_http_context(who: &Actor, context: &mut mem.Buffer<u8>) -> bool {
+    var data: [u8; >..] = []
+    let out = &mut data
+    out.extend("{\"actor\":")
+    quote(out, &who.name)
+    out.extend(",\"operator\":{\"name\":")
+    quote(out, &who.name)
+    if who.grants != ALL {
+        out.extend(",\"permissions\":[")
+        let indices = http_grants(who)
+        for pos, i in &indices {
+            if pos > 0 { out.push(b',') }
+            quote(out, GRANTS[i])
+        }
+        out.push(b']')
+    }
+    out.extend("},\"exposure\":\"operator\",\"http_hook\":true")
+    let now = timestamp()
+    let (_, accepting) = counts()
+    let head = fmt.text(n = 320, ",\"ready\":{},\"players\":{},\"max_players\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{},\"health_checks_enabled\":{}",
+        ready(accepting), players.count(config.NONE) + cluster.count(), policy.maximum(), control.MAINTENANCE,
+        control.DRAINING, now - now.min(control.STARTED), policy.CURRENT.health_ms > 0)
+    out.extend(head.bytes())
+    operator_status(out)
+    out.extend(",\"backends\":[")
+    var first = true
+    for i in 0..config.NBACKENDS {
+        if !managed.registered(i) { continue }
+        if !first { out.push(b',') }
+        first = false
+        status_backend(out, i, true, players.count(i) + cluster.remote_count(config.instance(i)))
+    }
+    out.extend("],\"services\":{")
+    for i in 0..SERVICES.len() {
+        if i > 0 { out.push(b',') }
+        quote(out, SERVICES[i])
+        let s = &LIVE.services[i]
+        let entry = fmt.text(n = 72, ":{{\"enabled\":{},\"ui\":{},\"metrics\":{}", s.addr.is_some(), s.ui, s.metrics)
+        out.extend(entry.bytes())
+        if i == WEB { out.extend(if s.api { ",\"api\":true" } else { ",\"api\":false" }) }
+        if i == STATUS {
+            out.extend(",\"exposure\":")
+            quote(out, if PAGE.operator { "operator" } else { "public" })
+        }
+        if let Some(addr) = ACTIVE[i].bound {
+            out.extend(",\"listen\":")
+            quote(out, socket.display_socket_addr(&addr).bytes())
+        }
+        out.push(b'}')
+    }
+    if let Some(addr) = ACTIVE[METRICS_SERVICE].bound {
+        out.extend(",\"metrics\":")
+        quote(out, socket.display_socket_addr(&addr).bytes())
+    }
+    out.extend("}}")
+    mem.try_extend(context, out).is_ok()
+}

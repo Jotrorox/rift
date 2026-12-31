@@ -1,0 +1,88 @@
+use control
+use fmt
+use history
+
+fn reserved_total() -> usize {
+    var count: usize = 0
+    for i in 1..LAST_CODE + 1 {
+        let row = &DESTINATIONS[i]
+        if row.pooled != 0 { count += POOLED[i] } else if row.direct != 0 && DESTINATIONS[row.group as usize].pooled == 0 { count += OCCUPIED[i] }
+    }
+    count
+}
+
+fn waiting_total() -> usize {
+    var count: usize = 0
+    for i in 1..LAST_CODE + 1 { count += WAITING[i] }
+    count
+}
+
+pub fn metrics(out: &mut [u8; >..]) {
+    var connected: usize = 0
+    var peers: usize = 0
+    var connections: u64 = 0
+    var sent: u64 = 0
+    var received: u64 = 0
+    var lost: u64 = 0
+    for i in 0..LIVE.members.len() {
+        if retired(LIVE.members[i].id) { continue }
+        peers += 1
+        let l = &LINKS[i]
+        if l.inbound && l.outbound { connected += 1 }
+        let id = LIVE.members[i].id
+        let name = &LIVE.members[i].name
+        fmt.push(out, "rift_cluster_peer_up{{peer=\"{}\",role=\"{}\"}} {}\n", name, role(id), if l.inbound && l.outbound { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_bus_forwarded_total{{peer=\"{}\"}} {}\n", name, l.sent)
+        fmt.push(out, "rift_cluster_bus_lost_total{{peer=\"{}\"}} {}\n", name, l.lost)
+        if LIVE.store.len() != 0 && LEADER == LIVE.id && allocated(id) {
+            fmt.push(out, "rift_cluster_replication_lag{{peer=\"{}\"}} {}\n", name, LAST_LOG - MATCHED[id].min(LAST_LOG))
+            fmt.push(out, "rift_cluster_repair_requested{{peer=\"{}\"}} {}\n", name, if REPAIR_FROM[i] == 0 { 0 } else { 1 })
+        }
+        connections += l.connected
+        sent += l.sent
+        received += l.received
+        lost += l.lost
+    }
+    fmt.push(out, "rift_cluster_peers {}\nrift_cluster_peers_connected {}\n", peers, connected)
+    fmt.push(out, "rift_cluster_raft_voter {}\nrift_cluster_witness {}\n", if voter(LIVE.id) { 1 } else { 0 }, if is_witness() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_membership_changing {}\n", if changing_membership() { 1 } else { 0 })
+    if LIVE.store.len() != 0 {
+        proposal_metrics(out)
+        fmt.push(out, "rift_cluster_features {}\nrift_cluster_verified_index {}\n", ENABLED, VERIFIED_AT)
+        fmt.push(out, "rift_cluster_diverged {}\n", if DIVERGED != 0 { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_checksum_mismatches_total {}\nrift_cluster_repairs_total {}\n", FAULTS, REPAIRS)
+        let through = AUDITED[local_allocation()]
+        fmt.push(out, "rift_cluster_audit_outbox_entries {}\n", AUDIT_TAIL.max(through) - through)
+        fmt.push(out, "rift_cluster_audit_outbox_ready {}\n", if AUDIT_READY { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_directory_pending_rows {}\n", history.pending_projection())
+        var votes: usize = 0
+        var learners: usize = 0
+        for id in 1..ALLOCATED + 1 {
+            if retired(id) { continue }
+            if voter(id) { votes += 1 } else { learners += 1 }
+        }
+        fmt.push(out, "rift_cluster_raft_voters {}\nrift_cluster_raft_learners {}\n", votes, learners)
+        fmt.push(out, "rift_cluster_membership_slots_free {}\nrift_cluster_allocations_left {}\n", SLOTS - ALLOCATED, ALLOCATION_LIMIT - ALLOCATED)
+    }
+    fmt.push(out, "rift_cluster_connections_total {}\nrift_cluster_players_remote {}\n", connections, count())
+    fmt.push(out, "rift_cluster_sent_total {}\nrift_cluster_received_total {}\n", sent, received)
+    fmt.push(out, "rift_cluster_lost_total {}\nrift_cluster_state_keys {}\n", lost, IMAGE.entries.len())
+    fmt.push(out, "rift_cluster_raft_enabled {}\n", if LIVE.store.len() != 0 { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_has_leader {}\n", if LEADER != 0 { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_is_leader {}\n", if LEADER != 0 && LEADER == LIVE.id { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_raft_term {}\nrift_cluster_raft_applied {}\n", TERM, APPLIED)
+    fmt.push(out, "rift_cluster_raft_compacted {}\n", COMPACTED)
+    fmt.push(out, "rift_cluster_raft_ready {}\n", if control.READY && recent_quorum() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_queue_ready {}\n", if LIVE.queues && owner_ready() { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_claims_ready {}\n", if LIVE.claims && owner_ready() { 1 } else { 0 })
+    if LIVE.configuration {
+        config_reports(out)
+        fmt.push(out, "rift_cluster_configuration_index {}\nrift_cluster_configuration_installed {}\n", REVISION, INSTALLED)
+        fmt.push(out, "rift_cluster_configuration_pending_restart {}\n", if pending_restart() { 1 } else { 0 })
+        fmt.push(out, "rift_cluster_configuration_ready {}\n", if configuration_ready() { 1 } else { 0 })
+    }
+    fmt.push(out, "rift_cluster_max_players {}\nrift_cluster_admission_slots {}\n", LIVE.max_players, SEATS)
+    fmt.push(out, "rift_cluster_partitioned {}\nrift_cluster_expirations_total {}\n", if partitioned() { 1 } else { 0 }, EXPIRED)
+    fmt.push(out, "rift_cluster_claims_active {}\n", if LIVE.claims { seat_count() } else { 0 })
+    fmt.push(out, "rift_cluster_queue_waiting {}\nrift_cluster_queue_reserved {}\n", waiting_total(), reserved_total())
+}

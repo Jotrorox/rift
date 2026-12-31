@@ -1,0 +1,141 @@
+// A host contributes a compact, path-free image. Only the matching host
+// interprets it, against its own validated launch specifications. Inactive
+// slots carry the high-water mark too, so removal never releases a name.
+use bus
+use bytes
+use cluster
+use config
+
+pub const REGISTRY_MAX: usize = 11 + MAX * 87
+const ROW_ACTIVE: u8 = 1
+const ROW_DISABLED: u8 = 2
+const ROW_PAUSED: u8 = 4
+const ROW_DEV: u8 = 8
+const ROW_REMOVING: u8 = 16
+const ROW_HOSTED: u8 = 32
+
+pub fn registry_version() -> u64 {
+    if STARTUP == 1 { STATE_REVISION } else { 0 }
+}
+
+fn registry_number(out: &mut [u8; >..], value: u64) {
+    var word: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut word, 0, value)
+    out.extend(&word)
+}
+
+pub fn write_registry(out: &mut [u8; >..], seed: bool) {
+    registry_number(out, STATE_REVISION.max(1))
+    out.push(SCHEDULE)
+    let offset = out.len()
+    out.push(0)
+    out.push(0)
+    var count: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !owns(i) { continue }
+        let stored = seed && SAVED[i].known
+        let r = if stored { SAVED[i] } else { change_at(i, config.NONE, Change.Current) }
+        let g = LIVE[i].group
+        var flags: u8 = 0
+        if r.active { flags |= ROW_ACTIVE }
+        if r.disabled { flags |= ROW_DISABLED }
+        if r.removing { flags |= ROW_REMOVING }
+        if distributed(i) { flags |= ROW_HOSTED }
+        if g.slots != 0 {
+            let at = pause_slot(g)
+            if (if seed && SAVED[at].known { SAVED[at].paused } else { SERVERS[at].paused }) { flags |= ROW_PAUSED }
+            if (if seed && SAVED[at].known { SAVED[at].dev } else { SERVERS[at].dev }) { flags |= ROW_DEV }
+        }
+        bus.put_string(out, &config.BACKENDS[i].name)
+        bus.put_string(out, &group_name(i))
+        registry_number(out, if stored { SAVED_SERIALS[i] } else { SERIALS[i] })
+        registry_number(out, PLACEMENT_REVISION[i])
+        let port = config.BACKENDS[i].addr.port
+        out.push((port >> 8) as u8)
+        out.push(port as u8)
+        out.push(flags)
+        count += 1
+    }
+    bytes.set_u16be(out, offset, count as u16)
+}
+
+struct RegistryInfo { portable: bool, active_login: bool }
+
+// Syntax is checked by every replica. Only the recovering controller can
+// check the local topology. Placement is separately committed by Raft and
+// always wins over a stale row from the old host.
+fn decode_registry(data: &[u8], install: bool, peer: &[u8], login: usize = config.NONE) -> Result<RegistryInfo, bytes.Error> {
+    var r = bytes.reader(data)
+    let revision = r.read_u64be()?
+    let schedule_ = r.read_u8()?
+    let count = r.read_u16be()? as usize
+    if revision == 0 || revision == 0xffffffffffffffff || schedule_ > EVACUATING || count > MAX { return Err(bytes.Error.Tag) }
+    var info = RegistryInfo { portable: true, active_login: false }
+    if install {
+        SAVED = [UNSET; MAX]
+        SAVED_SERIALS = [0; MAX]
+        SCHEDULE = schedule_
+        STATE_REVISION = revision
+    }
+    for _ in 0..count {
+        let slot = bus.read_string(&mut r)?
+        let group = bus.read_string(&mut r)?
+        let id = r.read_u64be()?
+        let placement = r.read_u64be()?
+        let port = r.read_u16be()?
+        let flags = r.read_u8()?
+        let active = flags & ROW_ACTIVE != 0
+        let disabled = flags & ROW_DISABLED != 0
+        let removing = flags & ROW_REMOVING != 0
+        let hosted = flags & ROW_HOSTED != 0
+        if hosted { info.portable = false }
+        if !valid_name(slot) || group.len() != 0 && !valid_name(group) || port == 0 || flags >= 64 ||
+            !hosted && placement != 0 || removing && (active || !disabled) ||
+            group.len() == 0 && (!active || id != 0 || flags & (ROW_PAUSED | ROW_DEV) != 0) ||
+            group.len() != 0 && (active || removing) && id == 0 { return Err(bytes.Error.Tag) }
+        if login != config.NONE && config.equal(slot, &config.BACKENDS[login].name) {
+            info.active_login = active && !disabled && !removing && flags & ROW_PAUSED == 0 &&
+                id == SERIALS[login] && placement == PLACEMENT_REVISION[login] && hosted == distributed(login) &&
+                port == config.BACKENDS[login].addr.port && config.equal(group, &group_name(login))
+        }
+        if !install && (peer.len() == 0 || !hosted || id == 0) { continue }
+        let i = config.backend_slot(slot).unwrap_or(config.NONE)
+        if i >= config.NBACKENDS || placement != PLACEMENT_REVISION[i] { continue }
+        if !install {
+            if config.equal(peer, service_owner(i)) && config.equal(group, &group_name(i)) &&
+                port == config.BACKENDS[i].addr.port && !owns(i) { let _ = observe_instance(i, id) }
+            continue
+        }
+        if !owns(i) { continue }
+        if SAVED[i].known || hosted != distributed(i) || !config.equal(group, &group_name(i)) ||
+            port != config.BACKENDS[i].addr.port || projected_name(i, LIVE[i].group, id).is_none() ||
+            removing && LIVE[i].policy.storage != Storage.Disposable { return Err(bytes.Error.Tag) }
+        let anchor = group.len() != 0 && i == pause_slot(LIVE[i].group)
+        SAVED[i] = Registration {
+            known: true, active: active, disabled: disabled, removing: removing,
+            dev: anchor && flags & ROW_DEV != 0, paused: anchor && flags & ROW_PAUSED != 0,
+        }
+        SAVED_SERIALS[i] = id
+        SAVED_PLACEMENT[i] = placement
+    }
+    if !r.is_done() { return Err(bytes.Error.Length) }
+    Ok(info)
+}
+
+pub fn inspect_registry(data: &[u8]) -> Result<bool, bytes.Error> { Ok(decode_registry(data, false, "")?.portable) }
+
+pub fn registered_login(i: usize, data: &[u8]) -> bool {
+    match decode_registry(data, false, "", i) { Ok(info) => info.active_login, Err(_) => false }
+}
+
+pub fn observe_registry(peer: &[u8], data: &[u8]) {
+    let _ = decode_registry(data, false, peer)
+}
+
+fn recover_registry() -> bool {
+    if !cluster.persistent() { return true }
+    cluster.recover_instance_names()
+    let data = cluster.local_registry()
+    if data.len() == 0 || bytes.get_u64be(data, 0) <= STATE_REVISION { return true }
+    decode_registry(data, true, "").is_ok()
+}

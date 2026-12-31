@@ -1,0 +1,231 @@
+use translate
+use wire
+
+fn properties(out: &mut [u8; >..], furnace: i32 = -1) {
+    out.extend(&[126, 7])
+    wire.put_string(out, "minecraft:blast_furnace_input")
+    out.push(0)
+    wire.put_string(out, "minecraft:campfire_input")
+    out.push(0)
+    wire.put_string(out, "minecraft:furnace_input")
+    if furnace < 0 { out.push(0) } else { out.push(1); wire.put_varint(out, furnace) }
+    wire.put_string(out, "minecraft:smithing_addition")
+    out.push(0)
+    wire.put_string(out, "minecraft:smithing_base")
+    out.push(0)
+    wire.put_string(out, "minecraft:smithing_template")
+    out.push(0)
+    wire.put_string(out, "minecraft:smoker_input")
+    out.push(0)
+}
+
+fn shaped(out: &mut [u8; >..]) {
+    // Two cells, one intentionally empty and one with repeated alternatives.
+    out.extend(&[0, 0, 2, 2, 1, 0, 3])
+    item(out, 1)
+    item(out, 805)
+    item(out, 1)
+    item(out, 805)
+    out.push(0)
+}
+
+fn recipe_display(out: &mut [u8; >..]) {
+    out.extend(&[1, 2, 1, 2, 0, 7, 2, 2, 1, 2])
+    wire.put_varint(out, 827)
+    out.push(3)
+    item(out, 827)
+    out.push(2)
+    wire.put_varint(out, 312)
+}
+
+fn display_entry(out: &mut [u8; >..], id: i32, flags: u8) {
+    wire.put_varint(out, id)
+    recipe_display(out)
+    out.extend(&[0, 2, 1, 1, 3, 1])
+    wire.put_varint(out, 827)
+    out.push(flags)
+}
+
+#[test]
+fn trials_bundle_book_upgrade() {
+    var up = translate.new(768, 767)
+    var recipes: [u8; >..] = [119, 2]
+    wire.put_string(&mut recipes, "example:dynamic")
+    recipes.extend(&[3, 1])
+    wire.put_string(&mut recipes, "hammer")
+    shaped(&mut recipes)
+    var expected: [u8; >..] = []
+    properties(&mut expected)
+    expected.push(0)
+    check(&mut up, true, &recipes, &expected)
+    var names: [u8; >..<] = [65, 0, 1, 0, 0, 1, 0, 0, 1, 1, 3]
+    wire.put_string(&mut names, "example:dynamic")
+    wire.put_string(&mut names, "minecraft:hammer")
+    wire.put_string(&mut names, "example:missing")
+    names.push(1)
+    wire.put_string(&mut names, "hammer")
+    var unlocked: [u8; >..<] = [68, 1]
+    display_entry(&mut unlocked, 1, 2)
+    unlocked.push(1)
+    two(&mut up, true, &names, &[70, 1, 0, 0, 1, 0, 0, 1, 1], &unlocked)
+    var ghost: [u8; >..] = [57, 8]
+    recipe_display(&mut ghost)
+    check(&mut up, true, "\x37\x08\x06hammer", &ghost)
+    check(&mut up, false, &[36, 8, 1, 1], "\x22\x08\x10minecraft:hammer\x01")
+    check(&mut up, false, &[43, 1], "\x29\x10minecraft:hammer")
+    check(&mut up, false, &[43, 4], &[])
+    check(&mut up, true, "\x37\x08\x07unknown", &[])
+    reject(&mut up, false, &[36, 128, 1, 1, 1])
+    reject(&mut up, true, &names[0..names.len() - 1])
+    names.clear()
+    names.extend(&[65, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    wire.put_string(&mut names, "hammer")
+    two(&mut up, true, &names, &[70, 0, 0, 0, 0, 0, 0, 0, 0], &[69, 1, 1])
+    reject(&mut up, true, &recipes[0..recipes.len() - 2])
+    reject(&mut up, true, &[119, 1, 1, 97, 0, 0, 1, 50, 50])
+    check(&mut up, true, &[119, 0], &expected)
+    check(&mut up, false, &[43, 1], &[])
+}
+
+#[test]
+fn trials_bundle_cooking_and_stonecutter() {
+    var up = translate.new(768, 767)
+    var recipes: [u8; >..] = [119, 3]
+    wire.put_string(&mut recipes, "custom:plate")
+    recipes.extend(&[19, 0, 1])
+    item(&mut recipes, 1)
+    item(&mut recipes, 1)
+    wire.put_string(&mut recipes, "custom:axe")
+    recipes.extend(&[19, 0, 1])
+    item(&mut recipes, 1)
+    item(&mut recipes, 2)
+    wire.put_string(&mut recipes, "custom:cook")
+    recipes.extend(&[15, 1, 97, 0, 1])
+    item(&mut recipes, 988)
+    item(&mut recipes, 989)
+    recipes.extend(&[63, 128, 0, 0, 200, 1])
+    var list: [u8; >..] = []
+    properties(&mut list, 1028)
+    // Granite sorts before stone by its block translation key.
+    list.extend(&[2, 2, 1, 3])
+    item(&mut list, 2)
+    list.extend(&[2, 1, 3])
+    item(&mut list, 1)
+    check(&mut up, true, &recipes, &list)
+    var unlock: [u8; >..] = [65, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    wire.put_string(&mut unlock, "custom:cook")
+    var add: [u8; >..] = [68, 1, 2, 2, 2]
+    wire.put_varint(&mut add, 1028)
+    add.extend(&[1, 3])
+    item(&mut add, 1029)
+    add.push(2)
+    wire.put_varint(&mut add, 314)
+    add.extend(&[200, 1, 63, 128, 0, 0, 1, 4, 1, 1, 2])
+    wire.put_varint(&mut add, 1028)
+    add.extend(&[3, 0])
+    two(&mut up, true, &unlock, &[70, 0, 0, 0, 0, 0, 0, 0, 0], &add)
+}
+
+fn legacy_display(out: &mut [u8; >..], name: &[u8]) {
+    wire.put_string(out, name)
+    out.extend(&[0, 0, 2, 2, 1, 0, 2])
+    item(out, 1)
+    item(out, 805)
+    item(out, 805)
+    out.push(1)
+}
+
+#[test]
+fn trials_bundle_book_downgrade() {
+    var down = translate.new(767, 768)
+    check(&mut down, true, &[126, 0, 0], &[119, 0])
+    check(&mut down, true, &[70, 1, 1, 0, 1, 0, 0, 0, 0], &[])
+    var add: [u8; >..<] = [68, 1]
+    display_entry(&mut add, 700, 2)
+    add.push(1)
+    check(&mut down, true, &add, &[])
+    add.clear()
+    add.extend(&[68, 1])
+    display_entry(&mut add, 702, 0)
+    add.push(0)
+    check(&mut down, true, &add, &[])
+    // A repeated display replaces its old body and has one unlock.
+    check(&mut down, true, &add, &[])
+    var recipes: [u8; >..<] = [119, 2]
+    legacy_display(&mut recipes, "rift:recipe/700")
+    legacy_display(&mut recipes, "rift:recipe/702")
+    var unlocked: [u8; >..<] = [65, 0, 1, 1, 0, 1, 0, 0, 0, 0, 2]
+    wire.put_string(&mut unlocked, "rift:recipe/700")
+    wire.put_string(&mut unlocked, "rift:recipe/702")
+    unlocked.push(1)
+    wire.put_string(&mut unlocked, "rift:recipe/700")
+    let probe: [u8; 9] = [39, 1, 2, 3, 4, 5, 6, 7, 8]
+    let reply: [u8; 9] = [38, 1, 2, 3, 4, 5, 6, 7, 8]
+    three(&mut down, true, &probe, &recipes, &unlocked, &reply)
+    check(&mut down, true, &probe, &reply)
+    var ghost: [u8; >..] = [57, 8]
+    recipe_display(&mut ghost)
+    check(&mut down, true, &ghost, "\x37\x08\x0frift:recipe/700")
+    check(&mut down, false, "\x22\x08\x0frift:recipe/700\x01", &[36, 8, 188, 5, 1])
+    check(&mut down, false, "\x29\x0frift:recipe/702", &[43, 190, 5])
+    check(&mut down, false, "\x29\x0frift:recipe/701", &[])
+    check(&mut down, false, "\x29\x0drift:recipe/x", &[])
+    unlocked.clear()
+    unlocked.extend(&[65, 2, 1, 1, 0, 1, 0, 0, 0, 0, 1])
+    wire.put_string(&mut unlocked, "rift:recipe/700")
+    check(&mut down, true, &[69, 3, 188, 5, 188, 5, 191, 5], &unlocked)
+    check(&mut down, false, "\x29\x0frift:recipe/700", &[])
+    check(&mut down, true, &ghost, "\x37\x08\x0frift:recipe/702")
+    check(&mut down, true, &[68, 0, 1], &[])
+    three(&mut down, true, &probe, &[119, 0], &[65, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0], &reply)
+    check(&mut down, true, &ghost, &[])
+    reject(&mut down, true, &[57, 3, 1, 2, 1, 1, 3])
+    reject(&mut down, true, &[68, 1, 0, 1, 4, 4, 0, 0, 0, 0, 0, 0, 0, 1])
+}
+
+#[test]
+fn trials_bundle_book_tags_and_nested_displays() {
+    var down = translate.new(767, 768)
+    var tags: [u8; >..] = [13, 1]
+    wire.put_string(&mut tags, "minecraft:item")
+    tags.push(1)
+    wire.put_string(&mut tags, "example:rocks")
+    tags.extend(&[3, 1, 1])
+    wire.put_varint(&mut tags, 827)
+    var mapped: [u8; >..] = []
+    translate.rewrite(&mut down, &tags, true, translate.CONFIG, &mut mapped).unwrap()
+    var stones: [u8; >..] = [126, 0, 1, 0]
+    wire.put_string(&mut stones, "example:rocks")
+    stones.push(3)
+    item(&mut stones, 827)
+    var old: [u8; >..<] = [119, 1]
+    wire.put_string(&mut old, "rift:stonecutter/0")
+    old.extend(&[19, 0, 2])
+    item(&mut old, 1)
+    item(&mut old, 805)
+    item(&mut old, 805)
+    check(&mut down, true, &stones, &old)
+    // An ingredient with remainder and tag alternatives, a composite result.
+    var add: [u8; >..] = [68, 1, 9, 0, 1, 6, 4]
+    wire.put_string(&mut add, "example:rocks")
+    add.extend(&[2, 2, 7, 2, 2, 1, 2, 2, 2])
+    wire.put_varint(&mut add, 312)
+    add.extend(&[1, 3, 0, 1, 0])
+    check(&mut down, true, &add, &[])
+    var body: [u8; >..] = [119, 2]
+    wire.put_string(&mut body, "rift:recipe/9")
+    body.push(1)
+    wire.put_string(&mut body, "rift:group/0")
+    body.extend(&[3, 1, 2])
+    item(&mut body, 1)
+    item(&mut body, 805)
+    item(&mut body, 1)
+    body.extend(&old[2..old.len()])
+    var unlock: [u8; >..] = [65, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    wire.put_string(&mut unlock, "rift:recipe/9")
+    three(&mut down, true, &[83, 1], &body, &unlock, &[78, 1])
+    check(&mut down, true, &stones, &body)
+    reject(&mut down, true, &stones[0..stones.len() - 1])
+    check(&mut down, true, &[69, 1, 9], "\x41\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x0drift:recipe/9")
+    check(&mut down, true, &[126, 0, 0], &[119, 0])
+}

@@ -14,7 +14,7 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
  * becomes a component, and a primary group becomes a player list order.
  *
  * <p>Formats, prefixes and suffixes are legacy text ({@code &6}, {@code &l}, {@code &#ffaa00}), the
- * syntax Rift's prefixes are written in and Vault hands out. Everything a player controls (their
+ * syntax used for Rift prefixes. Everything a player controls (their
  * name, their display name, what they typed) is inserted as a finished component and never parsed,
  * so it cannot bring colours, click events or other placeholders with it.
  */

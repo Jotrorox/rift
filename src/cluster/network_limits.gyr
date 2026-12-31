@@ -1,0 +1,269 @@
+// A player's claim is decided while applying the Raft log. Only a
+// committed command or snapshot can change these inputs. Lua settings
+// remain proposals until then, even on a newly restarted member.
+use bytes
+use os.clock
+use os.file
+use raft
+
+struct NetworkLimits { maximum: usize, timeout: u64, grace: u64, full_grace: bool }
+const DEFAULT_LIMITS: NetworkLimits = NetworkLimits { maximum: 0, timeout: 10000000, grace: 60000000, full_grace: false }
+const FULL_GRACE: u32 = 0x80000000
+const LIMIT_BYTES: usize = 12
+const NETWORK_LIMITS: u8 = 14
+static var REQUESTED_LIMITS: NetworkLimits = DEFAULT_LIMITS
+static var LIMITS_INDEX: u64 = 0
+static var LIMITS_TERM: u64 = 0
+static var LIMITS_SUBMITTED: u64 = 0
+
+fn network_limits(settings: &Settings) -> NetworkLimits {
+    NetworkLimits { maximum: settings.max_players, timeout: settings.timeout, grace: settings.grace, full_grace: settings.full_grace }
+}
+
+// Keep the identity and the immutable raft.limits anchor byte-for-byte
+// compatible. Only a committed limits change can grant a longer lease.
+fn legacy_limits(limits: NetworkLimits) -> NetworkLimits {
+    NetworkLimits { full_grace: false, ..limits }
+}
+
+fn offered_limits(limits: NetworkLimits) -> NetworkLimits {
+    if coordinated() && feature(GRACE_FEATURE) { limits } else { legacy_limits(limits) }
+}
+
+fn use_limits(limits: NetworkLimits) {
+    LIVE.max_players = limits.maximum
+    LIVE.timeout = limits.timeout
+    LIVE.grace = limits.grace
+    LIVE.full_grace = limits.full_grace
+}
+
+fn same_limits(a: NetworkLimits, b: NetworkLimits) -> bool {
+    a.maximum == b.maximum && a.timeout == b.timeout && a.grace == b.grace && a.full_grace == b.full_grace
+}
+
+// A deployed revision from before capability activation already includes
+// the explicit option in its shared fingerprint. Install that revision
+// first, then let its leader upgrade the grant in a separate log entry.
+fn matches_deployment(limits: NetworkLimits) -> bool {
+    same_limits(if LIVE.full_grace { limits } else { legacy_limits(limits) }, network_limits(&LIVE))
+}
+
+fn effective_grace(limits: NetworkLimits) -> u64 {
+    if limits.full_grace { limits.grace } else { limits.grace.min(limits.timeout / 4) }
+}
+
+// Give the owner at least a quarter of the timeout to close sessions
+// after its deadline. Round the hold up so checkpoints use whole ms.
+fn owner_hold(limits: NetworkLimits) -> u64 {
+    if !limits.full_grace { return limits.timeout }
+    (limits.timeout * 3 / 4 + limits.grace + 999) / 1000 * 1000
+}
+
+// Lua uses milliseconds. All three ranges fit in an unsigned 32-bit word.
+fn encode_limits(limits: NetworkLimits) -> [u8; LIMIT_BYTES] {
+    var data: [u8; LIMIT_BYTES] = [0; LIMIT_BYTES]
+    bytes.set_u32be(&mut data, 0, limits.maximum as u32)
+    bytes.set_u32be(&mut data, 4, (limits.timeout / 1000) as u32)
+    let flag = if limits.full_grace { FULL_GRACE } else { 0 }
+    bytes.set_u32be(&mut data, 8, (limits.grace / 1000) as u32 | flag)
+    data
+}
+
+fn decode_limits(data: &[u8], claims: bool, anchor: bool = false) -> Result<NetworkLimits, bytes.Error> {
+    if data.len() != LIMIT_BYTES { return Err(bytes.Error.Length) }
+    let maximum = bytes.get_u32be(data, 0) as usize
+    let timeout = bytes.get_u32be(data, 4) as u64
+    let raw = bytes.get_u32be(data, 8)
+    let full = raw & FULL_GRACE != 0
+    let grace = (raw & 0x7fffffff) as u64
+    if maximum > 100000000 || (maximum != 0 && !claims) || timeout < 2000 ||
+        timeout > 3600000 || grace > 86400000 ||
+        full && (anchor || !coordinated() || !feature(GRACE_FEATURE) || grace * 4 <= timeout) { return Err(bytes.Error.Tag) }
+    Ok(NetworkLimits { maximum: maximum, timeout: timeout * 1000, grace: grace * 1000, full_grace: full })
+}
+
+// These bytes are authenticated by the existing group ID in both raft.lock
+// and raft.state. Missing on first boot and on an unmodified old store.
+// Never accept a key from the disk in place of recomputing the full ID.
+fn read_limits_anchor() -> bool {
+    NEXT.anchor = legacy_limits(network_limits(&NEXT))
+    if NEXT.store.len() == 0 { return true }
+    let name = companion(&NEXT.store, "/raft.limits")
+    if missing(&name) {
+        if INITIALIZED && equal_bytes(&NEXT.store, &ORIGINAL.store) {
+            return bad("missing raft.limits file for the active store")
+        }
+        return true
+    }
+    var data: [u8; >..] = []
+    if !read_local(&name, LIMIT_BYTES, &mut data) ||
+        missing(&companion(&NEXT.store, "/raft.lock")) || missing(&companion(&NEXT.store, "/raft.state")) {
+        return bad("invalid raft.limits file or missing Raft state")
+    }
+    NEXT.anchor = match decode_limits(&data, true, true) {
+        Ok(v) => v, Err(_) => return bad("invalid raft.limits file"),
+    }
+    true
+}
+
+// Called with the exclusive storage lock held, after the library has
+// verified the disk identity. Do not expose the log to proposals before
+// the anchor is durable, including on an upgrade from an older store.
+fn keep_limits_anchor(root: &[u8]) -> bool {
+    let name = companion(root, "/raft.limits")
+    let expected = encode_limits(LIVE.anchor)
+    if !missing(&name) {
+        var data: [u8; >..] = []
+        return read_local(&name, LIMIT_BYTES, &mut data) && equal_bytes(&data, &expected)
+    }
+    file.write_atomic_mode(&name, &expected, 0x180).is_ok() && sync_directory(root)
+}
+
+// Shortening either the timeout or the grace period cannot retrospectively
+// shorten a lease on an isolated owner. Preserve the longest outstanding
+// hold over elections and snapshots until all owners have acknowledged
+// the new grant or aged out.
+static var PRIOR_TIMEOUT: u64 = 0
+static var PROTECTED_UNTIL: [u64; OWNERS] = [0; OWNERS]
+
+fn protect_owners(now: u64) {
+    for id in 1..OWNERS {
+        PROTECTED_UNTIL[id] = if EPOCHS[id] == 0 || PRIOR_TIMEOUT == 0 { 0 } else { now + PRIOR_TIMEOUT }
+    }
+}
+
+fn install_limits(limits: NetworkLimits, index: u64) {
+    let current = network_limits(&LIVE)
+    if LIMITS_INDEX != 0 && same_limits(current, limits) { return }
+    let previous = owner_hold(current)
+    let replacement = owner_hold(limits)
+    if LIMITS_INDEX != 0 && previous != replacement && coordinated() {
+        PRIOR_TIMEOUT = PRIOR_TIMEOUT.max(previous)
+        if PRIOR_TIMEOUT <= replacement { PRIOR_TIMEOUT = 0 }
+        protect_owners(clock.monotonic_us())
+    }
+    LIMITS_INDEX = index
+    use_limits(limits)
+}
+
+fn write_limits(buf: &mut [u8; >..]) {
+    put_number(buf, LIMITS_INDEX)
+    buf.extend(&encode_limits(network_limits(&LIVE)))
+    put_number(buf, PRIOR_TIMEOUT)
+}
+
+fn restore_limits(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let index = r.read_u64be()?
+    let limits = decode_limits(r.read_bytes(LIMIT_BYTES)?, LIVE.claims)?
+    if index < LIMITS_INDEX || (index != 0 && index == LIMITS_INDEX &&
+        !same_limits(limits, network_limits(&LIVE))) { return Err(bytes.Error.Tag) }
+    LIMITS_INDEX = index
+    use_limits(limits)
+    PRIOR_TIMEOUT = r.read_u64be()?
+    // At most 24 hours of grace plus three quarters of one hour.
+    let maximum: u64 = if feature(GRACE_FEATURE) { 89100000000 } else { 3600000000 }
+    if PRIOR_TIMEOUT != 0 && (!coordinated() || LIMITS_INDEX == 0 ||
+        PRIOR_TIMEOUT <= owner_hold(limits) || PRIOR_TIMEOUT > maximum || PRIOR_TIMEOUT % 1000 != 0) {
+        return Err(bytes.Error.Tag)
+    }
+    // A follower will protect every current epoch on becoming leader.
+    LEASE_TERM = 0
+    Ok(())
+}
+
+fn apply_limits(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    if data.len() != 8 && data.len() != 8 + LIMIT_BYTES { return Err(bytes.Error.Length) }
+    let base = bytes.get_u64be(data, 0)
+    if base != LIMITS_INDEX { return Ok(()) }
+    if data.len() == 8 {
+        PRIOR_TIMEOUT = 0
+        PROTECTED_UNTIL = [0; OWNERS]
+        return Ok(())
+    }
+    let limits = decode_limits(&data[8..data.len()], LIVE.claims)?
+    // Distributed revisions carry their own settings. An existing
+    // revision can only acquire its first limits entry or activate the
+    // extended grace it already requested, without changing any value.
+    if LIVE.configuration && (REVISION == 0 || base != 0 &&
+        (!limits.full_grace || LIVE.full_grace || !matches_deployment(limits))) { return Err(bytes.Error.Tag) }
+    install_limits(limits, index)
+    Ok(())
+}
+
+// Separate Lua files can be updated in any order. Keep the existing policy
+// until every voter reports the same replacement for this term and base.
+// At the very first boot a matching majority can start without an absent
+// voter. A learner always follows the group's committed decisions.
+struct LimitVote { term: u64, base: u64, at: u64, limits: NetworkLimits }
+static var LIMIT_VOTES: [LimitVote; OWNERS] = [LimitVote { term: 0, base: 0, at: 0, limits: DEFAULT_LIMITS }; OWNERS]
+
+fn limit_vote(id: usize, now: u64) -> Option<NetworkLimits> {
+    if !voter(id) { return None }
+    if id == LIVE.id { return Some(offered_limits(REQUESTED_LIMITS)) }
+    let vote = &LIMIT_VOTES[id]
+    let link = &LINKS[route_index(id)]
+    if link.inbound && link.outbound && vote.term == TERM && vote.base == LIMITS_INDEX &&
+        now - vote.at < 1000000 { return Some(vote.limits) }
+    None
+}
+
+fn matching_limits(now: u64) -> Option<NetworkLimits> {
+    if !limits_pending() { return None }
+    var candidate = offered_limits(REQUESTED_LIMITS)
+    let voters = raft.count(VOTERS)
+    if LIMITS_INDEX == 0 {
+        // A first-boot majority may exclude the leader. Cancel unlike
+        // pairs to find the only possible majority, then verify its
+        // count against the full voter set, including absent members.
+        var balance: usize = 0
+        for id in 1..ALLOCATED + 1 {
+            if let Some(limits) = limit_vote(id, now) {
+                if balance == 0 { candidate = limits }
+                if same_limits(candidate, limits) { balance += 1 } else { balance -= 1 }
+            }
+        }
+    }
+    var count: usize = 0
+    for id in 1..ALLOCATED + 1 {
+        if let Some(limits) = limit_vote(id, now) {
+            if same_limits(candidate, limits) { count += 1 }
+        }
+    }
+    let needed = if LIMITS_INDEX == 0 { voters / 2 + 1 } else { voters }
+    if count >= needed { Some(candidate) } else { None }
+}
+
+fn limits_pending() -> bool {
+    if LIVE.store.len() == 0 { return false }
+    if LIMITS_INDEX == 0 { return true }
+    let offered = offered_limits(REQUESTED_LIMITS)
+    if LIVE.configuration {
+        return policy_installed() && offered.full_grace && !LIVE.full_grace && matches_deployment(offered)
+    }
+    !same_limits(offered, network_limits(&LIVE))
+}
+
+fn submit_limits(node: &mut raft.Node) {
+    if (PRIOR_TIMEOUT == 0 && !limits_pending()) || raft.leader(node) != LIVE.id ||
+        raft.term(node) != TERM || !active_leader() || (LIMITS_TERM == TERM && LIMITS_SUBMITTED > APPLIED) { return }
+    let now = clock.monotonic_us()
+    var entry: [u8; ..9 + LIMIT_BYTES] = []
+    entry.push(NETWORK_LIMITS)
+    var base: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut base, 0, LIMITS_INDEX)
+    entry.extend(&base)
+    if LIVE.configuration && limits_pending() {
+        if REVISION == 0 || deploying_policy() { return }
+        let limits = if LIMITS_INDEX == 0 { network_limits(&LIVE) } else { offered_limits(REQUESTED_LIMITS) }
+        entry.extend(&encode_limits(limits))
+    } else if let Some(limits) = matching_limits(now) {
+        entry.extend(&encode_limits(limits))
+    } else {
+        // An eight-byte base alone retires a timeout hold. Never let a
+        // delayed marker release leases from a later change.
+        if PRIOR_TIMEOUT == 0 || LEASE_TERM != TERM { return }
+        for id in 1..OWNERS { if PROTECTED_UNTIL[id] > now { return } }
+    }
+    LIMITS_TERM = TERM
+    LIMITS_SUBMITTED = submit_log(node, &entry).unwrap_or(0)
+}

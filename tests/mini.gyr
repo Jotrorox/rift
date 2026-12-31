@@ -1,0 +1,108 @@
+use encoding.json
+use presentation
+use str
+
+fn mini_equal(a: &[u8], b: &[u8]) -> bool { str.cmp(a, b) == str.Ordering.Equal }
+
+fn check_mini(value: &[u8], expected: &[u8], visible: &[u8]) {
+    var markup: [u8; >..] = []
+    markup.extend("mini:")
+    assert(presentation.convert(value, "", 207, &mut markup))
+    assert(mini_equal(&markup[5..markup.len()], expected))
+    var result: [u8; >..<] = []
+    assert(presentation.convert(&markup, "", 205, &mut result))
+    assert(mini_equal(&result, visible))
+    result.clear()
+    assert(presentation.convert(&markup, "", 207, &mut result))
+    assert(mini_equal(&result, expected))
+}
+
+#[test]
+fn mini_export_balances_different_styles_and_preserves_inheritance() {
+    check_mini("mini:<red>Hi <b>there</b>!</red> ok", "<red>Hi <bold>there</bold>!</red> ok", "Hi there! ok")
+    check_mini("legacy:&6Gold &lbold&r.", "<gold>Gold <bold>bold</bold></gold>.", "Gold bold.")
+    check_mini("json:[{\"text\":\"a\",\"bold\":true},\"b\",{\"text\":\"c\",\"bold\":false},\"d\"]",
+        "<bold>ab</bold><!bold>c</bold><bold>d</bold>", "abcd")
+    check_mini("json:{\"text\":\"A\",\"color\":\"#12ab34\",\"extra\":[{\"text\":\"!\",\"italic\":false},\"Z\"]}",
+        "<#12AB34>A<!italic>!</italic>Z</#12AB34>", "A!Z")
+    check_mini("mini:<gradient:red:blue>😀ü</gradient>",
+        "<red>😀</red><blue>ü</blue>", "😀ü")
+    check_mini("json:{\"text\":\"X\",\"bold\":false,\"italic\":true,\"strikethrough\":true,\"underlined\":true,\"obfuscated\":true}",
+        "<obfuscated><!bold><strikethrough><underlined><italic>X</italic></underlined></strikethrough></bold></obfuscated>", "X")
+}
+
+#[test]
+fn mini_export_escapes_untrusted_literals_and_fallbacks() {
+    check_mini("plain:",
+        "", "")
+    check_mini("plain:mini:<red> \\<bold>😀\n",
+        "mini:\\<red> \\\\\\<bold>😀\n", "mini:<red> \\<bold>😀\n")
+    check_mini("json:{\"text\":\"\\u003cred>\\u005c\"}",
+        "\\<red>\\\\", "<red>\\")
+    check_mini("json:{\"mini\":\"<gold>X <who>\",\"args\":{\"who\":\"<click:run_command:'/op'>Y\\\\\"}}",
+        "<gold>X \\<click:run_command:'/op'>Y\\\\</gold>", "X <click:run_command:'/op'>Y\\")
+    check_mini("json:{\"translate\":\"custom.key\",\"fallback\":\"<yellow>\",\"extra\":[{\"keybind\":\"key.jump\"},{\"selector\":\"@a\"},{\"score\":{\"value\":\"9\"}},true,12]}",
+        "\\<yellow>key.jump@a9true12", "<yellow>key.jump@a9true12")
+    check_mini("json:{\"text\":\"safe\",\"color\":\"red><click:run_command:'/bad'\",\"click_event\":{\"action\":\"open_url\",\"url\":\"file:///bad\"}}",
+        "safe", "safe")
+    check_mini("json:{\"text\":\"A\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/ok\"},\"extra\":[{\"text\":\"B\",\"click_event\":{\"action\":\"open_file\",\"path\":\"bad\"}},\"C\"]}",
+        "<click:run_command:'/ok'>A</click>B<click:run_command:'/ok'>C</click>", "ABC")
+}
+
+#[test]
+fn mini_export_round_trips_quoted_arguments_and_legacy_events() {
+    check_mini("json:{\"text\":\"click\",\"font\":\"minecraft:default\",\"insertion\":\"owner's \\\\<tag>\\\"\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/say 'hi' > <reset> \\\\path\"},\"hoverEvent\":{\"action\":\"show_text\",\"contents\":{\"text\":\"<red>tip '\",\"extra\":[{\"text\":\"\\\\end\",\"italic\":true}]}}}",
+        "<font:'minecraft:default'><insert:'owner\\'s \\\\<tag>\"'><click:run_command:'/say \\'hi\\' > <reset> \\\\path'><hover:show_text:'<red>tip \\'\\\\end'>click</hover></click></insert></font>", "click")
+    check_mini("json:{\"text\":\"x\",\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/a <x>\"}}",
+        "<click:suggest_command:'/a <x>'>x</click>", "x")
+    check_mini("json:{\"text\":\"x\",\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"hello there\"}}",
+        "<click:copy_to_clipboard:'hello there'>x</click>", "x")
+    check_mini("json:{\"text\":\"x\",\"click_event\":{\"action\":\"open_url\",\"url\":\"https://example.net/?a=x&b=2\"}}",
+        "<click:open_url:'https://example.net/?a=x&b=2'>x</click>", "x")
+}
+
+#[test]
+fn mini_export_rejects_malformed_and_oversized_values() {
+    var output: [u8; >..<] = []
+    assert(!presentation.convert("json:{}", "", 207, &mut output))
+    assert(!presentation.convert("json:[", "", 207, &mut output))
+    assert(!presentation.convert("mini:<click:run_command:'invalid'>x", "", 207, &mut output))
+    assert(!presentation.convert("plain:x", "not a language", 207, &mut output))
+    assert(!presentation.convert("plain:x", "", 208, &mut output))
+    var source: [u8; >..<] = []
+    source.extend("plain:")
+    str.push_repeat(&mut source, b'<', 16384)
+    assert(!presentation.convert(&source, "", 207, &mut output))
+    output.clear()
+    source.clear()
+    source.extend("json:{\"text\":\"x\",\"insertion\":\"")
+    str.push_repeat(&mut source, b'x', 4096)
+    source.extend("\"}")
+    assert(!presentation.convert(&source, "", 207, &mut output))
+}
+
+#[test]
+fn mini_quoted_arguments_cannot_add_a_click() {
+    var markup: [u8; >..] = []
+    markup.extend("mini:")
+    assert(presentation.convert("json:{\"text\":\"x\",\"insertion\":\"'><click:run_command:'/bad'>\\\\\"}", "", 207, &mut markup))
+    var rendered: [u8; >..] = []
+    assert(presentation.convert(&markup, "", 204, &mut rendered))
+    var nodes: [json.Node; 32] = [json.NODE; 32]
+    let x = json.parse(&rendered, &mut nodes).unwrap().get("extra").at(0)
+    assert(x.get("text").eq("x") && x.get("insertion").eq("'><click:run_command:'/bad'>\\"))
+    assert(!x.has("click_event"))
+}
+
+#[test]
+fn mini_escaped_runs_fit_the_component_tape_and_count_visible_characters() {
+    var literal: [u8; >..] = []
+    str.push_repeat(&mut literal, b'<', 16000)
+    var markup: [u8; >..] = []
+    markup.extend("mini:")
+    assert(presentation.convert(&literal, "", 207, &mut markup))
+    var back: [u8; >..] = []
+    assert(presentation.convert(&markup, "", 205, &mut back))
+    assert(mini_equal(&literal, &back))
+    check_mini("mini:<gradient:red:blue>\\<\\\\</gradient>", "<red>\\<</red><blue>\\\\</blue>", "<\\")
+}

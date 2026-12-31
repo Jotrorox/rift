@@ -3,5 +3,8 @@
   "name": "resync",
   "type": "resync_request",
   "description": "/perms sync asks every replica to say hello again and refetch everything",
-  "json": {"revision": 413}
+  "json": {
+    "revision": 413,
+    "resync": 1
+  }
 }

@@ -1,0 +1,362 @@
+// Compare the staged and live banks by stable slot identity, even after a
+// group deletion renumbers owners. Batches that cancel themselves are no-ops.
+// This scratch space is used only while both banks are held synchronously.
+use encoding.json
+use fmt
+use str
+
+enum EffectKind { Node, Group, Track, Primary }
+struct Effect { kind: EffectKind, old: usize, new: usize }
+const MAX_EFFECTS: usize = 2 * (NODES + OWNERS + TRACKS)
+static var EFFECTS: [Effect; ..MAX_EFFECTS] = []
+static var AFFECTED: [bool; OWNERS] = [false; OWNERS]
+static var REMOVED: [bool; OWNERS] = [false; OWNERS]
+
+fn subject_key(s: &State, owner: usize) -> &[u8] {
+    if owner < GROUPS { return &s.groups[owner].name }
+    let u = &s.users[owner - GROUPS]
+    if u.uuid.len() != 0 { return &u.uuid }
+    &u.name
+}
+
+fn subject_json(s: &State, owner: usize, out: &mut [u8; >..]) {
+    out.extend(if owner < GROUPS { "{\"group\":" } else { "{\"user\":" })
+    quote(out, subject_key(s, owner))
+    out.push(b'}')
+}
+
+fn same_track(a: &Track, b: &Track) -> bool {
+    if a.groups.len() != b.groups.len() || a.source != b.source { return false }
+    for i in 0..a.groups.len() {
+        if !equal(&a.groups[i], &b.groups[i]) { return false }
+    }
+    true
+}
+
+fn same_group(a: &Group, b: &Group) -> bool {
+    a.source == b.source && a.weight == b.weight && same_bytes(a.display, b.display)
+}
+
+fn record(kind: EffectKind, old: usize, new: usize, previous: usize, destination: usize) {
+    EFFECTS.push(Effect { kind: kind, old: old, new: new })
+    if destination != NO { AFFECTED[destination] = true } else if previous != NO { REMOVED[previous] = true }
+}
+
+// Shared scratch keeps large imports off the command and session stacks.
+static var OWNER_MAP: [usize; OWNERS] = [0; OWNERS]
+static var PAIRED: [bool; OWNERS] = [false; OWNERS]
+
+static var EFFECT_SEEN: [bool; NODES] = [false; NODES]
+static var EFFECT_DIRTY: [bool; GROUPS] = [false; GROUPS]
+static var EFFECT_HEADS: [u32; GROUPS] = [0; GROUPS]
+static var EFFECT_LINKS: [u32; NODES] = [0; NODES]
+
+fn collect_effects(old: &State, next: &State) {
+    EFFECTS.clear()
+    REMOVED = [false; OWNERS]
+    AFFECTED = [false; OWNERS]
+    // Every old group and user gets a mapping before it is read.
+    let owners = &mut OWNER_MAP
+    PAIRED = [false; OWNERS]
+    let paired = &mut PAIRED
+    for i in 0..old.groups.len() {
+        let j = group(next, &old.groups[i].name)
+        owners[i] = j
+        if j != NO {
+            paired[j] = true
+            if same_group(&old.groups[i], &next.groups[j]) { continue }
+        }
+        record(EffectKind.Group, i, j, i, j)
+    }
+    for i in 0..next.groups.len() {
+        if !paired[i] { record(EffectKind.Group, NO, i, NO, i) }
+    }
+    for i in 0..old.users.len() {
+        let id = subject_key(old, GROUPS + i)
+        let j = user(next, id)
+        owners[GROUPS + i] = j
+        let u = &old.users[i]
+        if j != NO {
+            paired[j] = true
+            let other = &next.users[j - GROUPS]
+            if !equal(id, subject_key(next, j)) || !equal(&u.name, &other.name) { AFFECTED[j] = true }
+            if equal(&u.primary, &other.primary) { continue }
+        } else if u.primary.len() == 0 { continue }
+        record(EffectKind.Primary, GROUPS + i, j, GROUPS + i, j)
+    }
+    for i in 0..next.users.len() {
+        if !paired[GROUPS + i] && next.users[i].primary.len() > 0 {
+            record(EffectKind.Primary, NO, GROUPS + i, NO, GROUPS + i)
+        }
+    }
+    for i in 0..old.tracks.len() {
+        let j = track(next, &old.tracks[i].name)
+        if j == NO || !same_track(&old.tracks[i], &next.tracks[j]) { record(EffectKind.Track, i, j, NO, NO) }
+    }
+    for i in 0..next.tracks.len() {
+        if track(old, &next.tracks[i].name) == NO { record(EffectKind.Track, NO, i, NO, NO) }
+    }
+    build_slots(next)
+    let seen = &mut EFFECT_SEEN
+    for i in 0..next.nodes.len() { seen[i] = false }
+    for i in 0..old.nodes.len() {
+        let n = &old.nodes[i]
+        let owner = owners[n.owner]
+        let found = SLOTS[slot_bucket(next, n, owner)] as usize
+        var j = NO
+        if found != 0 {
+            j = found - 1
+            seen[j] = true
+            if same_value(n, &next.nodes[j]) { continue }
+        }
+        record(EffectKind.Node, i, j, n.owner, owner)
+    }
+    for i in 0..next.nodes.len() {
+        if !seen[i] { record(EffectKind.Node, NO, i, NO, next.nodes[i].owner) }
+    }
+    // A group change invalidates every reachable user's cached subject.
+    // Walk the reverse parent edges once. Cycles cannot add a group twice.
+    let dirty = &mut EFFECT_DIRTY
+    var pending: [usize; >..] = []
+    var removed = false
+    for i in 0..old.groups.len() { if REMOVED[i] { removed = true; break } }
+    for i in 0..next.groups.len() {
+        dirty[i] = AFFECTED[i]
+        if dirty[i] { pending.push(i) }
+    }
+    if pending.len() == 0 && !removed { return }
+    let heads = &mut EFFECT_HEADS
+    let links = &mut EFFECT_LINKS
+    for i in 0..next.groups.len() { heads[i] = 0 }
+    for i in 0..next.nodes.len() {
+        let n = &next.nodes[i]
+        if n.kind != PARENT { continue }
+        let parent = group(next, &blob_text(n.key))
+        if parent == NO {
+            let prev = group(old, &blob_text(n.key))
+            if prev == NO || !REMOVED[prev] { continue }
+            if n.owner >= GROUPS { AFFECTED[n.owner] = true } else if !dirty[n.owner] {
+                dirty[n.owner] = true
+                pending.push(n.owner)
+            }
+        } else {
+            links[i] = heads[parent]
+            heads[parent] = (i + 1) as u32
+        }
+    }
+    var at: usize = 0
+    while at < pending.len() {
+        let g = pending[at]
+        at += 1
+        var cursor = heads[g] as usize
+        while cursor != 0 {
+            let owner = next.nodes[cursor - 1].owner
+            cursor = links[cursor - 1] as usize
+            if owner >= GROUPS { AFFECTED[owner] = true } else if !dirty[owner] {
+                dirty[owner] = true
+                pending.push(owner)
+            }
+        }
+    }
+    for i in 0..next.users.len() {
+        if dirty[0] { AFFECTED[GROUPS + i] = true; continue }
+        let primary = &next.users[i].primary
+        if primary.len() == 0 { continue }
+        let g = group(next, primary)
+        if g != NO && dirty[g] { AFFECTED[GROUPS + i] = true }
+        if g == NO {
+            let prev = group(old, primary)
+            if prev != NO && REMOVED[prev] { AFFECTED[GROUPS + i] = true }
+        }
+    }
+}
+
+fn effect_value(kind: EffectKind, s: &State, index: usize, out: &mut [u8; >..]) {
+    if index == NO { out.extend("null"); return }
+    match kind {
+        EffectKind.Node => write_node(&s.nodes[index], out),
+        EffectKind.Group => {
+            let g = &s.groups[index]
+            fmt.push(out, "{{\"weight\":{}", g.weight)
+            if g.display.size > 0 { out.extend(",\"display_name\":"); quote(out, &blob_text(g.display)) }
+            out.push(b'}')
+        }
+        EffectKind.Track => track_json(&s.tracks[index], out),
+        EffectKind.Primary => {
+            let name = &s.users[index - GROUPS].primary
+            if name.len() == 0 { out.extend("null") } else { quote(out, name) }
+        }
+    }
+}
+
+fn effect_pair(old: &State, next: &State, e: &Effect, out: &mut [u8; >..]) {
+    out.extend(",\"before\":")
+    effect_value(e.kind, old, e.old, out)
+    out.extend(",\"after\":")
+    effect_value(e.kind, next, e.new, out)
+    out.push(b'}')
+}
+
+fn write_effect(old: &State, next: &State, e: &Effect, out: &mut [u8; >..]) {
+    let s = if e.new != NO { next } else { old }
+    let j = if e.new != NO { e.new } else { e.old }
+    match e.kind {
+        EffectKind.Node => {
+            out.extend("{\"op\":\"node\",\"subject\":")
+            subject_json(s, s.nodes[j].owner, out)
+        }
+        EffectKind.Group => {
+            out.extend("{\"op\":\"group\",\"name\":")
+            quote(out, &s.groups[j].name)
+        }
+        EffectKind.Track => {
+            out.extend("{\"op\":\"track\",\"name\":")
+            quote(out, &s.tracks[j].name)
+        }
+        EffectKind.Primary => {
+            out.extend("{\"op\":\"primary_group\",\"user\":")
+            quote(out, subject_key(s, j))
+        }
+    }
+    effect_pair(old, next, e, out)
+}
+
+fn write_effects(old: &State, next: &State, limit: usize, out: &mut [u8; >..]) {
+    out.extend(",\"ops\":[")
+    var written: usize = 0
+    for i in 0..EFFECTS.len() {
+        var item: [u8; >..] = []
+        write_effect(old, next, &EFFECTS[i], &mut item)
+        if out.len() + item.len() + 2 > limit { break }
+        if written > 0 { out.push(b',') }
+        out.extend(&item)
+        written += 1
+    }
+    out.push(b']')
+    if written < EFFECTS.len() { out.extend(",\"ops_truncated\":true") }
+}
+
+fn ids(s: &State, groups: bool, removed: bool, limit: usize, out: &mut [u8; >..]) -> bool {
+    let count = if groups { s.groups.len() } else { s.users.len() }
+    for i in 0..count {
+        let owner = if groups { i } else { GROUPS + i }
+        if (removed && !REMOVED[owner]) || (!removed && !AFFECTED[owner]) { continue }
+        let name = subject_key(s, owner)
+        if out.len() + name.len() + 4 > limit { return false }
+        if out[out.len() - 1] != b'[' { out.push(b',') }
+        quote(out, name)
+    }
+    true
+}
+
+fn affected_ids(old: &State, next: &State, event: bool, limit: usize, out: &mut [u8; >..]) {
+    out.extend(if event { ",\"groups\":[" } else { ",\"changed_groups\":[" })
+    let groups = ids(next, true, false, limit, out) && ids(old, true, true, limit, out)
+    out.extend(if event { "],\"changed\":[" } else { "],\"changed_users\":[" })
+    let users = ids(next, false, false, limit, out) && ids(old, false, true, limit, out)
+    out.push(b']')
+    if !users || !groups { out.extend(",\"subjects_truncated\":true") }
+}
+
+fn preview(old: &State, next: &State, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"dry_run\":true,\"revision\":{},\"count\":{}", old.revision, EFFECTS.len())
+    write_effects(old, next, 1024 * 1024 - 256, out)
+    out.push(b'}')
+}
+
+fn event_header(a: &Change, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"at\":{},\"actor\":", a.revision, a.time)
+    if str.starts_with(&a.actor, "bus:") {
+        out.extend("\"backend:")
+        out.extend(&a.actor[4..a.actor.len()])
+        out.push(b'"')
+    } else if str.starts_with(&a.actor, "system:") {
+        quote(out, "system")
+    } else if equal(&a.actor, "operator") {
+        quote(out, "cli")
+    } else if let Some(id) = uuid(&a.actor) {
+        fmt.push(out, "\"uuid:{}\"", &id)
+    } else if valid_username(&a.actor) {
+        let s = &STATES[LIVE]
+        let owner = user(s, &a.actor)
+        if owner != NO && s.users[owner - GROUPS].uuid.len() > 0 {
+            fmt.push(out, "\"uuid:{}\"", &s.users[owner - GROUPS].uuid)
+        } else { quote(out, "system") }
+    } else { quote(out, &a.actor) }
+    if a.reason.len() > 0 { out.extend(",\"reason\":"); quote(out, &a.reason) }
+}
+
+fn event_json(a: &Change, out: &mut [u8; >..]) {
+    if a.event.len() != 0 { out.extend(&a.event); return }
+    event_header(a, out)
+    out.extend(",\"ops\":[],\"ops_truncated\":true,\"groups\":[],\"changed\":[]}")
+}
+
+fn capture(old: &State, next: &State, a: &mut Change) {
+    let limit: usize = if next.replicated { 3072 } else { EVENT_BYTES }
+    var event: [u8; >..] = []
+    event_header(a, &mut event)
+    write_effects(old, next, limit * 3 / 4, &mut event)
+    affected_ids(old, next, true, limit - 128, &mut event)
+    event.push(b'}')
+    if event.len() <= EVENT_BYTES { a.event.extend(&event) }
+}
+
+static var SENT: u64 = 0
+
+pub fn take_update(out: &mut [u8; >..]) -> Option<u64> {
+    let s = &STATES[LIVE]
+    if s.revision <= SENT { return None }
+    for i in 0..s.log.len() {
+        let entry = &s.log[i]
+        if entry.revision <= SENT { continue }
+        SENT = entry.revision
+        event_json(entry, out)
+        return Some(SENT)
+    }
+    SENT = s.revision
+    None
+}
+
+fn event_actor(a: &Change, filter: &[u8]) -> bool {
+    if filter.len() == 0 || str.eq_ignore_case(filter, &a.actor) { return true }
+    let event = match json.parse(&a.event, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    matches_actor(event, filter)
+}
+
+fn matches_actor(event: json.Value, filter: &[u8]) -> bool {
+    let actor = event.get("actor").as_str().unwrap_or("")
+    if str.eq_ignore_case(filter, actor) { return true }
+    if !str.starts_with(actor, "uuid:") { return false }
+    let owner = user(&STATES[LIVE], filter)
+    owner != NO && equal(&actor[5..actor.len()], subject_key(&STATES[LIVE], owner))
+}
+
+fn event_subject(a: &Change, filter: &[u8]) -> bool {
+    if filter.len() == 0 { return true }
+    let event = match json.parse(&a.event, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    matches_subject(event, filter)
+}
+
+fn matches_subject(event: json.Value, filter: &[u8]) -> bool {
+    let (kind, name) = str.split_once(filter, b':').unwrap_or(("", filter))
+    if equal(kind, "track") {
+        var ops = json.iter(event.get("ops"))
+        while let Some(op) = ops.next() {
+            if json.eq(op.get("op"), "track") && str.eq_ignore_case(name, op.get("name").as_str().unwrap_or("")) { return true }
+        }
+        return false
+    }
+    let id = uuid(name).unwrap_or([])
+    let target: &[u8] = if id.len() > 0 { &id } else { name }
+    let owner = user(&STATES[LIVE], target)
+    for i in 0..2 {
+        if kind.len() > 0 && !equal(kind, if i == 0 { "user" } else { "group" }) { continue }
+        var values = json.iter(event.get(if i == 0 { "changed" } else { "groups" }))
+        while let Some(value) = values.next() {
+            let key = value.as_str().unwrap_or("")
+            if str.eq_ignore_case(target, key) || (i == 0 && owner != NO && owner == user(&STATES[LIVE], key)) { return true }
+        }
+    }
+    false
+}

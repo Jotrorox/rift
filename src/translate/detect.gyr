@@ -1,0 +1,142 @@
+// Status discovery has its own short-lived connection. One silent server
+// cannot hold a login indefinitely, or force a new connection per login.
+use encoding.json
+use exec.full.with_timeout
+use link
+use mem
+use os.clock
+use os.socket
+use config
+use str
+use wire
+
+const SLOTS: usize = 128
+struct Record { address: [u8; 28], client: i32, backend: i32, expires: u64 }
+static var CACHE: [Record; SLOTS] = [Record { address: [0; 28], client: 0, backend: 0, expires: 0 }; SLOTS]
+
+fn status_document(client: i32, packet: &[u8], out: &mut [u8; >..], clients: u64 = ALL_CLIENTS) -> Option<i32> {
+    var r = wire.reader()
+    if wire.varint(packet, &mut r) != 0 { return None }
+    let (a, b) = wire.string(packet, &mut r, 131068)
+    if r.bad || wire.left(packet, &r) != 0 { return None }
+    var text: [u8; >..] = []
+    text.extend(&packet[a..b])
+    var tape: [json.Node; 1024] = [json.NODE; 1024]
+    let doc = match json.parse(&text, &mut tape) { Ok(d) => d, Err(_) => return None }
+    let v = json.as_i32(json.get(json.get(doc, "version"), "protocol")).unwrap_or(0)
+    if v <= 0 { return None }
+    if client == 0 { return Some(v) }
+    if client == v || !accepts(clients, client, v) { return None }
+
+    // Keep every other field verbatim, including unknown extensions.
+    // Malformed or ambiguous status documents never replace the original.
+    var result: [u8; >..] = [b'{']
+    var fields = json.iter(doc)
+    var seen = false
+    while let Some(field) = json.next(&mut fields) {
+        if result.len() > 1 { result.push(b',') }
+        let name = json.key(field)
+        result.extend(json.raw(name))
+        result.push(b':')
+        if !json.eq(name, "version") {
+            result.extend(json.raw(field))
+            continue
+        }
+        if seen { return None }
+        seen = true
+        result.push(b'{')
+        var sub = json.iter(field)
+        var first = true
+        var patched = false
+        while let Some(part) = json.next(&mut sub) {
+            if !first { result.push(b',') }
+            first = false
+            let key = json.key(part)
+            result.extend(json.raw(key))
+            result.push(b':')
+            if json.eq(key, "protocol") {
+                if patched { return None }
+                patched = true
+                str.push_i32(&mut result, client)
+            } else { result.extend(json.raw(part)) }
+        }
+        if !patched { return None }
+        result.push(b'}')
+    }
+    result.push(b'}')
+    if !seen || result.len() > 131068 { return None }
+    out.push(0)
+    wire.put_string(out, &result)
+    Some(v)
+}
+
+pub fn status_protocol(packet: &[u8]) -> Option<i32> {
+    var unused: [u8; >..] = []
+    status_document(0, packet, &mut unused)
+}
+
+// True if a translated status packet was appended. Otherwise relay the
+// unmodified packet, including for unknown clients and unsupported pairs.
+pub fn status(client: i32, packet: &[u8], out: &mut [u8; >..], clients: u64 = ALL_CLIENTS) -> bool {
+    client > 0 && status_document(client, packet, out, clients).is_some()
+}
+
+async fn ask(dest: &config.Backend, client: i32) -> Option<i32> {
+    let addr = dest.addr
+    let sock = match await config.dial(dest) { Ok(s) => s, Err(_) => return None }
+    var backend = link.of(sock)
+    var body = mem.empty<u8>()
+    var protocol: Option<i32> = None
+    if handshake(&mut backend, addr, client) && (await link.flush(&mut backend)).is_ok() {
+        if (await link.next(&mut backend, &mut body, 131078)).is_ok() {
+            protocol = status_protocol(mem.values(&body))
+        }
+    }
+    backend.close()
+    let _ = mem.release(body)
+    protocol
+}
+
+fn handshake(b: &mut link.Link, addr: socket.SocketAddr, client: i32) -> bool {
+    var data: [u8; >..] = [0]
+    wire.put_varint(&mut data, client)
+    let label = socket.display_socket_addr(&addr)
+    let s = label.bytes()
+    var end = s.len()
+    for i in 0..s.len() { if s[i] == b':' { end = i } }
+    if s[0] == b'[' { wire.put_string(&mut data, &s[1..end - 1]) } else { wire.put_string(&mut data, &s[0..end]) }
+    data.push((addr.port >> 8) as u8)
+    data.push(addr.port as u8)
+    data.push(1)
+    link.queue(b, &data).is_ok() && link.queue(b, &[0]).is_ok()
+}
+
+// Cache by address *and* client protocol. A multi-version backend can
+// negotiate the protocol requested in the status handshake.
+pub async fn detect(dest: &config.Backend, client: i32) -> i32 {
+    let addr = dest.addr
+    var key: [u8; 28] = [0; 28]
+    let _ = socket.encode(addr, &mut key)
+    let now = clock.monotonic_us()
+    for i in 0..SLOTS {
+        if CACHE[i].expires > now && CACHE[i].client == client && str.eq(&key, &CACHE[i].address) {
+            return CACHE[i].backend
+        }
+    }
+    let result = match await with_timeout(2.s(), ask(dest, client)) {
+        Ok(v) => v,
+        Err(_) => None,
+    }
+    var earliest: usize = 0
+    for i in 0..SLOTS {
+        if CACHE[i].client == client && str.eq(&key, &CACHE[i].address) {
+            earliest = i
+            break
+        }
+        if CACHE[i].expires < CACHE[earliest].expires { earliest = i }
+    }
+    let ttl: u64 = if result.is_some() { 30000000 } else { 5000000 }
+    let backend = result.unwrap_or(client)
+    CACHE[earliest] = Record { address: key, client: client, backend: backend, expires: clock.monotonic_us() + ttl }
+    backend
+}

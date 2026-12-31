@@ -1,0 +1,78 @@
+name: Java distributions
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  artifacts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RIFT_JAVA_BUILD_DIR: ${{ github.workspace }}/build/java-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            java/**/*.gradle.kts
+            java/gradle/wrapper/gradle-wrapper.properties
+      - name: Test clients and publish all four modules locally
+        working-directory: java
+        run: ./gradlew --no-daemon build publishAllPublicationsToReleaseRepository
+      - name: Verify the release assets and assemble the offline Maven repository
+        run: |
+          python3 -m unittest discover -s tests -p test_java_maven.py
+          python3 scripts/java-maven.py package build/java-assets
+          python3 scripts/java-maven.py pages build/check/maven --archives build/java-assets
+          (cd build/java-assets && sha256sum --check java.sha256)
+      - name: Resolve and run the SDK from the assembled repository
+        run: |
+          mkdir -p build/check/consumer/src/main/java
+          echo 'rootProject.name = "consumer"' > build/check/consumer/settings.gradle.kts
+          cat > build/check/consumer/build.gradle.kts <<'EOF'
+          plugins { application }
+          repositories {
+              maven { url = uri("../maven") }
+              mavenCentral()
+          }
+          val riftVersion = providers.gradleProperty("riftVersion").get()
+          dependencies {
+              implementation("io.github.jotrorox.rift:rift-client:$riftVersion")
+              implementation("io.github.jotrorox.rift:rift-test:$riftVersion")
+          }
+          application { mainClass.set("Smoke") }
+          EOF
+          cat > build/check/consumer/src/main/java/Smoke.java <<'EOF'
+          import io.github.jotrorox.rift.messaging.MessagingClient;
+          import io.github.jotrorox.rift.network.test.InMemoryRiftNetwork;
+          import io.github.jotrorox.rift.permissions.RiftPermissions;
+          import io.github.jotrorox.rift.permissions.test.InMemoryRiftPermissions;
+
+          public class Smoke {
+              public static void main(String[] args) {
+                  RiftPermissions permissions = InMemoryRiftPermissions.builder().build();
+                  var network = InMemoryRiftNetwork.builder("lobby").build();
+                  var inbox = MessagingClient.privateInbox(network.localServer(), "test");
+                  if (!permissions.isAvailable() || !inbox.equals("_INBOX.server.lobby.test")) {
+                      throw new AssertionError(inbox);
+                  }
+              }
+          }
+          EOF
+          java/gradlew --no-daemon --offline -p build/check/consumer -PriftVersion="$(cat VERSION)" run
+      # release.yml publishes these alongside the proxy binaries in one release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rift-java
+          path: build/java-assets/
+          if-no-files-found: error
+          compression-level: 0

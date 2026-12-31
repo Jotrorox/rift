@@ -1,0 +1,151 @@
+use str
+use translate
+use wire
+
+const WILD_TEST_NBT: [u8] = comptime io.read_bytes("data/translation/wild.nbt")
+
+fn wild_join(out: &mut [u8; >..], id: u8, registry: &[u8], cooldown: bool) {
+    out.extend(&[id, 0, 0, 1, 3, 0, 1, 255, 1])
+    wire.put_string(out, "minecraft:overworld")
+    out.extend(registry)
+    wire.put_string(out, "minecraft:overworld")
+    wire.put_string(out, "minecraft:overworld")
+    out.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 20, 12, 12, 0, 1, 0, 0, 1])
+    wire.put_string(out, "minecraft:the_nether")
+    out.extend(&[0, 0, 0, 0, 0, 0, 7, 42])
+    if cooldown { out.push(0) }
+}
+
+#[test]
+fn wild_join_supplies_missing_registries_and_cooldown() {
+    var older = translate.new(762, 763)
+    var newer = translate.new(763, 762)
+    var input: [u8; >..] = []
+    wild_join(&mut input, 40, &[10, 0, 0, 0], false)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut newer, &input, true, translate.PLAY, &mut out).unwrap()
+    assert(str.contains(&out, "minecraft:generic_kill"))
+    assert(str.contains(&out, "minecraft:outside_border"))
+    assert(str.contains(&out, "minecraft:cherry_grove"))
+    assert(str.contains(&out, "minecraft:wayfinder_armor_trim_smithing_template"))
+    assert(out[out.len() - 1] == 0 && out[out.len() - 2] == 42)
+    var back: [u8; >..] = []
+    translate.rewrite(&mut older, &out, true, translate.PLAY, &mut back).unwrap()
+    assert(!str.contains(&back, "minecraft:wayfinder_armor_trim_smithing_template"))
+    assert(str.contains(&back, "minecraft:coast_armor_trim_smithing_template"))
+    assert(back[back.len() - 1] == 42)
+    wild_reject(&mut newer, true, &input[0..input.len() - 2])
+}
+
+fn wild_padded_chunk(out: &mut [u8; >..], trust: bool, padding: usize) {
+    out.push(36)
+    for _i in 0..8 { out.push(0) }
+    out.extend(&[10, 0, 0, 0])
+    wire.put_varint(out, (24 * 8 + padding) as i32)
+    for _i in 0..24 { out.extend(&[0, 0, 0, 0, 0, 0, 1, 0]) }
+    for _i in 0..padding { out.push(0) }
+    out.push(0)
+    if trust { out.push(1) }
+    out.extend(&[0, 0, 0, 0, 0, 0])
+}
+
+#[test]
+fn wild_chunk_accepts_only_exact_zero_padding_for_singletons() {
+    var newer = translate.new(763, 762)
+    var older = translate.new(762, 763)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    wild_padded_chunk(&mut before, true, 24)
+    wild_padded_chunk(&mut after, false, 24)
+    wild_expect(&mut newer, true, &before, &after)
+    wild_expect(&mut older, true, &after, &before)
+    after[after.len() - 8] = 1
+    wild_reject(&mut older, true, &after)
+    var short: [u8; >..] = []
+    wild_padded_chunk(&mut short, true, 23)
+    wild_reject(&mut newer, true, &short)
+    var long: [u8; >..] = []
+    wild_padded_chunk(&mut long, true, 25)
+    wild_reject(&mut newer, true, &long)
+}
+
+fn wild_skyroom(out: &mut [u8; >..], reverse: bool) {
+    if !reverse { wild_nbt_string(out, "effects", "minecraft:the_end") }
+    out.push(3)
+    wild_nbt_text(out, "height")
+    out.extend(&[0, 0, 0, 128])
+    out.push(3)
+    wild_nbt_text(out, "min_y")
+    out.extend(&[255, 255, 255, 192])
+    if reverse { wild_nbt_string(out, "effects", "minecraft:the_end") }
+    out.push(0)
+}
+
+fn wild_classic_dimension(out: &mut [u8; >..]) {
+    out.extend(&[38, 0, 0, 0, 3, 0, 1, 255, 1])
+    wire.put_string(out, "test:world")
+    out.extend(&[10, 0, 0, 10])
+    wild_nbt_text(out, "minecraft:dimension_type")
+    wild_nbt_string(out, "type", "minecraft:dimension_type")
+    out.push(9)
+    wild_nbt_text(out, "value")
+    out.extend(&[10, 0, 0, 0, 1])
+    wild_nbt_string(out, "name", "test:skyroom")
+    out.push(3)
+    wild_nbt_text(out, "id")
+    out.extend(&[0, 0, 0, 2, 10])
+    wild_nbt_text(out, "element")
+    wild_skyroom(out, false)
+    out.extend(&[0, 0, 0, 10, 0, 0])
+    wild_skyroom(out, true)
+    wire.put_string(out, "test:world")
+    out.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 20, 12, 12, 0, 1, 0, 0])
+}
+
+#[test]
+fn wild_retained_dimensions_survive_prediction_and_chat_updates() {
+    let before = translate.retained_bytes()
+    var newer = translate.route(759)
+    var older = translate.route(758)
+    assert(translate.append_stage(&mut newer, 758))
+    assert(translate.append_stage(&mut older, 759))
+    var initial: [u8; >..] = []
+    wild_classic_dimension(&mut initial)
+    var login: [u8; >..<] = []
+    translate.single(&mut newer, &initial, true, translate.PLAY, &mut login).unwrap()
+    assert(str.contains(&login[login.len() - 48..login.len()], "test:skyroom"))
+    assert(str.contains(&login, "monster_spawn_block_light_limit"))
+    for i in 0..login.len() - 14 {
+        if wire.equal(&login[i..i + 14], "chat.type.text") {
+            login[i + 10] = b'e'
+            login[i + 11] = b'c'
+            login[i + 12] = b'h'
+            login[i + 13] = b'o'
+            break
+        }
+    }
+    var out: [u8; >..<] = []
+    translate.single(&mut older, &login, true, translate.PLAY, &mut out).unwrap()
+    assert(!str.contains(&out, "monster_spawn_block_light_limit"))
+    wild_route_one(&mut older, false, &[26, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1], &[28, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0])
+    var msg: [u8; >..] = [48]
+    wire.put_string(&mut msg, "\"Hello!\"")
+    for _i in 0..18 { msg.push(0) }
+    wire.put_string(&mut msg, "\"Alex\"")
+    for _i in 0..18 { msg.push(0) }
+    translate.single(&mut older, &msg, true, translate.PLAY, &mut out).unwrap()
+    assert(str.contains(&out, "chat.type.echo"))
+    var respawn: [u8; >..] = [59]
+    wire.put_string(&mut respawn, "test:skyroom")
+    wire.put_string(&mut respawn, "test:world")
+    respawn.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 255, 0, 0, 1, 0])
+    var legacy: [u8; >..] = [61, 10, 0, 0]
+    wild_skyroom(&mut legacy, false)
+    wire.put_string(&mut legacy, "test:world")
+    legacy.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 255, 0, 0, 1])
+    wild_route_one(&mut older, true, &respawn, &legacy)
+    wild_route_one(&mut newer, true, &legacy, &respawn)
+    newer.close()
+    older.close()
+    assert(translate.retained_bytes() == before)
+}

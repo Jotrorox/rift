@@ -1,0 +1,63 @@
+// Heads and mannequin metadata share the complete-or-partial profile
+// codec and, since 1.21.9, the same optional skin overrides.
+fn profile(r: &mut Reader) {
+    if r.source >= 773 {
+        let start = r.at
+        let complete = flag(r)
+        if complete {
+            let uuid = r.at
+            skip(r, 16)
+            let name = r.at
+            let _ = string(r, 16)
+            if r.bad { return }
+            if r.target < 773 {
+                flush_to(r, start)
+                r.out.push(1)
+                r.out.extend(&r.bytes[name..r.at])
+                r.out.push(1)
+                r.out.extend(&r.bytes[uuid..name])
+                r.mark = r.at
+            }
+        } else {
+            if r.target < 773 { replace(r, start, &[]) }
+            partial_profile(r)
+        }
+    } else {
+        let start = r.at
+        let has_name = flag(r)
+        let name = r.at
+        if has_name { let _ = string(r, 16) }
+        let end = r.at
+        let has_id = flag(r)
+        let uuid = r.at
+        if has_id { skip(r, 16) }
+        if r.bad { return }
+        if r.target >= 773 {
+            flush_to(r, start)
+            if has_name && has_id {
+                r.out.push(1)
+                r.out.extend(&r.bytes[uuid..r.at])
+                r.out.extend(&r.bytes[name..end])
+                r.mark = r.at
+            } else { r.out.push(0) }
+        }
+    }
+    for _i in 0..count(r, 16) {
+        let _ = string(r, 64)
+        let _ = string(r)
+        if flag(r) { let _ = string(r, 1024) }
+    }
+    if r.source >= 773 {
+        let skin = r.at
+        for _i in 0..3 {
+            if flag(r) { let _ = string(r) }
+        }
+        if flag(r) { let _ = flag(r) }
+        if r.target < 773 { replace(r, skin, &[]) }
+    } else if r.target >= 773 { replace(r, r.at, &[0, 0, 0, 0]) }
+}
+
+fn partial_profile(r: &mut Reader) {
+    if flag(r) { let _ = string(r, 16) }
+    if flag(r) { skip(r, 16) }
+}

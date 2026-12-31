@@ -18,6 +18,7 @@ import io.github.jotrorox.rift.permissions.Patch;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent;
 import io.github.jotrorox.rift.permissions.PermissionException;
 import io.github.jotrorox.rift.permissions.SubjectUpdatedEvent;
+import io.github.jotrorox.rift.permissions.SubjectRef;
 import io.github.jotrorox.rift.permissions.Tristate;
 import java.time.Clock;
 import java.time.Duration;
@@ -41,6 +42,37 @@ class InMemoryRiftPermissionsTest {
                 .track("ranks", "default", "vip", "mod")
                 .user(ALICE, user -> user.parent("vip").meta("homes", "3"))
                 .build();
+    }
+
+    @Test
+    void groupCallbacksReadTheUpdatedDirectoryAndCanUnsubscribe() {
+        var perms = ranks();
+        var weights = new ArrayList<Integer>();
+        var listener = perms.onGroups(() -> weights.add(perms.groups().stream()
+                .filter(g -> g.name().equals("vip")).findFirst().orElseThrow().weight()));
+        perms.apply(new Change.SetWeight("vip", 25)).join();
+        listener.close();
+        perms.apply(new Change.SetWeight("vip", 30)).join();
+        assertEquals(List.of(25), weights);
+    }
+
+    @Test
+    void previewReportsTheSameEffectsWithoutWritingOrFiringEvents() {
+        var perms = ranks();
+        long revision = perms.revision();
+        var changes = new ArrayList<PermissionChangeEvent>();
+        var watch = perms.events().subscribe(PermissionChangeEvent.class, changes::add);
+        var grant = Change.setNode(SubjectRef.user(ALICE), Node.permission("test.example", true));
+        var preview = perms.preview(null, grant).join();
+        assertEquals(revision, preview.revision());
+        assertEquals(revision, perms.revision());
+        assertEquals(1, preview.count());
+        assertTrue(changes.isEmpty());
+        assertEquals(Tristate.UNDEFINED, perms.check(ALICE, "test.example"));
+        perms.apply(grant).join();
+        assertEquals(preview.ops(), changes.getFirst().ops());
+        assertEquals(Tristate.TRUE, perms.check(ALICE, "test.example"));
+        watch.close();
     }
 
     @Test

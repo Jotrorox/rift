@@ -1,0 +1,164 @@
+// Outstanding policy requests do not consume subscription slots, Lua
+// reservations or peer interest updates. The player task is the sole
+// consumer. A fresh random address distinguishes even two consecutive
+// attempts by the same player, including after a proxy restart.
+use cluster
+use encoding.hex
+use exec.event
+use fmt
+use os.clock
+use os.sys
+use players
+use str
+
+const DECISION_PREFIX: &[u8] = "_INBOX.decision."
+const DECISION_RECEIVER: u64 = 0xffffffffffffffff
+const DECISION_LIMIT: usize = 8192
+pub const DECISION_HOOKS: [&[u8]; 4] = ["login", "initial_server", "before_transfer", "kick"]
+
+pub enum DecisionResult { Reply, Absent, Timeout, Busy, Invalid }
+
+struct Inbox {
+    task: u32, deadline: u64, nonce: [u8; 32], responder: [u8; ..NAME],
+    ready: bool, message: usize,
+}
+const UNUSED_INBOX: Inbox = Inbox { task: 0, deadline: 0, nonce: [0; 32], responder: [], ready: false, message: 0 }
+static var INBOXES: [Inbox; players.MAX] = [UNUSED_INBOX; players.MAX]
+struct DecisionStats {
+    active: usize, total: u64, absent: u64, timed_out: u64, busy: u64, invalid: u64,
+}
+static var DECISIONS: [DecisionStats; 4] = [DecisionStats { active: 0, total: 0, absent: 0, timed_out: 0, busy: 0, invalid: 0 }; 4]
+
+pub affine struct PendingDecision { slot: usize, hook: usize }
+
+pub fn close(request: PendingDecision) {
+    let PendingDecision { slot, hook } = request
+    let id = INBOXES[slot].message
+    if id != 0 { release(id) }
+    INBOXES[slot] = UNUSED_INBOX
+    DECISIONS[hook].active -= 1
+}
+
+fn reply_address(slot: usize) -> [u8; ..SUBJECT] {
+    var address: [u8; ..SUBJECT] = []
+    address.extend(DECISION_PREFIX)
+    // Peer names may themselves contain dots. Hex keeps the entire name
+    // inside one subject token. "_" denotes a standalone proxy.
+    let peer = cluster.local_name()
+    if peer.len() == 0 { address.push(b'_') } else {
+        var encoded: [u8; 128] = [0; 128]
+        let n = hex.encode(peer, &mut encoded).unwrap()
+        address.extend(&encoded[0..n])
+    }
+    address.push(b'.')
+    let number = fmt.text(n = 20, "{}", slot)
+    address.extend(number.bytes())
+    address.push(b'.')
+    var seed: [u8; 16] = [0; 16]
+    sys.random(&mut seed)
+    let _ = hex.encode(&seed, &mut INBOXES[slot].nonce)
+    address.extend(&INBOXES[slot].nonce)
+    address
+}
+
+// Peer delivery uses a reserved address within this private namespace.
+// A peer never forwards a forwarded reply. Both the mTLS peer link and
+// the authenticated publisher identity survive the hop.
+fn decision_response(address: &[u8], payload: &[u8], principal: &[u8], allow_forward: bool) -> bool {
+    let rest = &address[DECISION_PREFIX.len()..address.len()]
+    let (encoded, key) = match str.split_once(rest, b'.') { Some(v) => v, None => return false }
+    let (index, nonce) = match str.split_once(key, b'.') { Some(v) => v, None => return false }
+    let slot = str.parse_u32(index).unwrap_or(players.MAX as u32) as usize
+    if slot >= players.MAX || nonce.len() != 32 { return false }
+    var name: [u8; NAME] = [0; NAME]
+    let n = if str.eq(encoded, "_") { 0 } else {
+        match hex.decode(encoded, &mut name) { Ok(size) => size, Err(_) => return false }
+    }
+    let target = &name[0..n]
+    if !str.eq(cluster.local_name(), target) {
+        if !allow_forward || n == 0 { return false }
+        for i in 0..PEERS {
+            if !REMOTE[i].online || !str.eq(cluster.peer_name(i), target) { continue }
+            // Oversized verdicts must fail closed even when on_timeout
+            // allows access. An empty body is always an invalid verdict.
+            let end = if payload.len() <= DECISION_LIMIT { payload.len() } else { 0 }
+            let id = store(address, "", principal, &payload[0..end])
+            if id == 0 { DROPPED += 1; return false }
+            let sent = forward(i, DECISION_RECEIVER, id)
+            release(id)
+            return sent
+        }
+        return false
+    }
+    let pending = &mut INBOXES[slot]
+    if pending.task == 0 || pending.ready || !str.eq(nonce, &pending.nonce) ||
+        (pending.responder.len() > 0 && !str.eq(&pending.responder, principal)) ||
+        clock.monotonic_us() >= pending.deadline { return false }
+    if payload.len() > 0 && payload.len() <= DECISION_LIMIT {
+        pending.message = store(address, "", principal, payload)
+    }
+    pending.ready = true
+    event.wake_set(pending.task)
+    true
+}
+
+pub struct DecisionRequest {
+    pub slot: usize, pub hook: usize, pub timeout_ms: usize, pub max_in_flight: usize,
+    pub subject: &[u8], pub responder: &[u8], pub payload: &[u8],
+}
+
+pub fn begin_decision(request: &DecisionRequest) -> Result<PendingDecision, DecisionResult> {
+    let hook = request.hook
+    let slot = request.slot
+    if hook >= DECISIONS.len() || slot >= players.MAX { return Err(DecisionResult.Invalid) }
+    DECISIONS[hook].total += 1
+    if request.payload.len() > LIVE.payload { return Err(DecisionResult.Invalid) }
+    if DECISIONS[hook].active >= request.max_in_flight || INBOXES[slot].task != 0 {
+        DECISIONS[hook].busy += 1
+        return Err(DecisionResult.Busy)
+    }
+    DECISIONS[hook].active += 1
+    let guard = PendingDecision { slot: slot, hook: hook }
+    INBOXES[slot].task = event.me()
+    INBOXES[slot].deadline = clock.monotonic_us() + request.timeout_ms as u64 * 1000
+    INBOXES[slot].responder.extend(request.responder)
+    let address = reply_address(slot)
+    match publish_as(request.subject, request.payload, &address, "") {
+        None => { close(guard); DECISIONS[hook].busy += 1; Err(DecisionResult.Busy) }
+        Some(0) => { close(guard); DECISIONS[hook].absent += 1; Err(DecisionResult.Absent) }
+        Some(_) => Ok(guard),
+    }
+}
+
+pub async fn wait_decision(guard: &PendingDecision) -> DecisionResult {
+    let slot = guard.slot
+    let until = INBOXES[slot].deadline
+    while !INBOXES[slot].ready {
+        let now = clock.monotonic_us()
+        if now >= until {
+            DECISIONS[guard.hook].timed_out += 1
+            return DecisionResult.Timeout
+        }
+        event.schedule(event.now() +% (until - now) as u32)
+        await event.pending()
+    }
+    if INBOXES[slot].message == 0 { DecisionResult.Invalid } else { DecisionResult.Reply }
+}
+
+pub fn decision_payload(guard: &PendingDecision, out: &mut [u8; >..]) {
+    append_payload(INBOXES[guard.slot].message, out)
+}
+
+pub fn invalid_decision(hook: usize) { DECISIONS[hook].invalid += 1 }
+
+fn decision_metrics(out: &mut [u8; >..]) {
+    for i, hook in &DECISION_HOOKS {
+        let d = &DECISIONS[i]
+        fmt.push(out, "rift_decision_requests_total{{hook=\"{}\"}} {}\n", hook, d.total)
+        fmt.push(out, "rift_decision_in_flight{{hook=\"{}\"}} {}\n", hook, d.active)
+        fmt.push(out, "rift_decision_no_responders_total{{hook=\"{}\"}} {}\n", hook, d.absent)
+        fmt.push(out, "rift_decision_timeouts_total{{hook=\"{}\"}} {}\n", hook, d.timed_out)
+        fmt.push(out, "rift_decision_overloads_total{{hook=\"{}\"}} {}\n", hook, d.busy)
+        fmt.push(out, "rift_decision_invalid_total{{hook=\"{}\"}} {}\n", hook, d.invalid)
+    }
+}

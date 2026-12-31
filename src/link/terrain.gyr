@@ -1,0 +1,47 @@
+// Nearby players often receive identical compressed columns in the same
+// tick. Share only the result of inflation. Every session still gets a
+// private buffer and applies its own protocol and world state.
+use mem
+use str
+use wire
+
+const COLUMNS: usize = 64
+const PACKED: usize = 32768
+const PLAIN: usize = 131072
+struct Column {
+    encoded: [u8; ..PACKED],
+    decoded: [u8; ..PLAIN],
+}
+static var TERRAIN: [Column; COLUMNS] = [Column { encoded: [], decoded: [] }; COLUMNS]
+static var NEXT_COLUMN: usize = 0
+pub static var COLUMN_COUNT: usize = 0
+pub static var COLUMN_HITS: u64 = 0
+
+pub fn clear_terrain() {
+    COLUMN_COUNT = 0
+    NEXT_COLUMN = 0
+}
+
+fn cached_column(data: &[u8], size: usize, id: u8, out: &mut mem.Buffer<u8>) -> Result<bool, Fault> {
+    for i in 0..COLUMN_COUNT {
+        let entry = &TERRAIN[i]
+        // Check the entire zlib stream, including its checksum. A match
+        // on length, coordinates or an abbreviated key would be unsafe.
+        if entry.decoded.len() == size && entry.decoded[0] == id && str.eq(&entry.encoded, data) {
+            if !wire.append(out, &entry.decoded) { return Err(Fault.Invalid) }
+            COLUMN_HITS += 1
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn save_column(data: &[u8], packet: &[u8]) {
+    let entry = &mut TERRAIN[NEXT_COLUMN]
+    entry.encoded.clear()
+    entry.encoded.extend(data)
+    entry.decoded.clear()
+    entry.decoded.extend(packet)
+    NEXT_COLUMN = (NEXT_COLUMN + 1) % COLUMNS
+    COLUMN_COUNT = (COLUMN_COUNT + 1).min(COLUMNS)
+}

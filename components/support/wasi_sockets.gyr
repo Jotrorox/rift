@@ -1,0 +1,325 @@
+// Opt-in WASI sockets. Native descriptor numbers never cross the ABI.
+// The runner hosts one instance and dies with it. Its parent enforces the
+// original hook or job deadline even while DNS or blocking I/O is pending.
+use hal.host
+use os.clock
+use os.socket
+use os.sys
+use str
+use wasm
+
+const EMPTY_ADDR: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
+static var HOST_SOCKETS: [i32; MAX_NODES] = [-1; MAX_NODES]
+static var HOST_PEERS: [socket.SocketAddr; MAX_NODES] = [EMPTY_ADDR; MAX_NODES]
+static var RESOLVING: [bool; MAX_FDS] = [false; MAX_FDS]
+static var ADDRESSES: [[socket.IpAddr; 16]; MAX_FDS] = [[socket.IpAddr.V4([0; 4]); 16]; MAX_FDS]
+
+fn host_dns(c: &mut Context, p: &mut Preview, m: &mut [u8], op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    if str.eq(op, "resolve-addresses") {
+        _ = p2_handle(p, a[0], P2_NET)?
+        var name: [u8; >..] = []
+        lift_text(c, p, m, a[1], a[2], &mut name)?
+        var slot: usize = 0
+        while slot < MAX_FDS && RESOLVING[slot] { slot += 1 }
+        if slot == MAX_FDS { return p2_fail(m, a[3], 4, 10) }
+        let length = name.len()
+        let bracketed = length > 2 && name[0] == b'[' && name[length - 1] == b']'
+        let hostname = if bracketed { &name[1..length - 1] } else { &name[0..length] }
+        let count = socket.resolve(hostname, &mut ADDRESSES[slot]).unwrap_or(0)
+        if count == 0 { return p2_fail(m, a[3], 4, 18) }
+        let value = p2_resource(p, P2_RESOLVE, count, 0)?
+        RESOLVING[slot] = true
+        p.handles[value.bits as usize - 1].extra = slot + 1
+        return p2_return_handle(m, a[3], value)
+    }
+    let i = p2_handle(p, a[0], P2_RESOLVE)?
+    let h = p.handles[i]
+    p2_ok(m, a[1], 22)?
+    if h.extra == 0 || h.pos >= h.fd as u64 { return Ok(wasm.UNIT) }
+    m[a[1] + 2] = 1
+    match ADDRESSES[h.extra - 1][h.pos as usize] {
+        socket.IpAddr.V4(bytes) => copy(m, a[1] + 6, &bytes),
+        socket.IpAddr.V6(bytes) => {
+            m[a[1] + 4] = 1
+            for j in 0..8 {
+                m[a[1] + 6 + j * 2] = bytes[j * 2 + 1]
+                m[a[1] + 7 + j * 2] = bytes[j * 2]
+            }
+        }
+    }
+    p.handles[i].pos += 1
+    Ok(wasm.UNIT)
+}
+
+fn host_drop_socket(h: P2Handle) {
+    if h.kind == P2_RESOLVE && h.extra != 0 { RESOLVING[h.extra - 1] = false }
+    if h.kind != P2_TCP && h.kind != P2_UDP { return }
+    let raw = HOST_SOCKETS[h.extra]
+    HOST_SOCKETS[h.extra] = -1
+    if raw != -1 { let _ = sys.close(host.fd_from_raw(raw)) }
+}
+
+fn host_address(a: &[usize; 16], family: usize) -> Option<socket.SocketAddr> {
+    if a[2] != family || a[3] > 65535 { return None }
+    let port = a[3] as u16
+    if family == 0 {
+        var bytes: [u8; 4] = [0; 4]
+        for j in 0..4 {
+            if a[j + 4] > 255 { return None }
+            bytes[j] = a[j + 4] as u8
+        }
+        return Some(socket.SocketAddr { ip: socket.IpAddr.V4(bytes), port: port })
+    }
+    var bytes: [u8; 16] = [0; 16]
+    for j in 0..8 {
+        if a[j + 5] > 65535 { return None }
+        bytes[j * 2] = (a[j + 5] >> 8) as u8
+        bytes[j * 2 + 1] = a[j + 5] as u8
+    }
+    Some(socket.SocketAddr { ip: socket.IpAddr.V6(bytes), port: port })
+}
+
+fn host_write_address(m: &mut [u8], at: usize, addr: socket.SocketAddr) {
+    zero(m, at, 32)
+    put(m, at + 4, 2, addr.port as usize)
+    match addr.ip {
+        socket.IpAddr.V4(bytes) => copy(m, at + 6, &bytes),
+        socket.IpAddr.V6(bytes) => {
+            m[at] = 1
+            for j in 0..8 {
+                m[at + 12 + j * 2] = bytes[j * 2 + 1]
+                m[at + 13 + j * 2] = bytes[j * 2]
+            }
+        }
+    }
+}
+
+fn host_start(c: &mut Context, p: &Preview, m: &mut [u8], i: usize, a: &[usize; 16], bind: bool) -> Result<wasm.Value, wasm.Error> {
+    _ = p2_handle(p, a[1], P2_NET)?
+    let id = p.handles[i].extra
+    let s = c.sockets[id]
+    let dst = a[14]
+    p2_ok(m, dst, 2)?
+    if s.state != SOCK_UNBOUND && (bind || s.state != BOUND) { return p2_fail(m, dst, 1, 9) }
+    let target = match host_address(a, s.family) { Some(addr) => addr, None => return p2_fail(m, dst, 1, 3) }
+    if !bind && target.port == 0 { return p2_fail(m, dst, 1, 3) }
+    var bytes: [u8; 28] = [0; 28]
+    let len = socket.encode(target, &mut bytes)
+    if s.family == 1 { put(&mut bytes, 24, 4, a[13]) }
+    if HOST_SOCKETS[id] == -1 {
+        let created = if s.kind == P2_TCP { sys.tcp_socket(s.family == 1) } else { sys.udp_socket(s.family == 1) }
+        let fd = match created { Ok(f) => f, Err(_) => return p2_fail(m, dst, 1, 10) }
+        HOST_SOCKETS[id] = host.fd_into_raw(fd)
+    }
+    let fd = host.fd_from_raw(HOST_SOCKETS[id])
+    let status = if bind { sys.bind(&fd, &bytes[0..len]) } else { sys.connect(&fd, &bytes[0..len]) }
+    let _ = host.fd_into_raw(fd)
+    if let Err(e) = status {
+        if bind || (e.code != sys.EINPROGRESS && e.code != sys.EAGAIN) {
+            return p2_fail(m, dst, 1, if bind { 12 } else { 14 })
+        }
+    }
+    c.sockets[id].state = if bind { BINDING } else { CONNECTING }
+    if !bind { c.sockets[id].remote = a[3] }
+    Ok(wasm.UNIT)
+}
+
+fn host_tcp_pair(c: &mut Context, p: &mut Preview, m: &mut [u8], i: usize, dst: usize, accept: bool) -> Result<wasm.Value, wasm.Error> {
+    let id = p.handles[i].extra
+    let s = c.sockets[id]
+    p2_ok(m, dst, if accept { 16 } else { 12 })?
+    if s.state != (if accept { ACCEPTING } else { CONNECTING }) { return p2_fail(m, dst, 4, 9) }
+    let fd = match free_fd(c) { Ok(fd) => fd, Err(_) => return p2_fail(m, dst, 4, 10) }
+    let raw = HOST_SOCKETS[id]
+    if raw == -1 { return p2_fail(m, dst, 4, 9) }
+    var payload = dst + 4
+    var index = i
+    var stream = raw
+    if accept {
+        let listener = host.fd_from_raw(raw)
+        let accepted = sys.accept(&listener)
+        let _ = host.fd_into_raw(listener)
+        let client = match accepted { Ok(f) => f, Err(e) => return p2_fail(m, dst, 4, if e.code == sys.EAGAIN { 8 } else { 0 }) }
+        let child = match new_socket(c, p, P2_TCP, s.family) {
+            Ok(h) => h,
+            Err(e) => { let _ = sys.close(client); return Err(e) }
+        }
+        stream = host.fd_into_raw(client)
+        index = child.bits as usize - 1
+        put(m, payload, 4, child.bits as usize)
+        payload += 4
+    } else {
+        if !host_ready(raw, true) { return p2_fail(m, dst, 4, 8) }
+        let connected = host.fd_from_raw(raw)
+        let error = sys.socket_error(&connected)
+        let _ = host.fd_into_raw(connected)
+        if error != 0 {
+            host_drop_socket(p.handles[i])
+            c.sockets[id].state = SOCK_UNBOUND
+            return p2_fail(m, dst, 4, 14)
+        }
+        HOST_SOCKETS[id] = -1
+    }
+    if !host_allocate(c, fd, SOCKET, STREAM_RIGHTS, 0) {
+        let _ = sys.close(host.fd_from_raw(stream))
+        return p2_fail(m, dst, 4, 10)
+    }
+    HOST_FDS[fd] = HostHandle { raw: stream, kind: SOCKET, ..NO_HOST }
+    p.handles[index].fd = fd
+    c.sockets[p.handles[index].extra].state = CONNECTED
+    let rx = p2_resource(p, P2_INPUT, fd, 0)?
+    let tx = p2_resource(p, P2_OUTPUT, fd, 0)?
+    p.handles[rx.bits as usize - 1].flags = 3
+    p.handles[tx.bits as usize - 1].flags = 3
+    put(m, payload, 4, rx.bits as usize)
+    put(m, payload + 4, 4, tx.bits as usize)
+    Ok(wasm.UNIT)
+}
+
+fn host_socket(c: &mut Context, p: &mut Preview, m: &mut [u8], i: usize, op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    let h = p.handles[i]
+    let id = h.extra
+    let s = c.sockets[id]
+    let dst = a[1]
+    if str.eq(op, "start-bind") || str.eq(op, "start-connect") {
+        return host_start(c, p, m, i, a, str.eq(op, "start-bind"))
+    }
+    if str.eq(op, "finish-connect") || str.eq(op, "accept") {
+        return host_tcp_pair(c, p, m, i, dst, str.eq(op, "accept"))
+    }
+    let raw = if h.fd < MAX_FDS { HOST_FDS[h.fd].raw } else { HOST_SOCKETS[id] }
+    if str.eq(op, "start-listen") || str.eq(op, "finish-listen") || str.eq(op, "finish-bind") {
+        let start = if str.eq(op, "finish-bind") { BINDING } else if str.eq(op, "start-listen") { BOUND } else { LISTENING }
+        if s.state != start || raw == -1 { return p2_fail(m, dst, 1, 9) }
+        if start == BOUND {
+            let fd = host.fd_from_raw(raw)
+            let result = sys.listen(&fd, s.backlog as i32)
+            let _ = host.fd_into_raw(fd)
+            if result.is_err() { return p2_fail(m, dst, 1, 12) }
+        }
+        c.sockets[id].state = start + 1
+        p2_ok(m, dst, 2)?
+        return Ok(wasm.UNIT)
+    }
+    if str.eq(op, "local-address") || str.eq(op, "remote-address") {
+        let remote = str.eq(op, "remote-address")
+        if s.state < BOUND || raw == -1 { return p2_fail(m, dst, 4, 9) }
+        p2_ok(m, dst, 36)?
+        if s.kind == P2_UDP && remote {
+            if s.remote == 0 { return p2_fail(m, dst, 4, 9) }
+            host_write_address(m, dst + 4, HOST_PEERS[id])
+        } else {
+            var bytes: [u8; 28] = [0; 28]
+            let fd = host.fd_from_raw(raw)
+            let result = if remote { sys.peer_addr(&fd, &mut bytes) } else { sys.local_addr(&fd, &mut bytes) }
+            let _ = host.fd_into_raw(fd)
+            if result.is_err() { return p2_fail(m, dst, 4, 9) }
+            host_write_address(m, dst + 4, socket.decode(&bytes))
+        }
+        return Ok(wasm.UNIT)
+    }
+    if str.eq(op, "stream") {
+        if raw == -1 { return p2_fail(m, a[14], 4, 9) }
+        return udp_stream(c, p, m, id, a)
+    }
+    if str.eq(op, "shutdown") {
+        if s.state != CONNECTED || h.fd >= MAX_FDS || raw == -1 { return p2_fail(m, a[2], 1, 9) }
+        if a[1] > 2 { return Err(wasm.Error.Host) }
+        c.nodes[c.fds[h.fd].ino].shutdown |= (a[1] + 1) as u8
+        if a[1] != 0 {
+            let fd = host.fd_from_raw(raw)
+            let _ = sys.shutdown_write(&fd)
+            let _ = host.fd_into_raw(fd)
+        }
+        p2_ok(m, a[2], 2)?
+        return Ok(wasm.UNIT)
+    }
+    socket_option(c, m, id, op, a)
+}
+
+fn host_datagram_address(m: &[u8], at: usize, family: usize) -> Option<socket.SocketAddr> {
+    var a: [usize; 16] = [0; 16]
+    a[2] = m[at] as usize
+    a[3] = get(m, at + 4, 2)
+    if family == 0 { for j in 0..4 { a[4 + j] = m[at + 6 + j] as usize } } else { for j in 0..8 { a[5 + j] = get(m, at + 12 + 2 * j, 2) } }
+    host_address(&a, family)
+}
+
+fn same_endpoint(a: socket.SocketAddr, b: socket.SocketAddr) -> bool {
+    var first: [u8; 28] = [0; 28]
+    var second: [u8; 28] = [0; 28]
+    let _ = socket.encode(a, &mut first)
+    let _ = socket.encode(b, &mut second)
+    str.eq(&first, &second)
+}
+
+fn host_datagram(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, i: usize, op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    let id = p.handles[i].extra
+    let s = c.sockets[id]
+    let m = p2_mem(p, vm)
+    let raw = HOST_SOCKETS[id]
+    if raw == -1 { return Err(wasm.Error.Host) }
+    if str.eq(op, "check-send") {
+        p2_ok(m, a[1], 16)?
+        p.handles[i].pos = if host_ready(raw, true) { 64 } else { 0 }
+        put(m, a[1] + 8, 8, p.handles[i].pos as usize)
+        return Ok(wasm.UNIT)
+    }
+    if str.eq(op, "send") {
+        if a[2] > p.handles[i].pos as usize { return Err(wasm.Error.Host) }
+        p.handles[i].pos = 0
+        p2_check(m, a[1], 44 * a[2])?
+        var sent: usize = 0
+        for j in 0..a[2] {
+            let at = a[1] + j * 44
+            let src = get(m, at, 4)
+            let len = get(m, at + 4, 4)
+            p2_check(m, src, len)?
+            if len > 65507 { return p2_fail(m, a[3], 8, 17) }
+            var dest = HOST_PEERS[id]
+            if m[at + 8] == 1 {
+                dest = match host_datagram_address(m, at + 12, s.family) { Some(v) => v, None => return p2_fail(m, a[3], 8, 3) }
+                if s.remote != 0 && !same_endpoint(dest, HOST_PEERS[id]) { return p2_fail(m, a[3], 8, 3) }
+            } else if m[at + 8] != 0 { return Err(wasm.Error.Host) }
+            if dest.port == 0 { return p2_fail(m, a[3], 8, 3) }
+            var sa: [u8; 28] = [0; 28]
+            let size = socket.encode(dest, &mut sa)
+            p2_spend(c, len)?
+            let fd = host.fd_from_raw(raw)
+            let result = sys.send_to(&fd, &m[src..src + len], &sa[0..size])
+            let _ = host.fd_into_raw(fd)
+            if let Err(e) = result {
+                if sent != 0 || e.code == sys.EAGAIN { break }
+                return p2_fail(m, a[3], 8, 0)
+            }
+            sent += 1
+        }
+        p2_ok(m, a[3], 16)?
+        put(m, a[3] + 8, 8, sent)
+        return Ok(wasm.UNIT)
+    }
+    var payload: [u8; 65536] = [0; 65536]
+    var peer: [u8; 28] = [0; 28]
+    p2_ok(m, a[2], 12)?
+    if a[1] == 0 { return Ok(wasm.UNIT) }
+    let fd = host.fd_from_raw(raw)
+    let next = sys.recv_from(&fd, &mut payload, &mut peer)
+    let _ = host.fd_into_raw(fd)
+    let size = match next {
+        Ok(n) => n,
+        Err(e) => if e.code == sys.EAGAIN { return Ok(wasm.UNIT) } else { return p2_fail(m, a[2], 4, 0) },
+    }
+    let addr = socket.decode(&peer)
+    if s.remote != 0 && !same_endpoint(addr, HOST_PEERS[id]) { return Ok(wasm.UNIT) }
+    p2_spend(c, size)?
+    let record = p2_alloc(p, vm, 4, 40)?
+    let ptr = p2_alloc(p, vm, 1, size)?
+    let mem = p2_mem(p, vm)
+    copy(mem, ptr, &payload[0..size])
+    put(mem, record, 4, ptr)
+    put(mem, record + 4, 4, size)
+    host_write_address(mem, record + 8, addr)
+    put(mem, a[2] + 4, 4, record)
+    put(mem, a[2] + 8, 4, 1)
+    Ok(wasm.UNIT)
+}

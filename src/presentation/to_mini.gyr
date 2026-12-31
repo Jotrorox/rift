@@ -1,0 +1,204 @@
+// Serialize the normalized component tree. Keep only the effective style
+// of the previous text run open. Deeply nested JSON and long gradients can
+// then use at most ten simultaneous tags, below the parser's depth limit.
+use encoding.json
+use str
+
+static MINI_FIELDS: [&[u8]; 4] = ["font", "insertion", "click_event", "hover_event"]
+static MINI_TAGS: [&[u8]; 4] = ["font", "insert", "click", "hover"]
+const MINI_LIMIT: usize = 32767
+
+struct MiniStyle {
+    deco: Decor,
+    attrs: [json.Value; 4],
+}
+
+// Action names must be fixed strings. An unknown JSON field can never
+// become part of a Mini tag or smuggle an additional action into one.
+fn mini_click_action(v: json.Value) -> &[u8] {
+    let name = v.get("action")
+    if name.eq("open_url") { return "open_url" }
+    if name.eq("run_command") { return "run_command" }
+    if name.eq("suggest_command") { return "suggest_command" }
+    if name.eq("copy_to_clipboard") { return "copy_to_clipboard" }
+    ""
+}
+
+fn mini_click_value(v: json.Value, action: &[u8]) -> json.Value {
+    if equal(action, "open_url") { return v.get("url") }
+    if equal(action, "copy_to_clipboard") { return v.get("value") }
+    v.get("command")
+}
+
+fn mini_attribute(index: usize, v: json.Value) -> bool {
+    if index < 2 { return v.is_string() }
+    if index == 3 { return v.get("action").eq("show_text") && v.get("value").exists() }
+    let action = mini_click_action(v)
+    if action.len() == 0 { return false }
+    let target = match mini_click_value(v, action).text(&mut ESCAPES) { Some(s) => s, None => return false }
+    click_target(action, target)
+}
+
+fn mini_style(v: json.Value, parent: MiniStyle) -> MiniStyle {
+    if !v.is_object() { return parent }
+    var s = parent
+    if let Some(name) = v.get("color").text(&mut ESCAPES) { s.deco.rgb = color(name).unwrap_or(AUTO) }
+    for i in 0..5 {
+        if let Some(on) = v.get(DECOR[i]).as_bool() {
+            let bit: u8 = 1 << i
+            s.deco.yes = (s.deco.yes & ~bit) | (if on { bit } else { 0 })
+            s.deco.no = (s.deco.no & ~bit) | (if on { 0 } else { bit })
+        }
+    }
+    for i in 0..4 {
+        let attr = v.get(MINI_FIELDS[i])
+        if !attr.exists() { continue }
+        // An unsupported child action must clear any inherited click.
+        s.attrs[i] = if mini_attribute(i, attr) { attr } else { v.at(0) }
+    }
+    s
+}
+
+fn mini_content(v: json.Value) -> json.Value {
+    if !v.is_object() { return v }
+    if v.has("text") { return v.get("text") }
+    if v.has("fallback") { return v.get("fallback") }
+    if v.has("translate") { return v.get("translate") }
+    if v.has("keybind") { return v.get("keybind") }
+    if v.has("selector") { return v.get("selector") }
+    v.get("score").get("value")
+}
+
+// Tag arguments use single quotes. The Mini parser treats '<' and '>'
+// as literal inside them and consumes exactly these two escape forms.
+fn mini_argument(out: &mut [u8; >..], s: &[u8]) {
+    for c in s {
+        if c == 39 || c == 92 { out.push(92) }
+        out.push(c)
+    }
+}
+
+fn mini_literal(out: &mut [u8; >..], v: json.Value, quoted: bool) -> bool {
+    let text = if v.is_number() || v.is_bool() { v.raw() } else {
+        match v.text(&mut ESCAPES) { Some(s) => s, None => return false }
+    }
+    if quoted { mini_argument(out, text) } else { escape_arg(out, text) }
+    true
+}
+
+// show_text in Rift's Mini dialect is a plain tooltip. Flatten it directly
+// inside the quoted argument without allocating another component buffer.
+#[recursive(max_depth = 40)]
+fn mini_tooltip(out: &mut [u8; >..], v: json.Value, start: usize, depth: usize) -> bool {
+    if depth >= 32 { return false }
+    let text = mini_content(v)
+    if text.is_string() || text.is_number() || text.is_bool() {
+        if !mini_literal(out, text, true) || out.len() - start > 4096 { return false }
+    }
+    let nested = if v.is_array() { v } else { v.get("extra") }
+    var it = nested.iter()
+    while let Some(child) = it.next() {
+        if !mini_tooltip(out, child, start, depth + 1) { return false }
+    }
+    true
+}
+
+fn mini_attr_tag(out: &mut [u8; >..], v: json.Value, index: usize, close: bool) -> bool {
+    if !v.exists() { return true }
+    out.push(b'<')
+    let start = out.len()
+    if close { out.push(b'/') }
+    out.extend(MINI_TAGS[index])
+    if !close {
+        out.push(b':')
+        var arg = v
+        if index == 2 {
+            let action = mini_click_action(v)
+            out.extend(action)
+            out.push(b':')
+            arg = mini_click_value(v, action)
+        } else if index == 3 { out.extend("show_text:") }
+        out.push(39)
+        if index == 3 {
+            if !mini_tooltip(out, v.get("value"), start, 0) { return false }
+        } else if !mini_literal(out, arg, true) { return false }
+        out.push(39)
+    }
+    if out.len() - start > 4096 { return false }
+    out.push(b'>')
+    true
+}
+
+// A stable ordering lets adjacent runs share a common prefix of tags.
+fn mini_layer(out: &mut [u8; >..], s: &MiniStyle, index: usize, close: bool) -> bool {
+    if index >= 6 { return mini_attr_tag(out, s.attrs[index - 6], index - 6, close) }
+    let d = s.deco
+    if index == 0 {
+        if d.rgb == AUTO { return true }
+        out.push(b'<')
+        if close { out.push(b'/') }
+        let named = nearest(d.rgb)
+        if RGB[named] == d.rgb { out.extend(COLORS[named]) } else {
+            out.push(b'#')
+            str.push_hex(out, d.rgb, 6)
+        }
+    } else {
+        let bit: u8 = 1 << (index - 1)
+        if (d.yes | d.no) & bit == 0 { return true }
+        out.push(b'<')
+        if close { out.push(b'/') } else if d.no & bit != 0 { out.push(b'!') }
+        out.extend(DECOR[index - 1])
+    }
+    out.push(b'>')
+    true
+}
+
+fn mini_common(a: &MiniStyle, b: &MiniStyle) -> usize {
+    if a.deco.rgb != b.deco.rgb { return 0 }
+    let changed = (a.deco.yes ^ b.deco.yes) | (a.deco.no ^ b.deco.no)
+    for i in 0..5 { if changed & (1 << i) != 0 { return i + 1 } }
+    for i in 0..4 { if !equal(a.attrs[i].raw(), b.attrs[i].raw()) { return i + 6 } }
+    10
+}
+
+fn mini_transition(out: &mut [u8; >..], prev: &mut MiniStyle, style: MiniStyle) -> bool {
+    let common = mini_common(prev, &style)
+    var i: usize = 10
+    while i > common {
+        i -= 1
+        if !mini_layer(out, prev, i, true) { return false }
+    }
+    for k in common..10 { if !mini_layer(out, &style, k, false) { return false } }
+    prev.deco = style.deco
+    prev.attrs = style.attrs
+    true
+}
+
+#[recursive(max_depth = 40)]
+fn mini_tree(out: &mut [u8; >..], v: json.Value, parent: MiniStyle, prev: &mut MiniStyle, start: usize, depth: usize) -> bool {
+    if depth >= 32 { return false }
+    var style = mini_style(v, parent)
+    let text = mini_content(v)
+    if text.is_string() && text.text_len() > 0 || text.is_number() || text.is_bool() {
+        if !mini_transition(out, prev, style) || !mini_literal(out, text, false) || out.len() - start > MINI_LIMIT { return false }
+    }
+    let array = v.is_array()
+    let nested = if array { v } else { v.get("extra") }
+    var it = nested.iter()
+    var first = array
+    while let Some(child) = it.next() {
+        if !mini_tree(out, child, style, prev, start, depth + 1) { return false }
+        // A vanilla component array treats siblings as extra children of
+        // the first component. An explicit extra array has its own parent.
+        if first { style = mini_style(child, style); first = false }
+    }
+    true
+}
+
+fn to_mini(out: &mut [u8; >..], root: json.Value) -> bool {
+    let start = out.len()
+    let empty = MiniStyle { deco: UNSET, attrs: [root.at(root.len()); 4] }
+    var prev = empty
+    mini_tree(out, root, empty, &mut prev, start, 0) &&
+        mini_transition(out, &mut prev, empty) && out.len() - start <= MINI_LIMIT
+}

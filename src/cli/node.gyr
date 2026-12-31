@@ -1,0 +1,258 @@
+// The same binary can run a standalone game host. Keep its configuration
+// and launch mode unambiguous even in a directory containing rift.lua.
+use cluster
+use config
+use encoding.hex
+use fmt
+use managed
+use os
+use os.clock
+use os.env
+use os.file
+use os.socket
+use os.stdio
+use os.sys
+use proxyproto
+use quic
+use str
+use tls
+
+fn node_help() -> never {
+    stdio.out("Usage: rift node [--config FILE] [--watch]\n")
+    stdio.out("       rift node init NAME --address IP [--controller HOST:PORT] [--config FILE]\n")
+    stdio.out("Run a game host from node.lua, or print setup instructions without writing files.\n")
+    stdio.out("Setup reads the current controller's nodes settings from rift.lua by default.\n")
+    stdio.out("Supply --controller to set the address the agent dials for a new controller.\n")
+    stdio.out("  --controller-name NAME  Controller identity (proxy)\n")
+    stdio.out("  --listen HOST:PORT      Controller UDP bind address\n")
+    stdio.out("  --server-name NAME      TLS name if different from the controller address\n")
+    stdio.out("  --ca FILE               Signing CA to copy to the agent (ca.pem)\n")
+    stdio.out("  --certificate FILE      Controller certificate chain (controller.pem)\n")
+    stdio.out("  --private-key FILE      Controller key (controller.key)\n")
+    stdio.out("  --game NAME             First managed game (survival)\n")
+    stdio.out("  --port PORT             Game TCP port (25566)\n")
+    stdio.out("  --root DIR              Agent working directory (/var/lib/rift-node)\n")
+    stdio.out("  --user NAME             Agent account and group (rift)\n")
+    stdio.out("  --binary FILE           Agent binary (/usr/local/bin/rift)\n")
+    stdio.out("The output contains a secret. Keep it private. See docs/nodes.md.\n")
+    os.exit(0)
+}
+
+fn node_options(args: &mut Arguments) {
+    if env.count() > 2 && str.eq(&argument(2), "init") { node_setup(args); return }
+    args.path.clear()
+    args.path.extend("node.lua")
+    config.NODE_AGENT = true
+    var file_set = false
+    var i: usize = 2
+    while i < env.count() {
+        let arg = argument(i)
+        if str.eq(&arg, "--help") || str.eq(&arg, "-h") {
+            node_help()
+        } else if str.eq(&arg, "--watch") && !args.watch {
+            args.watch = true
+        } else if str.eq(&arg, "--config") && !file_set {
+            i += 1
+            args.path = filename(i)
+            file_set = true
+        } else { fail("unknown node option, see 'rift node --help'") }
+        i += 1
+    }
+}
+
+const NODE_OPTIONS: usize = 14
+static SETUP_KEYS: [&[u8]; NODE_OPTIONS] = [
+    "--address", "--controller", "--controller-name", "--listen", "--config", "--server-name", "--ca",
+    "--certificate", "--private-key", "--game", "--port", "--root", "--user", "--binary",
+]
+static var SETUP_VALUES: [[u8; ..1024]; NODE_OPTIONS] = [[]; NODE_OPTIONS]
+static var SETUP_NODE: [u8; ..64] = []
+
+fn setup_slot(key: &[u8], fallback: &[u8] = "") -> usize {
+    for j, k in SETUP_KEYS {
+        if !str.eq(key, k) { continue }
+        if SETUP_VALUES[j].len() == 0 {
+            if fallback.len() > 1024 { fail("configuration value too long for node setup") }
+            SETUP_VALUES[j].extend(fallback)
+        }
+        return j
+    }
+    fail("unknown node setup option")
+}
+
+fn node_setup(args: &mut Arguments) {
+    let name = argument(3)
+    if str.eq(&name, "--help") || str.eq(&name, "-h") { node_help() }
+    if !cluster.valid_node_name(&name) { fail("invalid node name") }
+    SETUP_NODE.extend(&name)
+    var i: usize = 4
+    while i < env.count() {
+        let key = argument(i)
+        if str.eq(&key, "--help") || str.eq(&key, "-h") { node_help() }
+        var found = false
+        for j, k in SETUP_KEYS {
+            if !str.eq(k, &key) { continue }
+            if SETUP_VALUES[j].len() > 0 { fail("duplicate node setup option") }
+            SETUP_VALUES[j] = filename(i + 1)
+            found = true
+            break
+        }
+        if !found { fail("unknown option, see 'rift node init --help'") }
+        i += 2
+    }
+    if SETUP_VALUES[setup_slot("--address")].len() == 0 { fail("node init requires --address IP") }
+    if SETUP_VALUES[setup_slot("--controller")].len() > 0 && SETUP_VALUES[setup_slot("--config")].len() == 0 { print_node_setup("proxy", "", "controller.pem", "controller.key") }
+    // Existing controllers go through the ordinary read-only checker,
+    // including the sandbox, local path resolution and credential checks.
+    cluster.setup_host(&name)
+    args.path = SETUP_VALUES[setup_slot("--config", "rift.lua")]
+    args.action = Action.Check
+}
+
+pub fn finish_node_setup() {
+    if SETUP_NODE.len() == 0 { return }
+    let (name, listen, cert, key) = cluster.node_settings()
+    if listen.len() == 0 { fail("configure nodes.listen first or pass --controller HOST:PORT") }
+    print_node_setup(name, listen, cert, key)
+}
+
+// These values are used literally in Lua strings, installation commands and
+// systemd directives. Reject metacharacters, path traversal and ambiguous
+// environment file syntax before printing anything, especially the token.
+fn setup_path(path: &[u8], absolute: bool) -> bool {
+    if path.len() == 0 || path.len() > 900 || absolute && path[0] != b'/' || path[path.len() - 1] == b'/' { return false }
+    if str.contains(path, "..") || str.contains(path, "//") || str.contains(path, "/./") || str.ends_with(path, "/.") { return false }
+    for c in path { if !str.is_alnum(c) && str.find("/-_.", c).is_none() { return false } }
+    true
+}
+
+fn setup_token(variable: &[u8], token: &mut [u8; 1025]) -> usize {
+    if let Some(n) = config.credential(variable, token) {
+        if n < 32 || n > 1024 { fail("existing node token must contain 32 to 1024 bytes") }
+        for b in &token[0..n] {
+            if !str.is_alnum(b) && str.find("_+./=-", b).is_none() {
+                fail("use an environment-file-safe node token for setup")
+            }
+        }
+        return n
+    }
+    var random: [u8; 32] = [0; 32]
+    if sys.try_random(&mut random).is_err() || hex.encode(&random, &mut token[0..64]).is_err() {
+        fail("cannot generate a random node token")
+    }
+    64
+}
+
+fn check_setup_tls(cert: &[u8], key: &[u8], ca: &[u8], server: &[u8]) {
+    let signed = file.is_file(ca)
+    if signed && !cluster.valid_node_ca(ca) { fail("expected a PEM signing CA") }
+    if !file.is_file(cert) && !file.is_file(key) {
+        fmt.eprintln("rift: create {} and {} for {} before starting the controller", cert, key, server)
+        return
+    }
+    if quic.check_identity(cert, key, cert).is_err() { fail("cannot load controller certificate and matching private key") }
+    var chain: [u8; 65536] = [0; 65536]
+    let end = tls.load_pem(cert, &mut chain).unwrap_or(0)
+    let der = match tls.der_read(&chain[0..end], 0) { Some(d) => d, None => fail("invalid controller certificate") }
+    let leaf = match tls.x509_parse(&chain[0..der.end]) { Some(c) => c, None => fail("invalid controller certificate") }
+    if !leaf.server || !tls.x509_names(&leaf, server) || !tls.x509_valid_at(&leaf, (clock.realtime_ns() / 1000000000) as i64) {
+        fail("controller certificate is not valid for the agent's TLS name or the current time")
+    }
+    if signed && der.end == end {
+        var roots: [u8; 65536] = [0; 65536]
+        let n = tls.load_pem(ca, &mut roots).unwrap_or(0)
+        if !tls.x509_anchored(&leaf, &roots[0..n]) { fail("controller certificate is not signed by this CA") }
+    }
+    fmt.eprintln("rift: controller certificate matches {}", server)
+}
+
+fn print_node_setup(default_name: &[u8], default_bind: &[u8], default_cert: &[u8], default_key: &[u8]) -> never {
+    let name = &SETUP_NODE
+    let game: &[u8] = &SETUP_VALUES[setup_slot("--game", "survival")]
+    let owner: &[u8] = &SETUP_VALUES[setup_slot("--controller-name", default_name)]
+    if !managed.valid_name(game) || !cluster.valid_node_name(owner) || str.eq(owner, name) { fail("invalid game or controller name") }
+    let controller: &[u8] = &SETUP_VALUES[setup_slot("--controller", default_bind)]
+    let (host, udp) = match cluster.node_endpoint(controller) {
+        Some(pair) => pair,
+        None => fail("pass --controller HOST:PORT with an address the agent can reach"),
+    }
+    let bind: &[u8] = &SETUP_VALUES[setup_slot("--listen", if default_bind.len() != 0 { default_bind } else { controller })]
+    let listen = match config.address(bind) { Some(addr) => addr, None => fail("invalid controller listen address") }
+    if listen.port == 0 || bind.len() > 255 { fail("invalid controller listen address") }
+    let server: &[u8] = &SETUP_VALUES[setup_slot("--server-name", host)]
+    if !cluster.node_server_name(server) { fail("invalid TLS server name") }
+    let port = str.parse_u32(&SETUP_VALUES[setup_slot("--port", "25566")]).unwrap_or(0)
+    if port < 1 || port > 65535 { fail("invalid game port") }
+    let address: &[u8] = &SETUP_VALUES[setup_slot("--address")]
+    let ip = match proxyproto.parse_ip(address) { Some(ip) => ip, None => fail("expected --address IP") }
+    let target = socket.SocketAddr { ip: ip, port: port as u16 }
+    if !config.loopback(ip) && !managed.private_game(target) { fail("game address must be loopback or private") }
+    if config.loopback(ip) && port == 25565 { fail("pick a different port for the game and proxy") }
+    let user: &[u8] = &SETUP_VALUES[setup_slot("--user", "rift")]
+    if !str.is_alpha(user[0]) || user.len() > 32 { fail("invalid account name") }
+    for c in user { if !str.is_alnum(c) && c != b'-' && c != b'_' { fail("invalid account name") } }
+    let binary: &[u8] = &SETUP_VALUES[setup_slot("--binary", "/usr/local/bin/rift")]
+    let root: &[u8] = &SETUP_VALUES[setup_slot("--root", "/var/lib/rift-node")]
+    let ca: &[u8] = &SETUP_VALUES[setup_slot("--ca", "ca.pem")]
+    let cert: &[u8] = &SETUP_VALUES[setup_slot("--certificate", default_cert)]
+    let key: &[u8] = &SETUP_VALUES[setup_slot("--private-key", default_key)]
+    if !setup_path(binary, true) || !setup_path(root, true) || !setup_path(ca, false) || !setup_path(cert, false) || !setup_path(key, false) {
+        fail("use simple paths, with absolute paths for --binary and --root")
+    }
+    check_setup_tls(cert, key, ca, server)
+    let variable = cluster.node_variable(name)
+    var secret: [u8; 1025] = [0; 1025]
+    let n = setup_token(&variable, &mut secret)
+    stdio.out("# Keep this output private. Merge the host and game entries into an existing controller.\n")
+    stdio.out("# For a clustered controller put services under cluster.\n\n")
+    stdio.out("# Controller environment\n")
+    fmt.println("{}={}", &variable, &secret[0..n])
+    stdio.out("\n# rift.lua\nreturn {\n  listeners = { play = '127.0.0.1:25565' },\n")
+    fmt.println("  routes = {{ play = '{}' }},", game)
+    fmt.println("  backends = {{ ['{}'] = '{}' }},", game, target)
+    fmt.println("  nodes = {{ name = '{}', listen = '{}',", owner, listen)
+    fmt.println("    certificate = '{}', private_key = '{}',", cert, key)
+    if str.eq(&variable, &cluster.default_node_variable(name)) {
+        fmt.println("    hosts = {{ ['{}'] = {{}} }},", name)
+    } else {
+        fmt.println("    hosts = {{ ['{}'] = {{ token_env = '{}' }} }},", name, &variable)
+    }
+    fmt.println("    services = {{ owners = {{ ['{}'] = '{}' }} }},", game, name)
+    stdio.out("  },\n}\n\n# /etc/rift/node.env (root, mode 0600)\n")
+    fmt.println("RIFT_NODE_TOKEN={}", &secret[0..n])
+    stdio.out("\n# /etc/rift/node.lua\nreturn {\n")
+    fmt.println("  backends = {{ ['{}'] = '{}' }},", game, target)
+    fmt.println("  managed_servers = {{ ['{}'] = {{", game)
+    fmt.println("    directory = '{}/servers/{}',", root, game)
+    stdio.out("    command = { 'java', '-jar', 'server.jar', '--nogui', '--port', '{port}' },\n  } },\n")
+    fmt.println("  node = {{ name = '{}', ca = '/etc/rift/ca.pem',", name)
+    fmt.println("    controllers = {{ ['{}'] = '{}' }},", owner, controller)
+    if !str.eq(server, host) { fmt.println("    server_name = '{}',", server) }
+    fmt.println("    services = {{ exports = {{ '{}' }},", game)
+    fmt.println("      groups = {{ ['{}'] = {{ controllers = {{ '{}' }} }} }},", game, owner)
+    stdio.out("    },\n  },\n}\n\n")
+    fmt.println("# Create the {} account and group. Give it ownership of {}.", user, root)
+    fmt.println("# Copy {} to /etc/rift/ca.pem on the game host. Keep the controller key private.", ca)
+    fmt.println("# Put server.jar in {}/servers/{} and set server-ip={} in server.properties.", root, game, address)
+    fmt.println("# Allow the game host to reach {} over UDP {}.", host, udp)
+    fmt.println("# Allow only trusted proxies to reach the game host over TCP {}.", port)
+    stdio.out("# Run rift check on each file and enable rift-node.service.\n\n# /etc/systemd/system/rift-node.service\n")
+    print_node_unit(user, root, binary)
+    os.exit(0)
+}
+
+fn print_node_unit(user: &[u8], root: &[u8], binary: &[u8]) {
+    stdio.out("[Unit]\nDescription=Rift game host\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\n")
+    fmt.println("User={}\nGroup={}", user, user)
+    if str.eq(root, "/var/lib/rift-node") {
+        stdio.out("StateDirectory=rift-node\nStateDirectoryMode=0700\n")
+    } else { fmt.println("ReadWritePaths={}", root) }
+    fmt.println("WorkingDirectory={}", root)
+    stdio.out("EnvironmentFile=/etc/rift/node.env\n")
+    fmt.println("ExecStartPre={} check /etc/rift/node.lua", binary)
+    fmt.println("ExecStart={} node --config /etc/rift/node.lua --watch", binary)
+    stdio.out("Restart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nKillMode=mixed\nTimeoutStopSec=90s\nDelegate=memory\nDelegateSubgroup=rift\n")
+    stdio.out("LimitNOFILE=65536\nUMask=0077\nNoNewPrivileges=true\nCapabilityBoundingSet=\nAmbientCapabilities=\nProtectSystem=strict\nProtectHome=true\nPrivateTmp=true\nPrivateDevices=true\n")
+    stdio.out("ProtectKernelLogs=true\nProtectKernelModules=true\nProtectClock=true\nProtectHostname=true\nRestrictSUIDSGID=true\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n")
+    stdio.out("LockPersonality=true\nRemoveIPC=true\n\n[Install]\nWantedBy=multi-user.target\n")
+}

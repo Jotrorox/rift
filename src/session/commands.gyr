@@ -1,0 +1,388 @@
+use bus
+use cluster
+use config
+use control
+use exec.full.with_timeout
+use fmt
+use hal.timer
+use link
+use link.{Fault, Link}
+use managed
+use network
+use os.socket.tcp
+use permissions
+use players
+use policy
+use presentation
+use queue
+use script
+use str
+use str.utf8
+use translate
+use wire
+
+fn component(p: &Player, out: &mut [u8; >..], key: &[u8], s: &[u8], nbt: bool) {
+    var lang: [u8; ..32] = []
+    if p.slot < players.MAX { lang.extend(players.language(&players.SLOTS[p.slot])) }
+    if key.len() > 0 { presentation.put_message(out, key, s, p.protocol, nbt, &lang) } else { presentation.put_text(out, s, p.protocol, nbt, &lang) }
+}
+
+fn disconnect(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) -> Result<(), Fault> {
+    var packet: [u8; >..] = []
+    let id: i32 = match p.phase {
+        Phase.Config | Phase.Finishing => if p.protocol >= 766 { 2 } else { 1 },
+        Phase.Play => p.ids.disconnect,
+        _ => 0,
+    }
+    wire.put_varint(&mut packet, id)
+    component(p, &mut packet, key, s, p.protocol >= 765 && id != 0)
+    link.queue(c, &packet)
+}
+
+async fn kick(p: &Player, c: &mut Link, key: &[u8], s: &[u8]) {
+    if in_play(p) && p.slot < players.MAX && network.close_bundle(p.slot, c).is_err() { return }
+    if disconnect(p, c, key, s).is_ok() { let _ = await with_timeout(5.s(), link.flush(c)) }
+    let _ = tcp.shutdown(&c.sock)
+}
+
+fn chat_packet(p: &Player, packet: &mut [u8; >..], key: &[u8], s: &[u8]) {
+    wire.put_varint(packet, p.ids.system_chat)
+    let n = utf8.valid_up_to(&s[0..s.len().min(if str.starts_with(s, "json:") { 32773 } else { 32767 })])
+    component(p, packet, key, &s[0..n], p.protocol >= 765)
+    chat_tail(p, packet)
+}
+
+fn chat_tail(p: &Player, packet: &mut [u8; >..]) {
+    if p.protocol < 759 {
+        packet.push(1)    // legacy system message
+        if p.protocol >= 735 { for _i in 0..16 { packet.push(0) } }
+    } else if p.protocol == 759 { packet.push(1) } else { packet.push(0) } // not an action-bar message
+}
+
+fn argument(key: &mut [u8; >..], name: &[u8], value: &[u8]) {
+    key.push(0)
+    key.extend(name)
+    key.push(0)
+    // Arguments use NUL separators. Client input cannot add further pairs.
+    for ch in value { key.push(if ch == 0 { b' ' } else { ch }) }
+}
+
+fn tell(p: &Player, c: &mut Link, key: &[u8], s: &[u8],
+    first: &[u8] = "", a: &[u8] = "", second: &[u8] = "", b: &[u8] = "") -> Result<(), Fault> {
+    var packet: [u8; >..] = []
+    if first.len() == 0 { chat_packet(p, &mut packet, key, s) } else {
+        var request: [u8; >..] = []
+        request.extend(key)
+        argument(&mut request, first, a)
+        if second.len() > 0 { argument(&mut request, second, b) }
+        chat_packet(p, &mut packet, &request, s)
+    }
+    link.queue(c, &packet)
+}
+
+fn servers(p: &Player, c: &mut Link) -> Result<(), Fault> {
+    var out: [u8; >..] = []
+    var count: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
+        let name = managed.addressable(i)
+        let group = managed.group_name(i)
+        if group.len() > 0 && managed.group_base(i) == i && access(p, i) && managed.routable(i) {
+            if count > 0 { out.extend(", ") }
+            out.extend(&group)
+            count += 1
+        }
+        if group.len() > 0 && (!managed.slot_active(i) || config.equal(&name, &group)) { continue }
+        if !managed.registered(i) || !access(p, i, group.len() > 0) { continue }
+        if count > 0 { out.extend(", ") }
+        out.extend(&name)
+        count += 1
+    }
+    if count == 0 { out.extend("none available") }
+    let current = managed.addressable(players.SLOTS[p.slot].backend)
+    var text: [u8; >..] = []
+    fmt.push(&mut text, "Current server: {}. Available servers: {}", &current, &out)
+    tell(p, c, "server.list", &text, "current", &current, "servers", &out)
+}
+
+fn target(name: &[u8]) -> Option<usize> {
+    managed.destination(name, true)
+}
+
+fn wait_line(p: &Player, c: &mut Link, name: &[u8]) -> Result<(), Fault> {
+    if str.eq_ignore_case(name, "leave") {
+        if queue.leave(p.slot) { return tell(p, c, "queue.left", "You left the queue.") }
+        return tell(p, c, "queue.absent", "You are not in a queue.")
+    }
+    var pos = queue.position(p.slot)
+    if name.len() != 0 {
+        let to = target(name).unwrap_or(config.NONE)
+        if to == config.NONE { return tell(p, c, "queue.not_configured", "No queue is configured for that server.") }
+        let id = managed.requested_id(to, name)
+        if !access(p, to, id != 0) { return tell(p, c, "queue.no_access", "You cannot join this server.") }
+        let current = players.SLOTS[p.slot].backend
+        if to == current || id == 0 && to == managed.group_base(current) {
+            return tell(p, c, "queue.already_on", "You are already on that server.")
+        }
+        if !queue.limited(to) { return tell(p, c, "queue.not_configured", "No queue is configured for that server.") }
+        pos = queue.enter(p.slot, to, id)
+        if pos == 0 { return tell(p, c, "queue.full", "Queue is full. Use /queue to check your current position.") }
+    }
+    if pos == 0 { return tell(p, c, "queue.help", "Use /queue <server> to join a queue or /queue leave to cancel.") }
+    let dest = queue.destination(p.slot)
+    let position = fmt.text(n = 32, "{}", pos)
+    let line = fmt.text(n = 128, "You are in position {} in the queue for {}.", pos, &dest)
+    tell(p, c, "queue.joined", line.bytes(), "server", &dest, "position", position.bytes())
+}
+
+enum Destination { Server(usize, u64, [u8; ..32]), Hubs }
+
+// The relay may have to flush a slow client before handing the move to
+// preflight. A reload in that gap can recycle an unoccupied static slot.
+fn addressed(to: usize, generation: u64) -> Destination {
+    var name: [u8; ..32] = []
+    if config.present(to) { name = config.BACKENDS[to].name }
+    Destination.Server(to, generation, name)
+}
+
+enum Command { Pass, Handled, Reattach, Move(Destination) }
+
+struct Recipient {
+    slot: usize,
+    name: [u8; ..16],
+    server: [u8; ..32],
+    protocol: i32,
+}
+
+fn recipient(p: &Player, name: &[u8]) -> Option<Recipient> {
+    if name.len() == 0 || name.len() > 36 { return None }
+    let current = config.instance(players.SLOTS[p.slot].backend)
+    let who = if let Some(i) = players.find(name) {
+        let local = &players.SLOTS[i]
+        if !local.joined || local.backend >= config.NBACKENDS { return None }
+        if !permissions.visible(&p.name, current, &local.name, config.instance(local.backend)) { return None }
+        Recipient { slot: i, name: local.name, server: managed.addressable(local.backend), protocol: local.protocol }
+    } else {
+        let other = match cluster.find_remote(name) { Some(other) => other, None => return None }
+        // Only the owner has the target's live contexts. Use its published
+        // visibility rule here and in the player's command suggestions.
+        if !cluster.remote_visible(&other, &p.name, current) { return None }
+        Recipient { slot: config.NONE, name: other.name, server: other.backend, protocol: other.protocol }
+    }
+    Some(who)
+}
+
+// All rejection messages about a target follow visibility checks. The final
+// receiver repeats availability, version, capacity and transfer-hook checks.
+fn send_player(p: &Player, c: &mut Link, server: &[u8], name: &[u8]) -> Result<(), Fault> {
+    let who = match recipient(p, name) {
+        Some(who) => who,
+        None => {
+            let msg = fmt.text(n = 1100, "Player {} is not online.", name)
+            return tell(p, c, "server.player_not_found", msg.bytes(), "player", name)
+        }
+    }
+    let to = target(server).unwrap_or(config.NONE)
+    if str.eq_ignore_case(server, &who.server) && !managed.group_alias(to, server) {
+        let msg = fmt.text(n = 128, "{} is already on {}.", &who.name, &who.server)
+        return tell(p, c, "server.player_already_on", msg.bytes(), "player", &who.name, "server", &who.server)
+    }
+    var available = control.available(to) && control.available(managed.group_base(to)) && managed.routable(to, managed.requested_id(to, server))
+    if available {
+        let version = policy.CURRENT.versions[to]
+        if version != 0 && !translate.accepts(policy.clients(to), who.protocol, version) { available = false }
+    }
+    if !available {
+        let msg = fmt.text(n = 1100, "Cannot send {} to {}. The server is unavailable.", &who.name, server)
+        return tell(p, c, "server.player_unavailable", msg.bytes(), "player", &who.name, "server", server)
+    }
+    let dest = managed.route_name(to, server)
+    let ok = if who.slot == config.NONE {
+        cluster.action("transfer.force", name, &dest)
+    } else {
+        players.command_transfer(who.slot, to, &dest)
+    }
+    let message = if ok { fmt.text(n = 128, "Sending {} to {}.", &who.name, &dest) } else { fmt.text(n = 128, "Could not send {} to {}.", &who.name, &dest) }
+    let key: &[u8] = if ok { "server.transfer_sent" } else { "server.transfer_failed" }
+    tell(p, c, key, message.bytes(), "player", &who.name, "server", &dest)
+}
+
+fn server_command(p: &Player, c: &mut Link, args: &[u8]) -> Result<Command, Fault> {
+    var words = str.fields(args)
+    let server = words.next().unwrap_or("")
+    let name = words.next()
+    if !network.server_command(p.slot, name.is_some()) {
+        tell(p, c, "command.no_permission", "You do not have permission to use this command.")?
+    } else if let Some(player) = name {
+        if words.next().is_some() { tell(p, c, "server.usage", "Use /server <server> <player>.")? } else { send_player(p, c, server, player)? }
+    } else if server.len() == 0 {
+        servers(p, c)?
+    } else if let Some(to) = target(server) {
+        return Ok(Command.Move(addressed(to, managed.requested_id(to, server))))
+    } else { tell(p, c, "server.unavailable", "You cannot join this server.")? }
+    Ok(Command.Handled)
+}
+
+fn player_permission_attempt(p: &Player, c: &mut Link, args: &[u8]) -> Result<(), Fault> {
+    let current = players.SLOTS[p.slot].backend
+    var response: [u8; >..] = []
+    let _ = permissions.command(&p.name, config.instance(current), args, &mut response)
+    if cluster.permission_response_revision() == permissions.revision() { tell(p, c, "", &response)? }
+    Ok(())
+}
+
+async fn player_permission(p: &Player, c: &mut Link, args: &[u8]) -> Result<(), Fault> {
+    if !cluster.permissions_enabled() || permissions.read_only(args) { return player_permission_attempt(p, c, args) }
+    for _ in 0..32 {
+        if !await cluster.permission_begin() { return tell(p, c, "", "Permission quorum unavailable.") }
+        let attempt = player_permission_attempt(p, c, args)
+        let rev = cluster.permission_response_revision()
+        let proposed = rev != permissions.revision()
+        let outcome = await cluster.permission_finish()
+        attempt?
+        if outcome == cluster.PermissionResult.Applied {
+            if proposed {
+                let message = fmt.text(n = 96, "Updated permissions at revision {}.", rev)
+                tell(p, c, "", message.bytes())?
+            }
+            return Ok(())
+        }
+        if outcome != cluster.PermissionResult.Retry {
+            return tell(p, c, "", "Could not confirm the permission change. Check the log before retrying.")
+        }
+        await timer.after(10.ms())
+    }
+    tell(p, c, "", "Concurrent permission changes. Retry the command.")
+}
+
+async fn builtin(p: &Player, c: &mut Link, s: &[u8]) -> Result<Command, Fault> {
+    let line = str.trim(s)
+    let cut = str.find(line, b' ').unwrap_or(line.len())
+    let name = &line[0..cut]
+    if !policy.builtin(name) { return Ok(Command.Pass) }
+    let args = str.trim(&line[cut..line.len()])
+    if str.eq_ignore_case(name, "server") {
+        return server_command(p, c, args)
+    } else if str.eq_ignore_case(name, "hub") || str.eq_ignore_case(name, "lobby") {
+        if args.len() > 0 {
+            tell(p, c, "server.usage", "Use /server [name] or /hub.")?
+            return Ok(Command.Handled)
+        }
+        if policy.CURRENT.hubs.len() > 0 {
+            let current = players.SLOTS[p.slot].backend
+            for hub in &policy.CURRENT.hubs {
+                let index = config.target_slot(hub)
+                let id = config.target_generation(hub)
+                if id == 0 && (index == current || index == managed.group_base(current)) ||
+                    id != 0 && index == current && id == managed.instance_id(current) {
+                    tell(p, c, "hub.already", "You are already on a hub.")?
+                    return Ok(Command.Handled)
+                }
+            }
+            return Ok(Command.Move(Destination.Hubs))
+        }
+        var to = config.route(p.listener, &p.host).unwrap_or(config.NONE)
+        if to == config.NONE {
+            for i in 0..config.NBACKENDS {
+                if config.present(i) { to = i; break }
+            }
+        }
+        return Ok(Command.Move(addressed(to, config.route_generation(p.listener, &p.host))))
+    } else if str.eq_ignore_case(name, "perms") || str.eq_ignore_case(name, "rp") {
+        (await player_permission(p, c, args))?
+    } else if str.eq_ignore_case(name, "queue") {
+        wait_line(p, c, args)?
+    } else { return Ok(Command.Pass) }
+    Ok(Command.Handled)
+}
+
+async fn handle(p: &Player, c: &mut Link, command: bool, signed: bool, line: &[u8]) -> Result<Command, Fault> {
+    // Rift advertises unsigned arguments. A command carrying argument
+    // signatures belongs to the backend and can only be moderated.
+    var kind = if command { script.Ask.BackendCommand } else { script.Ask.Chat }
+    if command && !signed {
+        let decision = (await builtin(p, c, line))?
+        match decision {
+            Command.Pass => {}
+            _ => return Ok(decision),
+        }
+        if config.ON_COMMAND { kind = script.Ask.Command }
+    }
+    if kind != script.Ask.Command && !config.ON_CHAT { return Ok(Command.Pass) }
+    let a = await script.hook(kind, p.slot, players.SLOTS[p.slot].backend, line)
+    if a.failed {
+        tell(p, c, "command.failed", "The proxy could not run that command.")?
+        return Ok(Command.Handled)
+    }
+    if a.text.len() > 0 { tell(p, c, "", &a.text)? }
+    if a.backend != config.NONE { return Ok(Command.Move(addressed(a.backend, a.generation))) }
+    Ok(if a.handled || a.text.len() > 0 { Command.Handled } else { Command.Pass })
+}
+
+// The control queue is consumed only between frames. A late serverbound
+// action addressed to an old backend is discarded after a switch.
+fn actions(p: &mut Player, c: &mut Link, b: &mut Link, t: &mut translate.Route) -> Result<Flow, Fault> {
+    for _i in 0..64 {
+        var data: [u8; >..] = []
+        let a = match players.take(p.slot, &mut data) { Some(a) => a, None => break }
+        match a {
+            players.Action.Message => tell(p, c, "", &data)?,
+            players.Action.Notice(n) => tell(p, c, &data[0..n], &data[n..data.len()])?,
+            players.Action.Kick => {
+                network.close_bundle(p.slot, c)?
+                disconnect(p, c, "", &data)?
+                return Ok(Flow.Close)
+            }
+            players.Action.ConfirmMove(to, reply) => {
+                if managed.destination(&data) != Some(to) || reply.source != players.SLOTS[p.slot].backend {
+                    bus.transfer_done(reply, false)
+                    continue
+                }
+                // During preflight the old relay can still consume mail.
+                // A second request must never claim the first one's result.
+                if !p.playing || moving(p.slot) || p.receipt.is_some() || p.attempt.is_some() {
+                    bus.transfer_done(reply, false)
+                    let text: &[u8] = if p.playing { "A transfer is in progress." } else { "Wait for your world to load before changing servers." }
+                    tell(p, c, "switch.starting", text)?
+                    continue
+                }
+                p.receipt = Some(reply)
+                return Ok(Flow.Move(addressed(to, managed.requested_id(to, &data)), false, players.Cause.Admin, 0))
+            }
+            players.Action.Move(to, cause, ticket) => {
+                if cause == players.Cause.Queue {
+                    if !queue.dispatched(p.slot, ticket) { continue }
+                    // Keep the original position while another destination
+                    // is still negotiating with this player.
+                    if !p.playing || moving(p.slot) {
+                        queue.postpone(p.slot, ticket)
+                        continue
+                    }
+                }
+                if data.len() > 0 && managed.destination(&data) != Some(to) {
+                    queue.failure(p.slot, ticket)
+                    continue
+                }
+                return Ok(Flow.Move(addressed(to, managed.requested_id(to, &data)), false, cause, ticket))
+            }
+            players.Action.CommandTransfer(to) => {
+                if data.len() > 0 && managed.destination(&data) != Some(to) { continue }
+                return Ok(Flow.Move(addressed(to, managed.requested_id(to, &data)), true, players.Cause.Command, 0))
+            }
+            players.Action.ToClient => link.queue(c, &data)?,
+            players.Action.ToBackend(at) => {
+                if at == players.SLOTS[p.slot].backend { translate.queue(t, b, &data, false, translate.PLAY)? }
+            }
+            players.Action.Disconnect => {
+                network.close_bundle(p.slot, c)?
+                link.queue(c, &data)?
+                return Ok(Flow.Close)
+            }
+            players.Action.Refresh => {
+                bus.visibility(p.slot)
+                if p.playing { presentation.refresh(p.slot, c, false)? }
+            }
+        }
+    }
+    Ok(Flow.Continue)
+}

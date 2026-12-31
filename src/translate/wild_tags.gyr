@@ -1,0 +1,166 @@
+use wire
+
+fn wild_statistics(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let stat = wild_map(r, WILD_STATISTIC)
+        let table = if stat == 0 { WILD_BLOCK } else if stat < 6 { WILD_ITEM } else if stat < 8 { WILD_ENTITY } else { WILD_STAT }
+        let _ = wild_map(r, table)
+        let _ = vint(r)
+        if r.bad { return }
+    }
+}
+
+fn wild_tag_registry(name: &[u8], target: i32) -> i32 {
+    let key = wild_key(name)
+    if wild_equal(key, "block") { return WILD_BLOCK }
+    if wild_equal(key, "item") { return WILD_ITEM }
+    if wild_equal(key, "entity_type") { return WILD_ENTITY }
+    if wild_equal(key, "game_event") { return WILD_EVENT }
+    if wild_equal(key, "painting_variant") { return WILD_PAINTING }
+    if wild_equal(key, "point_of_interest_type") { return WILD_POI }
+    if wild_equal(key, "enchantment") { return WILD_ENCHANTMENT }
+    if wild_equal(key, "mob_effect") { return WILD_EFFECT }
+    if target < 762 && (wild_equal(key, "damage_type") || wild_equal(key, "trim_pattern") || wild_equal(key, "trim_material")) { return -2 }
+    if target < 759 && (wild_equal(key, "cat_variant") || wild_equal(key, "frog_variant") || wild_equal(key, "banner_pattern") ||
+        wild_equal(key, "instrument") || wild_equal(key, "chat_type")) { return -2 }
+    // Synchronized entries retain their original wire IDs. A custom
+    // registry has no vanilla numbering on either side.
+    -1
+}
+
+// Only synthesized tags use vanilla biome and damage IDs. Remember their
+// destination numbers from Join Game. Other tags use the server's IDs.
+fn wild_record(t: &mut State, index: usize, canonical: usize, id: i32) {
+    if index == WILD_CHAT && t.client == 759 && (canonical == 1 || canonical == 2) {
+        t.slots[canonical + 1] = id
+        return
+    }
+    if index != WILD_BIOMES && index != WILD_DAMAGE { return }
+    if id == canonical as i32 { return }
+    if t.saved.len() == 0 {
+        for i in 0..108 {
+            t.saved.push(0)
+            t.saved.push(0)
+            t.saved.push(0)
+            let initial: usize = if i < 64 { i } else { i - 64 }
+            t.saved.push(initial as u8)
+        }
+    }
+    let pos = 4 * (canonical + (if index == WILD_BIOMES { 0 } else { 64 }))
+    for i in 0..4 { t.saved[pos + i] = (id >> ((3 - i) * 8) as i32) as u8 }
+}
+
+fn wild_actual(t: &State, offset: usize, id: i32) -> i32 {
+    if t.saved.len() < 432 || offset > 64 || id < 0 || id as usize >= 108 - offset { return id }
+    let at = (offset + id as usize) * 4
+    var value: u32 = 0
+    for i in 0..4 { value = (value << 8) | t.saved[at + i] as u32 }
+    value as i32
+}
+
+fn wild_extra(t: &State, out: &mut [u8; >..], tag: Tag) {
+    let offset: usize = if wild_equal(tag.registry, "minecraft:worldgen/biome") { 0 } else if wild_equal(tag.registry, "minecraft:damage_type") { 64 } else { 108 }
+    wire.put_string(out, tag.key)
+    wire.put_varint(out, tag.entries.len() as i32)
+    for i in 0..tag.entries.len() { wire.put_varint(out, wild_actual(t, offset, tag.entries[i])) }
+}
+
+fn wild_tag_ids(r: &mut Reader, table: i32) {
+    let pos = r.at
+    let size = count(r)
+    if table < 0 {
+        for _i in 0..size {
+            let _ = vint(r)
+            if r.bad { return }
+        }
+        return
+    }
+    let prefix = reserve(r, pos)
+    var found: [u8; 160] = [0; 160]
+    var keep: usize = 0
+    for _i in 0..size {
+        let raw = vint(r)
+        if r.bad { return }
+        let id = wild_id(r.source, r.target, table, raw)
+        if id < 0 { continue }
+        // Multiple stand-ins can refer to the same entry in an older tag.
+        let k = id as usize / 8
+        if k >= found.len() {
+            r.bad = true
+            return
+        }
+        let mask: u8 = 1 << (id & 7) as u8
+        if (found[k] & mask) != 0 { continue }
+        found[k] |= mask
+        wire.put_varint(r.out, id)
+        keep += 1
+    }
+    r.mark = r.at
+    finish_count(r, prefix, keep)
+}
+
+fn wild_tags(t: &State, r: &mut Reader) {
+    let defaults = wild_defaults(r.source, r.target)
+    var used: [bool; 72] = [false; 72]
+    let start = r.at
+    let n = count(r)
+    let prefix = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let group = r.at
+        let name = string(r)
+        let table = wild_tag_registry(name, r.target)
+        let first = r.at
+        let tags = count(r)
+        if table == -2 {
+            for _j in 0..tags {
+                let _ = string(r)
+                wild_tag_ids(r, table)
+                if r.bad { return }
+            }
+            replace(r, group, "")
+            continue
+        }
+        let size = reserve(r, first)
+        var entries = tags
+        for _j in 0..tags {
+            let key = string(r)
+            if r.bad { return }
+            for k in 0..defaults.len() {
+                let tag = defaults[k]
+                if wild_equal(wild_key(tag.registry), wild_key(name)) && wild_equal(wild_key(tag.key), wild_key(key)) { used[k] = true }
+            }
+            wild_tag_ids(r, table)
+            if r.bad { return }
+        }
+        flush_to(r, r.at)
+        for k in 0..defaults.len() {
+            let tag = defaults[k]
+            if !used[k] && wild_equal(wild_key(tag.registry), wild_key(name)) {
+                wild_extra(t, r.out, tag)
+                used[k] = true
+                entries += 1
+            }
+        }
+        finish_count(r, size, entries)
+        kept += 1
+    }
+    flush_to(r, r.at)
+    // New registries may have no corresponding group on the wire.
+    for i in 0..defaults.len() {
+        if used[i] { continue }
+        let registry = defaults[i].registry
+        wire.put_string(r.out, registry)
+        let size = reserve(r, r.at)
+        var count: usize = 0
+        for k in i..defaults.len() {
+            if used[k] || !wild_equal(defaults[k].registry, registry) { continue }
+            wild_extra(t, r.out, defaults[k])
+            used[k] = true
+            count += 1
+        }
+        finish_count(r, size, count)
+        kept += 1
+    }
+    finish_count(r, prefix, kept)
+}

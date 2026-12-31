@@ -1,0 +1,35 @@
+// One listener can own a global journal, the permissions feed and one
+// private file per stream. The guard owns every descriptor and releases
+// them together on cancellation or any partial startup failure.
+use hal.host
+use os.file
+use os.sys
+
+pub const CAPACITY: usize = 1026
+pub affine struct Locks { descriptors: [i32; ..CAPACITY] }
+
+pub fn empty() -> Locks { Locks { descriptors: [] } }
+
+pub fn acquire(guard: &mut Locks, name: &[u8]) -> bool {
+    if guard.descriptors.len() == CAPACITY { return false }
+    match file.lstat(name) {
+        Ok(meta) => if meta.kind != file.Kind.File { return false },
+        Err(e) => if e.code != sys.ENOENT { return false },
+    }
+    let path = match sys.cpath(name) { Ok(v) => v, Err(_) => return false }
+    let flags = sys.O_CREAT | sys.O_RDWR | sys.O_NONBLOCK
+    let fd = match sys.open(sys.first(&path), flags, 0x180) { Ok(v) => v, Err(_) => return false }
+    if let Ok(meta) = sys.fstat(&fd) {
+        if meta.fmt == sys.S_IFREG && sys.flock(&fd, sys.LOCK_EX | sys.LOCK_NB).is_ok() {
+            guard.descriptors.push(host.fd_into_raw(fd))
+            return true
+        }
+    }
+    let _ = sys.close(fd)
+    false
+}
+
+pub fn close(guard: Locks) {
+    let Locks { descriptors } = guard
+    for fd in descriptors { let _ = sys.close(host.fd_from_raw(fd)) }
+}

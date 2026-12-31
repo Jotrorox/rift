@@ -1,0 +1,113 @@
+// Index into the named byte arrays of the embedded vanilla reports.
+// Each row holds the byte offset and record count. Version rows are
+// ordered 340, 393, 404, 477. See docs/translation-flatten.md.
+
+const FLATTEN_DATA: [u8] = comptime io.read_bytes("data/translation/flatten.nbt")
+
+struct FlattenRange { base: usize, n: usize }
+
+static FLATTEN_CLIENTBOUND: [FlattenRange; 4] = [
+    FlattenRange { base: 25, n: 80 },  // 340
+    FlattenRange { base: 207, n: 86 },  // 393
+    FlattenRange { base: 401, n: 86 },  // 404
+    FlattenRange { base: 595, n: 92 },  // 477
+]
+
+static FLATTEN_SERVERBOUND: [FlattenRange; 4] = [
+    FlattenRange { base: 801, n: 33 },  // 340
+    FlattenRange { base: 889, n: 43 },  // 393
+    FlattenRange { base: 997, n: 43 },  // 404
+    FlattenRange { base: 1105, n: 46 },  // 477
+]
+
+const FLATTEN_BLOCK_STATE: usize = 0
+const FLATTEN_BLOCK: usize = 1
+const FLATTEN_ITEM: usize = 2
+const FLATTEN_ENTITY_TYPE: usize = 3
+const FLATTEN_SOUND_EVENT: usize = 4
+const FLATTEN_PARTICLE_TYPE: usize = 5
+const FLATTEN_BIOME: usize = 6
+const FLATTEN_MOB_EFFECT: usize = 7
+const FLATTEN_ENCHANTMENT: usize = 8
+const FLATTEN_CUSTOM_STAT: usize = 9
+const FLATTEN_STRIDE: usize = 10
+static FLATTEN_REGISTRY: [FlattenRange; 40] = [
+    FlattenRange { base: 1219, n: 4096 },  // 340 block_state
+    FlattenRange { base: 9427, n: 256 },  // 340 block
+    FlattenRange { base: 9954, n: 2268 },  // 340 item
+    FlattenRange { base: 14512, n: 201 },  // 340 entity_type
+    FlattenRange { base: 14936, n: 549 },  // 340 sound_event
+    FlattenRange { base: 16058, n: 49 },  // 340 particle_type
+    FlattenRange { base: 16172, n: 168 },  // 340 biome
+    FlattenRange { base: 16529, n: 28 },  // 340 mob_effect
+    FlattenRange { base: 16607, n: 72 },  // 340 enchantment
+    FlattenRange { base: 16773, n: 0 },  // 340 custom_stat
+    FlattenRange { base: 16795, n: 8582 },  // 393 block_state
+    FlattenRange { base: 33975, n: 593 },  // 393 block
+    FlattenRange { base: 35176, n: 785 },  // 393 item
+    FlattenRange { base: 36768, n: 95 },  // 393 entity_type
+    FlattenRange { base: 36980, n: 662 },  // 393 sound_event
+    FlattenRange { base: 38328, n: 50 },  // 393 particle_type
+    FlattenRange { base: 38444, n: 168 },  // 393 biome
+    FlattenRange { base: 38801, n: 31 },  // 393 mob_effect
+    FlattenRange { base: 38885, n: 34 },  // 393 enchantment
+    FlattenRange { base: 38975, n: 52 },  // 393 custom_stat
+    FlattenRange { base: 39101, n: 8599 },  // 404 block_state
+    FlattenRange { base: 56315, n: 598 },  // 404 block
+    FlattenRange { base: 57526, n: 790 },  // 404 item
+    FlattenRange { base: 59128, n: 95 },  // 404 entity_type
+    FlattenRange { base: 59340, n: 662 },  // 404 sound_event
+    FlattenRange { base: 60688, n: 50 },  // 404 particle_type
+    FlattenRange { base: 60804, n: 168 },  // 404 biome
+    FlattenRange { base: 61161, n: 31 },  // 404 mob_effect
+    FlattenRange { base: 61245, n: 34 },  // 404 enchantment
+    FlattenRange { base: 61335, n: 58 },  // 404 custom_stat
+    FlattenRange { base: 61473, n: 11271 },  // 477 block_state
+    FlattenRange { base: 84031, n: 676 },  // 477 block
+    FlattenRange { base: 85398, n: 877 },  // 477 item
+    FlattenRange { base: 87174, n: 102 },  // 477 entity_type
+    FlattenRange { base: 87400, n: 795 },  // 477 sound_event
+    FlattenRange { base: 89014, n: 58 },  // 477 particle_type
+    FlattenRange { base: 89146, n: 170 },  // 477 biome
+    FlattenRange { base: 89507, n: 33 },  // 477 mob_effect
+    FlattenRange { base: 89595, n: 37 },  // 477 enchantment
+    FlattenRange { base: 89691, n: 69 },  // 477 custom_stat
+]
+
+static FLATTEN_OBJECTS: [FlattenRange; 4] = [
+    FlattenRange { base: 89846, n: 102 },  // 340
+    FlattenRange { base: 89965, n: 102 },  // 393
+    FlattenRange { base: 90084, n: 102 },  // 404
+    FlattenRange { base: 90203, n: 102 },  // 477
+]
+
+static FLATTEN_METADATA: [FlattenRange; 4] = [
+    FlattenRange { base: 90324, n: 3903 },  // 340
+    FlattenRange { base: 94246, n: 4575 },  // 393
+    FlattenRange { base: 98840, n: 4671 },  // 404
+    FlattenRange { base: 103530, n: 5055 },  // 477
+]
+
+static FLATTEN_TAGS: [FlattenRange; 16] = [
+    FlattenRange { base: 108606, n: 0 },  // 340 block
+    FlattenRange { base: 108626, n: 0 },  // 340 item
+    FlattenRange { base: 108647, n: 0 },  // 340 fluid
+    FlattenRange { base: 108674, n: 0 },  // 340 entity_type
+    FlattenRange { base: 108695, n: 1389 },  // 393 block
+    FlattenRange { base: 110104, n: 1040 },  // 393 item
+    FlattenRange { base: 111165, n: 41 },  // 393 fluid
+    FlattenRange { base: 111233, n: 0 },  // 393 entity_type
+    FlattenRange { base: 111254, n: 1490 },  // 404 block
+    FlattenRange { base: 112764, n: 1040 },  // 404 item
+    FlattenRange { base: 113825, n: 41 },  // 404 fluid
+    FlattenRange { base: 113893, n: 0 },  // 404 entity_type
+    FlattenRange { base: 113914, n: 2051 },  // 477 block
+    FlattenRange { base: 115985, n: 1439 },  // 477 item
+    FlattenRange { base: 117445, n: 41 },  // 477 fluid
+    FlattenRange { base: 117513, n: 53 },  // 477 entity_type
+]
+
+const FLATTEN_VARIANTS: FlattenRange = FlattenRange { base: 117585, n: 271 }
+const FLATTEN_ITEMS: FlattenRange = FlattenRange { base: 119230, n: 785 }
+const FLATTEN_EGGS: FlattenRange = FlattenRange { base: 122385, n: 895 }
+const FLATTEN_MOTION: FlattenRange = FlattenRange { base: 123297, n: 1410 }

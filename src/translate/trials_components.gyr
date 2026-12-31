@@ -1,0 +1,233 @@
+use fmt.float
+use str
+use wire
+
+struct TrialsModifier { id: [u8; 16], key: &[u8] }
+
+static TRIALS_MODIFIERS: [TrialsModifier; 7] = [
+    TrialsModifier { id: [203, 63, 85, 211, 100, 92, 79, 56, 164, 151, 156, 19, 163, 61, 181, 207], key: "minecraft:base_attack_damage" },
+    TrialsModifier { id: [250, 35, 62, 28, 65, 128, 72, 101, 176, 27, 188, 206, 151, 133, 172, 163], key: "minecraft:base_attack_speed" },
+    TrialsModifier { id: [132, 93, 178, 124, 198, 36, 73, 95, 140, 159, 96, 32, 169, 165, 139, 107], key: "minecraft:armor.boots" },
+    TrialsModifier { id: [216, 73, 155, 4, 14, 102, 71, 38, 171, 41, 100, 70, 157, 115, 78, 13], key: "minecraft:armor.leggings" },
+    TrialsModifier { id: [159, 61, 71, 109, 193, 24, 69, 68, 131, 101, 100, 132, 105, 4, 180, 142], key: "minecraft:armor.chestplate" },
+    TrialsModifier { id: [42, 211, 242, 70, 254, 225, 78, 103, 184, 134, 105, 253, 56, 11, 177, 80], key: "minecraft:armor.helmet" },
+    TrialsModifier { id: [193, 199, 39, 113, 139, 142, 186, 74, 172, 224, 129, 169, 60, 137, 40, 178], key: "minecraft:armor.body" },
+]
+
+// A UUID-form identifier round-trips exactly. Use the same deterministic
+// pair of FNV-1a hashes as older Rift releases for custom modifier names.
+fn trials_modifier_uuid(name: &[u8]) -> [u8; 16] {
+    for i in 0..TRIALS_MODIFIERS.len() {
+        if str.eq(name, TRIALS_MODIFIERS[i].key) { return TRIALS_MODIFIERS[i].id }
+    }
+    if name.len() == 46 && str.eq(&name[0..10], "minecraft:") {
+        if let Some(id) = wire.uuid(&name[10..46]) { return id }
+    }
+    var a: u64 = 0xcbf29ce484222325
+    var b: u64 = 0x6c62272e07bb0142
+    for i in 0..name.len() {
+        a = (a ^ (name[i] as u64)) *% 0x100000001b3
+        b = (b ^ (name[i] as u64)) *% 0x100000001b3
+    }
+    var id: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        id[i] = (a >> ((7 - i) * 8) as u64) as u8
+        id[8 + i] = (b >> ((7 - i) * 8) as u64) as u8
+    }
+    id[6] = (id[6] & 15) | 48
+    id[8] = (id[8] & 63) | 128
+    id
+}
+
+fn trials_modifier_identifier(r: &mut Reader, p: usize) {
+    for i in 0..TRIALS_MODIFIERS.len() {
+        if str.eq(&r.bytes[p..p + 16], &TRIALS_MODIFIERS[i].id) {
+            wire.put_string(r.out, TRIALS_MODIFIERS[i].key)
+            return
+        }
+    }
+    r.out.push(46)
+    r.out.extend("minecraft:")
+    let hex = "0123456789abcdef"
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { r.out.push(45) }
+        let v = r.bytes[p + i] as usize
+        r.out.push(hex[v >> 4])
+        r.out.push(hex[v & 15])
+    }
+}
+
+fn trials_modifier(r: &mut Reader, on_item: bool) {
+    let p = r.at
+    if r.source == 766 {
+        skip(r, 16)
+        if on_item { let _ = string(r) }
+        if !r.suppress && !r.bad {
+            flush_to(r, p)
+            trials_modifier_identifier(r, p)
+            r.mark = r.at
+        }
+    } else {
+        let name = string(r)
+        if r.target == 766 && !r.suppress && !r.bad {
+            let uuid = trials_modifier_uuid(name)
+            flush_to(r, p)
+            r.out.extend(&uuid)
+            if !on_item { r.mark = r.at }
+        }
+    }
+    skip(r, 8)
+    if on_item {
+        let _ = vint(r)
+        let _ = vint(r)
+    } else { skip(r, 1) }
+}
+
+fn trials_attributes(r: &mut Reader, on_item: bool) {
+    let p = r.at
+    let size = count(r)
+    let pos = reserve(r, p)
+    var kept: usize = 0
+    for _i in 0..size {
+        let start = r.at
+        let key = vint(r)
+        if key < 0 || key >= (if r.source == 766 { 22 } else if r.source == 767 { 31 } else { 32 }) {
+            r.bad = true
+            return
+        }
+        let id = trials_attribute_id(r.source, r.target, key)
+        let outer = r.suppress
+        if id < 0 { r.suppress = true } else if id != key { replace_id(r, start, id) }
+        if on_item {
+            trials_modifier(r, true)
+        } else {
+            skip(r, 8)
+            for _j in 0..count(r) {
+                trials_modifier(r, false)
+                if r.bad { break }
+            }
+        }
+        r.suppress = outer
+        if r.bad { return }
+        if id < 0 { replace(r, start, &[]) } else { kept += 1 }
+    }
+    finish_count(r, pos, kept)
+    if on_item { let _ = flag(r) }
+}
+
+// Each connection records the server-assigned IDs for the 42 vanilla
+// enchantments. The vanilla data pack sorts them by key in 1.21.
+static TRIALS_ENCHANTMENT_ORDER: [i32; 42] = [
+    27, 11, 9, 3, 26, 30, 0, 38, 7, 14, 2, 35, 37, 32,
+    34, 1, 17, 10, 18, 36, 8, 33, 39, 13, 25, 28, 12, 16,
+    20, 21, 19, 15, 31, 5, 23, 29, 24, 6, 4, 41, 22, 40,
+]
+
+fn trials_enchantment_id(r: &Reader, id: i32) -> i32 {
+    trials_synced_id(r, id, 767, 0, &TRIALS_ENCHANTMENT_ORDER)
+}
+
+fn trials_enchantments(r: &mut Reader) {
+    let p = r.at
+    let size = count(r)
+    let prefix = reserve(r, p)
+    var kept: usize = 0
+    for _i in 0..size {
+        let start = r.at
+        let raw = vint(r)
+        if raw < 0 { r.bad = true }
+        let mapped = trials_enchantment_id(r, raw)
+        if mapped >= 0 && mapped != raw { replace_id(r, start, mapped) }
+        let _ = vint(r)
+        if r.bad { return }
+        if mapped < 0 { replace(r, start, &[]) } else { kept += 1 }
+    }
+    finish_count(r, prefix, kept)
+    let _ = flag(r)
+}
+
+static TRIALS_ARMOR: [&[u8]; 8] = [
+    "minecraft:leather", "minecraft:chainmail", "minecraft:iron", "minecraft:gold",
+    "minecraft:diamond", "minecraft:turtle", "minecraft:netherite", "minecraft:armadillo",
+]
+
+fn trials_trim(r: &mut Reader) {
+    if vint(r) == 0 {
+        let _ = string(r)
+        item_id(r)
+        let index = r.at
+        if r.source < 769 { skip(r, 4) }
+        if r.target == 769 && r.source < 769 { replace(r, index, &[]) }
+        if r.target < 769 && r.source >= 769 { replace(r, index, &[0, 0, 0, 0]) }
+        let p = r.at
+        let size = count(r)
+        let prefix = reserve(r, p)
+        var kept: usize = 0
+        for _i in 0..size {
+            let q = r.at
+            var id: i32 = 0
+            if r.source < 768 {
+                id = vint(r)
+                if id < 0 || id >= 8 { r.bad = true }
+                if r.target >= 768 && !r.suppress && !r.bad {
+                    flush_to(r, q)
+                    wire.put_string(r.out, TRIALS_ARMOR[id as usize])
+                    r.mark = r.at
+                }
+            } else {
+                let key = string(r)
+                if r.target < 768 {
+                    id = -1
+                    for i in 0..8 {
+                        if str.eq(key, TRIALS_ARMOR[i]) { id = i as i32 }
+                    }
+                    if id >= 0 { replace_id(r, q, id) }
+                }
+            }
+            let _ = string(r)
+            if r.bad { return }
+            if id < 0 { replace(r, q, &[]) } else { kept += 1 }
+        }
+        finish_count(r, prefix, kept)
+        nbt(r)
+    }
+    if vint(r) == 0 {
+        let _ = string(r)
+        item_id(r)
+        nbt(r)
+        let _ = flag(r)
+    }
+    let _ = flag(r)
+}
+
+fn trials_instrument(r: &mut Reader) {
+    let pos = r.at
+    let holder = vint(r)
+    if holder < 0 { r.bad = true; return }
+    if holder != 0 {
+        let id = trials_synced_id(r, holder - 1, 768, 72, &TRIALS_INSTRUMENT_ORDER)
+        if id < 0 && r.source < 768 { r.bad = true } else if id != holder - 1 { replace_id(r, pos, if id < 0 { 1 } else { id + 1 }) }
+        return
+    }
+    sound_event(r)
+    let p = r.at
+    if r.source < 768 {
+        let ticks = vint(r)
+        if r.target >= 768 {
+            let bits = float.f32_bits((ticks as f32) / 20.0)
+            replace(r, p, &[(bits >> 24) as u8, (bits >> 16) as u8, (bits >> 8) as u8, bits as u8])
+        }
+    } else {
+        let duration = angle(r)
+        if r.target < 768 {
+            if duration < 0.0 || duration > 100000000.0 { r.bad = true } else {
+                replace_id(r, p, (duration * 20.0 + 0.5) as i32)
+            }
+        }
+    }
+    skip(r, 4)
+    let text = r.at
+    if r.source >= 768 { nbt(r) }
+    if r.target >= 768 && r.source < 768 { replace(r, text, &[8, 0, 0]) }
+    if r.target < 768 && r.source >= 768 { replace(r, text, &[]) }
+}

@@ -1,0 +1,137 @@
+// 1.16.2 replaced fixed-width column biome IDs with a counted list of
+// registry VarInts. Both block palettes use non-straddling 15-bit globals.
+use wire
+
+fn nether_chunk(t: &State, r: &mut Reader) {
+    skip(r, 8)
+    let full = flag(r)
+    let up = r.source < 751
+    let ignore = r.at
+    if up {
+        let _ = flag(r)
+        replace(r, ignore, &[])
+    } else { replace(r, ignore, &[if full { 1 } else { 0 }]) }
+    let mask = vint(r)
+    nbt(r, true)
+    if r.bad || mask < 0 || mask > 65535 {
+        r.bad = true
+        return
+    }
+    if full {
+        flush_to(r, r.at)
+        if up { wire.put_varint(r.out, 1024) } else if count(r, 1024) != 1024 { r.bad = true }
+        for _i in 0..1024 {
+            let biome = if up { int32(r) } else { vint(r) }
+            if r.bad || biome < 0 {
+                r.bad = true
+                return
+            }
+            if up { wire.put_varint(r.out, biome) } else {
+                let id = if t.saved.len() == 0 { biome } else if (biome as usize) < t.saved.len() { t.saved[biome as usize] as i32 } else { 1 }
+                put_bits(r.out, id as u32)
+            }
+        }
+        r.mark = r.at
+    }
+    let start = r.at
+    let size = count(r)
+    let prefix = reserve(r, start)
+    let end = r.end
+    r.end = r.at + size
+    for i in 0..16 {
+        if mask & (1 << i) == 0 { continue }
+        if int16(r) > 4096 { r.bad = true }
+        let bits = byte(r) as usize
+        if bits <= 8 {
+            let width: usize = if bits < 4 { 4 } else { bits }
+            let n = count(r, 1 << width)
+            if n == 0 { r.bad = true }
+            for _j in 0..n {
+                let _ = registry_id(r, Registry.BlockState)
+                if r.bad { return }
+            }
+            let per = 64 / width
+            let longs = (4096 + per - 1) / per
+            if count(r) != longs { r.bad = true }
+            skip(r, longs * 8)
+        } else if bits == 15 && count(r) == 1024 { global_palette(r) } else { r.bad = true }
+        if r.bad { return }
+    }
+    if !done(r) {
+        r.bad = true
+        return
+    }
+    finish_size(r, prefix)
+    r.end = end
+    for _i in 0..count(r) {
+        nbt(r, true)
+        if r.bad { return }
+    }
+}
+
+fn nether_changes(r: &mut Reader, cuts: &mut [usize; >..]) {
+    if r.source >= 751 {
+        let hi = int32(r) as u32 as u64
+        let lo = int32(r) as u32 as u64
+        let packed = ((hi << 32) | lo) as i64
+        let x = (packed >> 42) as i32
+        let z = ((packed << 22) >> 42) as i32
+        let section = (packed & 0xfffff) as i32
+        let _ = flag(r)
+        let n = count(r, 4096)
+        if section >= 16 { r.bad = true }
+        r.out.push(15)
+        put_bits(r.out, x as u32)
+        put_bits(r.out, z as u32)
+        wire.put_varint(r.out, n as i32)
+        for _i in 0..n {
+            let entry = read_long(r)
+            if entry < 0 || entry >> 12 >= 17112 {
+                r.bad = true
+                return
+            }
+            r.out.push((entry >> 4) as u8)
+            r.out.push(((section << 4) | (entry as i32 & 15)) as u8)
+            wire.put_varint(r.out, nether_state(false, (entry >> 12) as i32))
+        }
+        r.mark = r.at
+        return
+    }
+    let x = int32(r)
+    let z = int32(r)
+    if x < -2097152 || x > 2097151 || z < -2097152 || z > 2097151 { r.bad = true }
+    let column = ((x as u64 & 0x3fffff) << 42) | ((z as u64 & 0x3fffff) << 20)
+    let n = count(r, 65536)
+    // Keep the order within each section, including repeated positions.
+    // Counting first bounds fan-out to sixteen packets per column.
+    var changes: [i32; >..] = []
+    var sizes: [usize; 16] = [0; 16]
+    for _i in 0..n {
+        let xz = byte(r) as i32
+        let y = byte(r) as i32
+        let state = nether_state(true, vint(r))
+        if state < 0 || r.bad {
+            r.bad = true
+            return
+        }
+        sizes[(y >> 4) as usize] += 1
+        changes.push(((y >> 4) << 27) | (state << 12) | (xz << 4) | (y & 15))
+    }
+    var sent = false
+    for i in 0..16 {
+        if sizes[i] == 0 { continue }
+        if sent { cuts.push(r.out.len()) }
+        sent = true
+        r.out.push(59)
+        put_bits(r.out, (column >> 32) as u32)
+        put_bits(r.out, column as u32 | i as u32)
+        r.out.push(0)
+        wire.put_varint(r.out, sizes[i] as i32)
+        for j in 0..changes.len() {
+            if (changes[j] >> 27) as usize == i {
+                wire.put_varint(r.out, changes[j] & 0x07ffffff)
+            }
+        }
+    }
+    r.mark = r.at
+}

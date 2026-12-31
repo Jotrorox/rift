@@ -1,0 +1,114 @@
+use translate
+use str
+use wire
+
+fn bridge(t: &mut translate.State, down: bool, packet: &[u8], wanted: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, translate.PLAY, &mut out).is_ok() && str.cmp(&out, wanted) == str.Ordering.Equal
+}
+
+#[test]
+fn legacy_protocol_initial_state_and_respawn() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let old = b"\x23\0\0\0\x01\0\0\0\0\0\x02\x08\x04flat\0"
+    let new = b"\x25\0\0\0\x01\0\0\0\0\0\x02\x08\x04flat\0"
+    var initial: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, old, true, translate.PLAY, &mut initial, &mut cuts).unwrap()
+    assert(cuts.len() == 3 && str.eq(&initial[0..cuts[0]], new))
+    assert(str.starts_with(&initial[cuts[0]..cuts[1]], b"\x54\xb0\x03\x15minecraft:yellow_wool\x12crafting_shapeless"))
+    assert(str.starts_with(&initial[cuts[1]..cuts[2]], b"\x55\x24\x15minecraft:acacia_logs"))
+    assert(str.starts_with(&initial[cuts[2]..initial.len()], b"\x11\x02\x00\x01\x01"))
+    assert(bridge(&mut down, true, new, old))
+    assert(bridge(&mut down, true, &initial[cuts[0]..cuts[1]], ""))
+    assert(bridge(&mut down, true, &initial[cuts[1]..cuts[2]], ""))
+    assert(bridge(&mut down, true, &initial[cuts[2]..initial.len()], ""))
+    assert(bridge(&mut up, true, b"\x35\xff\xff\xff\xff\x01\0\x04flat", b"\x38\xff\xff\xff\xff\x01\0\x04flat"))
+    assert(bridge(&mut down, true, b"\x38\xff\xff\xff\xff\x01\0\x04flat", b"\x35\xff\xff\xff\xff\x01\0\x04flat"))
+    assert(bridge(&mut down, true, &[32, 2, 0, 0, 0, 0], &[30, 2, 0, 0, 0, 0]))
+    assert(bridge(&mut up, true, &[30, 4, 0, 0, 0, 0], &[32, 4, 0, 0, 0, 0]))
+    assert(bridge(&mut down, true, &[32, 9, 0, 0, 0, 0], ""))
+    invalid(&mut up, true, &old[0..old.len() - 1])
+}
+
+#[test]
+fn legacy_recipe_book_aliases() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let yellow = b"\x34\x01\x00\x01\x00\x00\x01\x15minecraft:yellow_wool"
+    assert(bridge(&mut up, true, &[49, 1, 0, 1, 1, 11], yellow))
+    assert(bridge(&mut down, true, yellow, &[49, 1, 0, 1, 1, 11]))
+    assert(bridge(&mut up, false, b"\x16\x04\x15minecraft:yellow_wool\x01", &[18, 4, 11, 1]))
+    assert(bridge(&mut up, false, b"\x1b\x00\x15minecraft:yellow_wool", &[23, 0, 0, 0, 0, 11]))
+    assert(bridge(&mut down, false, &[23, 0, 0, 0, 0, 11], b"\x1b\x00\x15minecraft:yellow_wool"))
+    assert(bridge(&mut up, false, &[27, 1, 1, 0, 1, 0], &[23, 1, 1, 0]))
+    assert(bridge(&mut down, false, &[23, 1, 1, 0], &[27, 1, 1, 0, 0, 0]))
+    assert(bridge(&mut up, true, &[43, 3, 0], ""))
+    // Unknown names for vanilla results are learned from the declaration.
+    let recipe = b"\x54\x01\x0acustom:dye\x12crafting_shapeless\x00\x01\x01\x00\x01\x01\x00\x00\x56\x01\x00"
+    assert(bridge(&mut down, true, recipe, ""))
+    assert(translate.retained_bytes() > baseline)
+    assert(bridge(&mut down, true, b"\x34\x01\x00\x01\x00\x00\x01\x0acustom:dye", &[49, 1, 0, 1, 1, 11]))
+    assert(bridge(&mut down, true, b"\x2d\x04\x0acustom:dye", &[43, 4, 11]))
+    assert(bridge(&mut down, true, &[31, 0, 0, 0, 2, 0, 0, 0, 6], &[29, 0, 0, 0, 2, 0, 0, 0, 6]))
+    assert(bridge(&mut down, false, &[18, 4, 11, 1], b"\x16\x04\x0acustom:dye\x01"))
+    assert(bridge(&mut down, true, &[84, 0], ""))
+    assert(translate.retained_bytes() == baseline)
+    assert(bridge(&mut down, false, &[18, 4, 11, 1], b"\x16\x04\x15minecraft:yellow_wool\x01"))
+    invalid(&mut down, true, b"\x54\x01\x01a\x01b")
+}
+
+#[test]
+fn legacy_command_ids_and_utf16() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    assert(bridge(&mut up, false, b"\x05\x09\x02he", b"\x01\x03/he\0\0"))
+    assert(bridge(&mut up, false, b"\x05\x0a\x08tp \xf0\x9f\x90\x88z", b"\x01\x09/tp \xf0\x9f\x90\x88z\0\0"))
+    assert(bridge(&mut up, true, b"\x0e\x01\x05/help", b"\x10\x09\0\x02\x01\x04help\0"))
+    assert(bridge(&mut up, true, b"\x0e\x01\x03cat", b"\x10\x0a\x03\x03\x01\x03cat\0"))
+    assert(bridge(&mut up, true, &[14, 0], ""))
+    assert(bridge(&mut down, false, b"\x01\x03/he\0\0", b"\x05\0\x02he"))
+    assert(bridge(&mut down, true, b"\x10\0\0\x02\x01\x04help\0", b"\x0e\x01\x05/help"))
+    assert(bridge(&mut down, false, b"\x01\x08/tp a:bl\0\0", b"\x05\x01\x07tp a:bl"))
+    assert(bridge(&mut down, true, b"\x10\x01\x05\x02\x01\x04blue\x01\x02{}", b"\x0e\x01\x06a:blue"))
+    assert(translate.retained_bytes() == baseline)
+    invalid(&mut up, false, &[5, 1, 2, 123])
+}
+
+#[test]
+fn legacy_statistics_effects_and_blocks() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let stats = b"\x07\x02\x0estat.leaveGame\x03\x1estat.mineBlock.minecraft.stone\x02"
+    assert(bridge(&mut up, true, stats, &[7, 2, 8, 0, 3, 0, 1, 2]))
+    assert(bridge(&mut down, true, &[7, 2, 8, 0, 3, 0, 1, 2], stats))
+    assert(bridge(&mut up, true, &[79, 3, 1, 2, 5, 2], &[83, 3, 1, 2, 5, 6]))
+    assert(bridge(&mut down, true, &[83, 3, 1, 2, 5, 6], &[79, 3, 1, 2, 5, 2]))
+    assert(bridge(&mut up, true, &[11, 0, 0, 0, 1, 0, 0, 0, 0, 17], &[11, 0, 0, 0, 1, 0, 0, 0, 0, 2]))
+    assert(bridge(&mut down, true, &[11, 0, 0, 0, 1, 0, 0, 0, 0, 2], &[11, 0, 0, 0, 1, 0, 0, 0, 0, 17]))
+    assert(bridge(&mut up, true, &[16, 0, 0, 0, 0, 0, 0, 0, 9, 1, 4, 5, 17], &[15, 0, 0, 0, 0, 0, 0, 0, 9, 1, 4, 5, 2]))
+    assert(bridge(&mut down, true, &[35, 0, 0, 7, 209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0], &[33, 0, 0, 7, 209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 1, 0]))
+    invalid(&mut up, true, &[11, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 1])
+    legacy_unload(&mut up, 0)
+    converted(&mut up, true, &[29, 0, 0, 0, 0, 0, 0, 0, 9], &[31, 0, 0, 0, 0, 0, 0, 0, 9])
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_overlapping_completions() {
+    var up = translate.new(393, 340)
+    for i in 0..19 {
+        converted(&mut up, false, &[5, i as u8, 1, 97], b"\x01\x02/a\0\0")
+    }
+    for _i in 0..3 {
+        converted(&mut up, true, b"\x0e\x01\x02/a", "")
+    }
+    for i in 3..19 {
+        converted(&mut up, true, b"\x0e\x01\x02/a", &[16, i as u8, 0, 1, 1, 1, 97, 0])
+    }
+    converted(&mut up, true, &[14, 0], "")
+}

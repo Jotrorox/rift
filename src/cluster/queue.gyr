@@ -1,0 +1,643 @@
+// One ordered stream of desired session states per proxy. Only one batch
+// is in flight for an owner. Re-sending it after an election is safe because
+// the applied epoch and sequence are themselves part of the checkpoint.
+use bus
+use bytes
+use config
+use control
+use hal.timer
+use managed
+use os.clock
+use os.sys
+use players
+use raft
+
+const TIMEOUT_US: u64 = 3000000
+struct Intent {
+    id: u64, active: u16, pending: u16, ticket: u16, priority: i32, bypass: bool, cap_bypass: bool,
+    destination: usize, line: usize,
+    version: u64, ack: u64, request: u64, queue_until: u64, reserve_until: u64,
+    dirty: bool, identity: Identity, claim_until: u64,
+}
+const EMPTY_INTENT: Intent = Intent {
+    id: 0, active: 0, pending: 0, ticket: 0, priority: 0, bypass: false, cap_bypass: false,
+    destination: 0, line: 0,
+    version: 0, ack: 0, request: 0, queue_until: 0, reserve_until: 0, dirty: false,
+    identity: UNCLAIMED, claim_until: 0,
+}
+struct SentSlot { slot: usize, version: u64 }
+struct Proposal { packet: [u8; ..BATCH_MAX], index: u64, term: u64 }
+const NO_PROPOSAL: Proposal = Proposal { packet: [], index: 0, term: 0 }
+
+static var DESIRED: [Intent; players.MAX] = [EMPTY_INTENT; players.MAX]
+static var DIRTY: [u16; players.MAX] = [0; players.MAX]
+static var FIRST: usize = 0
+static var CHANGED: usize = 0
+static var VERSION_ID: u64 = 0
+static var BOOT: u64 = 0
+static var REGISTERED: bool = false
+static var FLIGHT: [u8; ..BATCH_MAX] = []
+static var TRANSMITTED: [SentSlot; ..BATCH] = []
+static var RETRY_AT: u64 = 0
+static var CLEAN_AT: u64 = 0
+static var STAGED: [Proposal; OWNERS] = [NO_PROPOSAL; OWNERS]
+static var UNMETERED: [u16; players.MAX] = [0; players.MAX]
+static var REPORTED: bool = false
+
+pub fn queues_enabled() -> bool { LIVE.queues }
+pub fn queue_limit() -> usize { QUEUE_LIMIT }
+
+// Routing and host-side checks must use the committed limits too. A
+// partially rolled-out file can already contain a lower or higher cap.
+pub fn queue_capacity(to: usize, group: usize, member_only: bool = false) -> usize {
+    if to >= config.NBACKENDS || group >= config.NBACKENDS { return 0 }
+    let dest = &DESTINATIONS[LOCAL_CODES[to] as usize]
+    let base = LOCAL_CODES[group]
+    if base == 0 || dest.group != base { return 0 }
+    if member_only || dest.direct != 0 { dest.direct } else { DESTINATIONS[base as usize].pooled }
+}
+
+fn owner_ready() -> bool { leased() && recent_quorum() }
+
+fn mark(slot: usize) {
+    let d = &mut DESIRED[slot]
+    VERSION_ID += 1
+    d.version = VERSION_ID
+    if d.dirty { return }
+    DIRTY[(FIRST + CHANGED) % players.MAX] = slot as u16
+    CHANGED += 1
+    d.dirty = true
+}
+
+fn prepare(slot: usize) {
+    if DESIRED[slot].id == players.SLOTS[slot].id { return }
+    let dirty = DESIRED[slot].dirty
+    DESIRED[slot] = EMPTY_INTENT
+    DESIRED[slot].id = players.SLOTS[slot].id
+    DESIRED[slot].dirty = dirty
+    UNMETERED[slot] = 0
+}
+
+fn assigned(slot: usize) -> Option<usize> {
+    if LIVE.id == 0 || slot >= players.MAX { return None }
+    let i = seat_number(LIVE.id, slot)
+    let id = seat_at(i).id
+    if id == 0 || id != players.SLOTS[slot].id { None } else { Some(i) }
+}
+
+// A committed ticket can still be visible after a local cancellation.
+// Count the other waiters when estimating the replacement's position
+// and checking the limit, including a line exactly at its limit.
+fn holds_ticket(slot: usize, code: u16) -> bool {
+    let i = match assigned(slot) { Some(i) => i, None => return false }
+    seat_at(i).ticket == code
+}
+
+fn other_waiters(slot: usize, code: u16) -> usize {
+    let n = WAITING[code as usize]
+    if n > 0 && holds_ticket(slot, code) { n - 1 } else { n }
+}
+
+pub fn queue_enter(slot: usize, group: usize, priority: i32) -> bool {
+    if !owner_ready() || group >= config.NBACKENDS || slot >= players.MAX || !players.SLOTS[slot].joined { return false }
+    let code = LOCAL_CODES[group]
+    if !open_line(code as usize) || other_waiters(slot, code) >= QUEUE_LIMIT { return false }
+    prepare(slot)
+    // Prior to the first agreed layout every reservation also promotes
+    // its owner's ticket. Wait for all peers to use destination-aware
+    // ordering before recording a ticket during an unrelated transfer.
+    if DESIRED[slot].pending != 0 && QUEUE_INDEX == 0 { return false }
+    DESIRED[slot].ticket = code
+    DESIRED[slot].line = group
+    DESIRED[slot].priority = priority
+    mark(slot)
+    DESIRED[slot].request = DESIRED[slot].version
+    DESIRED[slot].queue_until = clock.monotonic_us() + TIMEOUT_US
+    true
+}
+
+pub fn queue_leave(slot: usize) {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 { return }
+    DESIRED[slot].ticket = 0
+    DESIRED[slot].request = 0
+    DESIRED[slot].queue_until = 0
+    mark(slot)
+}
+
+pub fn queue_pending(slot: usize) -> bool {
+    slot < players.MAX && DESIRED[slot].ticket != 0 && DESIRED[slot].ack < DESIRED[slot].request
+}
+
+pub fn queue_accepted(slot: usize) -> bool {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
+    holds_ticket(slot, DESIRED[slot].ticket)
+}
+
+pub fn queue_position(slot: usize) -> usize {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 { return 0 }
+    let target = DESIRED[slot].ticket
+    if queue_pending(slot) { return other_waiters(slot, target) + 1 }
+    let i = match assigned(slot) { Some(j) => j, None => return 0 }
+    let s = seat_at(i)
+    if s.ticket != target { return 0 }
+    ticket_rank((i + 1) as u32, &s)
+}
+
+pub fn queue_waiting(group: usize) -> usize {
+    if group < config.NBACKENDS { WAITING[LOCAL_CODES[group] as usize] } else { 0 }
+}
+
+pub fn queue_room(slot: usize, to: usize) -> bool {
+    if to >= config.NBACKENDS || slot >= players.MAX || !owner_ready() || DESIRED[slot].pending != 0 { return false }
+    has_room(LOCAL_CODES[to] as usize, DESIRED[slot].active, managed.admission_members(to))
+}
+
+pub fn queue_turn(slot: usize) -> bool {
+    if slot >= players.MAX || DESIRED[slot].ticket == 0 || queue_pending(slot) { return false }
+    let i = match assigned(slot) { Some(j) => j, None => return false }
+    HEAD[DESIRED[slot].ticket as usize] == i + 1 && owner_ready()
+}
+
+// Never open the backend socket on a speculative grant. A cancelled wait
+// also has a supervisor deadline, independent of the player task's lifetime.
+pub async fn reserve(slot: usize, to: usize, group: usize, bypass: bool) -> bool {
+    if slot >= players.MAX || to >= config.NBACKENDS || group >= config.NBACKENDS ||
+        !players.SLOTS[slot].active { return false }
+    let code = LOCAL_CODES[to]
+    let base = LOCAL_CODES[group] as usize
+    if code == 0 || base == 0 || DESTINATIONS[code as usize].group as usize != base { return false }
+    prepare(slot)
+    DESIRED[slot].destination = to
+    if !feature(QUEUE_FEATURE) && DESTINATIONS[code as usize].direct == 0 {
+        UNMETERED[slot] = code
+        return true
+    }
+    let id = players.SLOTS[slot].id
+    let until = clock.monotonic_us() + TIMEOUT_US
+    // A follower can be applying another owner's batch between our login
+    // and reservation. A short gap in its quorum evidence is not evidence
+    // of a full backend. Recheck the slot and the lease after yielding.
+    while leased() && !recent_quorum() && clock.monotonic_us() < until { await timer.after(5.ms()) }
+    let active = DESIRED[slot].active
+    if !players.SLOTS[slot].active || players.SLOTS[slot].id != id || !owner_ready() ||
+        LOCAL_CODES[to] != code || DESTINATIONS[code as usize].group as usize != base ||
+        clock.monotonic_us() >= until || (!bypass && (!has_room(code as usize, active, managed.admission_members(to)) ||
+        (WAITING[base] > 0 && !retains_group(active, base) && !queue_turn(slot)))) { return false }
+    if DESIRED[slot].pending != 0 { return false }
+    DESIRED[slot].pending = code
+    DESIRED[slot].reserve_until = until
+    DESIRED[slot].bypass = bypass
+    mark(slot)
+    let request = DESIRED[slot].version
+    while (DESIRED[slot].ack < request || !owner_ready()) && DESIRED[slot].reserve_until == until &&
+        clock.monotonic_us() < until {
+        await timer.after(5.ms())
+    }
+    if DESIRED[slot].id != id || DESIRED[slot].reserve_until != until { return false }
+    DESIRED[slot].reserve_until = 0
+    if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
+        if let Some(i) = assigned(slot) {
+            if seat_at(i).pending == code { return true }
+        }
+    }
+    release(slot, to)
+    false
+}
+
+pub fn release(slot: usize, to: usize) {
+    if slot >= players.MAX || to >= config.NBACKENDS { return }
+    UNMETERED[slot] = 0
+    if DESIRED[slot].pending == 0 || DESIRED[slot].pending != LOCAL_CODES[to] { return }
+    cancel_reservation(slot)
+}
+
+fn cancel_reservation(slot: usize) {
+    DESIRED[slot].pending = 0
+    DESIRED[slot].reserve_until = 0
+    mark(slot)
+}
+
+pub fn joined(slot: usize, to: usize) {
+    if !LIVE.queues || slot >= players.MAX || to >= config.NBACKENDS || DESIRED[slot].id == 0 { return }
+    prepare(slot)
+    let d = &mut DESIRED[slot]
+    let code = LOCAL_CODES[to]
+    d.active = if feature(QUEUE_FEATURE) || DESTINATIONS[code as usize].direct != 0 { code } else { 0 }
+    UNMETERED[slot] = 0
+    d.pending = 0
+    d.ticket = 0
+    d.request = 0
+    d.reserve_until = 0
+    d.queue_until = 0
+    mark(slot)
+}
+
+pub fn depart(slot: usize) {
+    if !coordinated() || slot >= players.MAX || DESIRED[slot].id == 0 { return }
+    let d = &mut DESIRED[slot]
+    UNMETERED[slot] = 0
+    d.identity = UNCLAIMED
+    d.claim_until = 0
+    d.active = 0
+    d.pending = 0
+    d.ticket = 0
+    d.request = 0
+    d.reserve_until = 0
+    d.queue_until = 0
+    mark(slot)
+}
+
+fn expire_waits(now: u64) {
+    if now < CLEAN_AT { return }
+    CLEAN_AT = now + 100000
+    for i in 0..players.limit() {
+        let d = &DESIRED[i]
+        if d.claim_until != 0 && now >= d.claim_until { depart(i); continue }
+        if d.queue_until != 0 && now >= d.queue_until && queue_pending(i) { queue_leave(i) }
+        if d.reserve_until != 0 && now >= d.reserve_until && d.pending != 0 { cancel_reservation(i) }
+    }
+}
+
+fn batch_header(kind: u8, epoch: u64, sequence: u64) {
+    var header: [u8; HEADER] = [0; HEADER]
+    header[0] = kind
+    header[1] = LIVE.id as u8
+    bytes.set_u64be(&mut header, 2, epoch)
+    bytes.set_u64be(&mut header, 10, sequence)
+    FLIGHT.clear()
+    FLIGHT.extend(&header)
+    if kind == NAMED_CHANGES || kind == SETTLED {
+        var index: [u8; 8] = [0; 8]
+        bytes.set_u64be(&mut index, 0, QUEUE_INDEX)
+        FLIGHT.extend(&index)
+    }
+    RETRY_AT = 0
+}
+
+fn append_change(item: &[u8], named: bool, members: usize) {
+    FLIGHT.extend(item)
+    if named {
+        FLIGHT.push((members >> 8) as u8)
+        FLIGHT.push(members as u8)
+    }
+}
+
+fn batch() {
+    let named = LIVE.queues && feature(QUEUE_FEATURE)
+    batch_header(if named { NAMED_CHANGES } else { CHANGES }, BOOT, BATCHES[LIVE.id] + 1)
+    var records: usize = 0
+    while CHANGED > 0 && records < BATCH {
+        let slot = DIRTY[FIRST] as usize
+        let reentered = queue_pending(slot) && holds_ticket(slot, DESIRED[slot].ticket)
+        if reentered && records + 2 > BATCH { break }
+        FIRST = (FIRST + 1) % players.MAX
+        CHANGED -= 1
+        let d = &mut DESIRED[slot]
+        d.dirty = false
+        var item: [u8; ITEM] = [0; ITEM]
+        bytes.set_u16be(&mut item, 0, slot as u16)
+        bytes.set_u64be(&mut item, 2, d.id)
+        bytes.set_u16be(&mut item, 10, d.active)
+        bytes.set_u16be(&mut item, 12, d.pending)
+        bytes.set_i32be(&mut item, 16, d.priority)
+        item[20] = if d.bypass { 1 } else { 0 }
+        if d.cap_bypass { item[20] |= 2 }
+        for i in 0..12 { item[21 + i] = d.identity.name[i] }
+        for i in 0..16 { item[33 + i] = d.identity.uuid[i] }
+        // Only the owner observes which instances are registered.
+        // Replicate that bound so all state machines apply the same
+        // check without inspecting their own view of the fleet.
+        let members = if !named || d.pending == 0 { 0 } else { managed.admission_members(d.destination) }
+        if reentered {
+            // A leave and re-entry in one executor turn would otherwise
+            // collapse into an unchanged ticket and retain the old rank.
+            // Apply both in the same log entry, even on legacy peers.
+            append_change(&item, named, members)
+            records += 1
+        }
+        bytes.set_u16be(&mut item, 14, d.ticket)
+        append_change(&item, named, members)
+        records += 1
+        TRANSMITTED.push(SentSlot { slot: slot, version: d.version })
+    }
+}
+
+// Publish the local acknowledgement with the committed seat image. If we
+// wait until the next owner tick, /queue counts the same ticket twice for
+// one turn, once in WAITING and once as an uncommitted request.
+fn acknowledge_admission() {
+    if !REGISTERED || EPOCHS[LIVE.id] != BOOT || FLIGHT.len() == 0 ||
+        bytes.get_u64be(&FLIGHT, 10) > BATCHES[LIVE.id] { return }
+    for k in 0..TRANSMITTED.len() {
+        let sent = TRANSMITTED[k]
+        let d = &mut DESIRED[sent.slot]
+        d.ack = sent.version
+        if d.request == 0 || d.request > sent.version { continue }
+        d.queue_until = 0
+        if let Some(i) = assigned(sent.slot) {
+            if seat_at(i).ticket == d.ticket { continue }
+        }
+        d.ticket = 0
+        d.request = 0
+    }
+    TRANSMITTED.clear()
+    FLIGHT.clear()
+}
+
+fn report_unmetered() {
+    for slot in 0..players.limit() {
+        let p = &players.SLOTS[slot]
+        if !p.active { continue }
+        let pending = UNMETERED[slot]
+        if !p.joined && pending == 0 { continue }
+        prepare(slot)
+        let d = &mut DESIRED[slot]
+        if p.joined && p.backend < config.MAX_BACKENDS && d.active == 0 {
+            d.active = LOCAL_CODES[p.backend]
+        }
+        if pending != 0 { d.pending = pending }
+        mark(slot)
+    }
+    REPORTED = true
+}
+
+// A submitted packet can lose a race with a layout edit. The old
+// sequence is either acknowledged already or the log ignored it. Reissue
+// the latter only after checking each outstanding destination by name.
+fn refresh_intents() {
+    if !LIVE.queues || !REGISTERED || EPOCHS[LIVE.id] != BOOT { return }
+    acknowledge_admission()
+    if FLIGHT.len() != 0 && !current_batch(&FLIGHT) {
+        for item in TRANSMITTED { mark(item.slot) }
+        TRANSMITTED.clear()
+        FLIGHT.clear()
+    }
+    for slot in 0..players.limit() {
+        let d = &DESIRED[slot]
+        // A removed capacity closes the line even if its name and code
+        // survive. Do not recreate the old ticket on a later seat release.
+        if d.ticket != 0 && (LOCAL_CODES[d.line] != d.ticket || !open_line(d.ticket as usize)) {
+            queue_leave(slot)
+        }
+        if d.pending == 0 { continue }
+        if let Some(i) = assigned(slot) {
+            if seat_at(i).pending == d.pending { continue }
+        }
+        if LOCAL_CODES[d.destination] != d.pending || DESTINATIONS[d.pending as usize].group == 0 {
+            cancel_reservation(slot)
+        }
+    }
+}
+
+fn stage_batch(owner: usize, data: &[u8]) -> bool {
+    if !coordinated() || !active_leader() || !allocated(owner) || owner == EDIT.retiring || EXPIRING[owner] != 0 ||
+        witness(owner) || !valid_batch(owner, data) { return false }
+    if bytes.get_u64be(data, 2) != EPOCHS[owner] { return true }
+    if !current_batch(data) || data[0] != REGISTER && bytes.get_u64be(data, 10) != BATCHES[owner] + 1 { return true }
+    let s = &mut STAGED[owner]
+    if s.packet.len() > 0 && s.term == TERM && (s.index == 0 || s.index > APPLIED) {
+        return equal_bytes(&s.packet, data)
+    }
+    s.packet.clear()
+    s.packet.extend(data)
+    s.index = 0
+    s.term = TERM
+    true
+}
+
+fn owner_tick() {
+    let now = clock.monotonic_us()
+    expire_waits(now)
+    if !recent_quorum() || FENCED { return }
+    if BOOT == 0 {
+        var seed: [u8; 8] = [0; 8]
+        sys.random(&mut seed)
+        BOOT = bytes.get_u64be(&seed, 0).max(1)
+    }
+    if EPOCHS[LIVE.id] != BOOT {
+        if REGISTERED { fatal("another process assumed this proxy's queue identity") }
+        if FLIGHT.len() == 0 || bytes.get_u64be(&FLIGHT, 2) != EPOCHS[LIVE.id] {
+            batch_header(REGISTER, EPOCHS[LIVE.id], BOOT)
+        }
+    } else {
+        if !REGISTERED {
+            REGISTERED = true
+            FLIGHT.clear()
+        }
+        if LEADER == LIVE.id { renew(now) }
+        if !leased() { return }
+        if TRACKING[LIVE.id] && !REPORTED { report_unmetered() }
+        if FLIGHT.len() == 0 && CHANGED != 0 { batch() }
+        if FLIGHT.len() == 0 && TRACKING[LIVE.id] { batch_header(SETTLED, BOOT, BATCHES[LIVE.id] + 1) }
+    }
+    if FLIGHT.len() == 0 || now < RETRY_AT { return }
+    RETRY_AT = now + 200000
+    if LEADER == LIVE.id {
+        let _ = stage_batch(LIVE.id, &FLIGHT)
+    } else if let Some(i) = member(label(LEADER)) {
+        let _ = bus.send_action(i, "admission", "", &FLIGHT)
+    }
+}
+
+fn submit_admission(node: &mut raft.Node) {
+    submit_expiry(node)
+    if LIVE.queues { submit_layout(node) }
+    if !is_witness() { check_owner(); owner_tick() }
+    for i in 1..OWNERS {
+        let s = &mut STAGED[i]
+        if s.packet.len() == 0 { continue }
+        if !allocated(i) || i == EDIT.retiring || EXPIRING[i] != 0 || s.term != raft.term(node) ||
+            LIVE.id != raft.leader(node) || (s.index != 0 && s.index <= APPLIED) {
+            s.packet.clear()
+            continue
+        }
+        if s.index != 0 || !recent_quorum() { continue }
+        var entry: [u8; ..BATCH_MAX + 1] = []
+        entry.push(ADMISSION)
+        entry.extend(&s.packet)
+        s.index = submit_log(node, &entry).unwrap_or(0)
+    }
+}
+
+// The last player can release its seat in the same executor turn that
+// observes an empty gateway. Allow that release to reach the log before
+// leaving a healthy group, without extending the operator's drain deadline.
+pub async fn shutdown(until: u64) {
+    drain_summary()
+    while (awaiting_successor() || services_draining()) && !control.forced() && clock.monotonic_us() < until {
+        await timer.after(10.ms())
+    }
+    if !coordinated() || !REGISTERED { return }
+    let end = until.min(clock.monotonic_us() + TIMEOUT_US)
+    while CHANGED != 0 || FLIGHT.len() != 0 {
+        // Leadership may be changing as this peer hands off. Give the
+        // new leader time to commit the final departure batch.
+        if control.forced() || partitioned() || clock.monotonic_us() >= end { return }
+        await timer.after(10.ms())
+    }
+}
+
+// One order-statistic AVL tree per queue. Both a rank query and removing
+// the head visit a logarithmic number of seats, even for one busy group.
+// Subtree sizes, parent links and heights are rebuilt on snapshot install.
+fn taking_turn(s: &Seat) -> bool {
+    s.pending != 0 && (QUEUE_INDEX == 0 || DESTINATIONS[s.pending as usize].group == s.ticket)
+}
+
+fn ahead(a: &Seat, b: &Seat) -> bool {
+    let active = taking_turn(a)
+    if active != taking_turn(b) { return active }
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.order != b.order { return a.order < b.order }
+    a.owner < b.owner || (a.owner == b.owner && a.slot < b.slot)
+}
+
+fn ticket(link: u32) -> Seat {
+    if link == 0 { VACANT } else { seat_at(link as usize - 1) }
+}
+
+fn first_ticket(root: u32) -> u32 {
+    var link = root
+    while link != 0 {
+        let left = ticket(link).left
+        if left == 0 { break }
+        link = left
+    }
+    link
+}
+
+fn ticket_rank(link: u32, s: &Seat) -> usize {
+    var rank = ticket(s.left).size as usize + 1
+    var child = link
+    var at = s.parent
+    while at != 0 {
+        let parent = ticket(at)
+        if parent.right == child { rank += ticket(parent.left).size as usize + 1 }
+        child = at
+        at = parent.parent
+    }
+    rank
+}
+
+fn ticket_parent(link: u32, parent: u32) {
+    if link == 0 { return }
+    var child = ticket(link)
+    child.parent = parent
+    write_seat(link as usize - 1, child)
+}
+
+fn attach_ticket(group: usize, parent: u32, old: u32, child: u32) {
+    if parent == 0 { ROOTS[group] = child; return }
+    var p = ticket(parent)
+    if p.left == old { p.left = child } else { p.right = child }
+    write_seat(parent as usize - 1, p)
+}
+
+fn store_ticket(link: u32, s: Seat) {
+    var next = s
+    let a = ticket(s.left)
+    let b = ticket(s.right)
+    next.height = a.height.max(b.height) + 1
+    next.size = a.size + b.size + 1
+    write_seat(link as usize - 1, next)
+}
+
+// Lift one child, moving its inner subtree under the former root.
+fn rotate_ticket(link: u32, lift_left: bool) {
+    var s = ticket(link)
+    let child = if lift_left { s.left } else { s.right }
+    var p = ticket(child)
+    attach_ticket(s.ticket as usize, s.parent, link, child)
+    p.parent = s.parent
+    s.parent = child
+    if lift_left {
+        s.left = p.right
+        ticket_parent(s.left, link)
+        p.right = link
+    } else {
+        s.right = p.left
+        ticket_parent(s.right, link)
+        p.left = link
+    }
+    store_ticket(link, s)
+    store_ticket(child, p)
+}
+
+fn fix_tickets(start: u32) {
+    var link = start
+    while link != 0 {
+        let s = ticket(link)
+        let a = ticket(s.left)
+        let b = ticket(s.right)
+        if a.height > b.height + 1 {
+            if ticket(a.right).height > ticket(a.left).height { rotate_ticket(s.left, false) }
+            rotate_ticket(link, true)
+        } else if b.height > a.height + 1 {
+            if ticket(b.left).height > ticket(b.right).height { rotate_ticket(s.right, true) }
+            rotate_ticket(link, false)
+        } else {
+            var next = s
+            next.height = a.height.max(b.height) + 1
+            next.size = a.size + b.size + 1
+            write_seat(link as usize - 1, next)
+        }
+        link = s.parent
+    }
+}
+
+fn insert_ticket(i: usize, s: Seat) {
+    let group = s.ticket as usize
+    let link = (i + 1) as u32
+    var entry = s
+    var parent = ROOTS[group]
+    entry.height = 1
+    entry.size = 1
+    while parent != 0 {
+        var p = ticket(parent)
+        let left = ahead(&entry, &p)
+        let child = if left { p.left } else { p.right }
+        if child != 0 { parent = child; continue }
+        if left { p.left = link } else { p.right = link }
+        write_seat(parent as usize - 1, p)
+        break
+    }
+    if parent == 0 { ROOTS[group] = link }
+    entry.parent = parent
+    write_seat(i, entry)
+    WAITING[group] += 1
+    if HEAD[group] == 0 || ahead(&s, &ticket(HEAD[group] as u32)) { HEAD[group] = i + 1 }
+    fix_tickets(parent)
+}
+
+fn remove_ticket(i: usize, s: &Seat) {
+    let group = s.ticket as usize
+    let link = (i + 1) as u32
+    var repair = s.parent
+    if s.left == 0 || s.right == 0 {
+        let child = if s.left == 0 { s.right } else { s.left }
+        attach_ticket(group, s.parent, link, child)
+        ticket_parent(child, s.parent)
+    } else {
+        // Move the successor's links only. Its claim, owner and slot stay
+        // put, so no client can acquire a different connection's ticket.
+        let replacement = first_ticket(s.right)
+        var r = ticket(replacement)
+        if r.parent == link {
+            repair = replacement
+        } else {
+            repair = r.parent
+            attach_ticket(group, r.parent, replacement, r.right)
+            ticket_parent(r.right, r.parent)
+            r.right = s.right
+            ticket_parent(r.right, replacement)
+        }
+        r.left = s.left
+        ticket_parent(r.left, replacement)
+        r.parent = s.parent
+        attach_ticket(group, s.parent, link, replacement)
+        write_seat(replacement as usize - 1, r)
+    }
+    WAITING[group] -= 1
+    fix_tickets(repair)
+    if HEAD[group] == i + 1 { HEAD[group] = first_ticket(ROOTS[group]) as usize }
+}

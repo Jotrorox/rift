@@ -13,12 +13,13 @@ import java.util.Set;
  * An immutable, sorted, duplicate-free set of {@code key=value} pairs: the conditions a node applies
  * under, or the active contexts a check runs in.
  *
- * <p>Keys are 1 to 64 bytes of {@code [a-z0-9_.:-]}; values are 1 to 256 bytes without control
+ * <p>Keys are 1 to 64 bytes of {@code [a-z0-9_.:-]}. Values are 1 to 256 bytes without control
  * characters, {@code ;} or {@code =}. ASCII letters in both are lowercased. A key may have several
  * values. A node's contexts apply when every pair is in the active set ({@link #isSubsetOf}).
  *
- * <p>{@link #toString()} is the canonical form {@code k=v;k2=v2}, sorted by key then value; the
- * empty set is {@code ""}.
+ * <p>{@link #toString()} is the canonical form {@code k=v k2=v2}, sorted by key then value; the
+ * empty set is {@code ""}. Pairs containing spaces, quotes or backslashes use the proxy's
+ * double-quoted command syntax.
  */
 public final class ContextSet implements Iterable<ContextSet.Pair> {
     /** The backend name a player is on, such as {@code lobby-2} for an instance. */
@@ -69,6 +70,15 @@ public final class ContextSet implements Iterable<ContextSet.Pair> {
         return EMPTY;
     }
 
+    /** Validate and normalize a key an external calculator may report to the proxy. */
+    public static String customKey(String key) {
+        String normalized = normalizeKey(key);
+        if (RESERVED.contains(normalized)) {
+            throw new IllegalArgumentException("Reserved context key " + normalized);
+        }
+        return normalized;
+    }
+
     /**
      * @param key the context key
      * @param value the context value
@@ -81,7 +91,7 @@ public final class ContextSet implements Iterable<ContextSet.Pair> {
     /**
      * Parse the canonical form; the empty string is the empty set.
      *
-     * @param canonical {@code k=v;k2=v2}
+     * @param canonical {@code k=v k2=v2}
      * @return the set
      * @throws IllegalArgumentException when a pair is malformed or invalid
      */
@@ -90,12 +100,35 @@ public final class ContextSet implements Iterable<ContextSet.Pair> {
         if (canonical.isEmpty()) {
             return EMPTY;
         }
-        for (String pair : canonical.split(";", -1)) {
+        int at = 0;
+        while (at < canonical.length()) {
+            String pair;
+            if (canonical.charAt(at) == '"') {
+                StringBuilder decoded = new StringBuilder();
+                at++;
+                while (at < canonical.length() && canonical.charAt(at) != '"') {
+                    char c = canonical.charAt(at++);
+                    if (c == '\\' && at < canonical.length()
+                            && (canonical.charAt(at) == '"' || canonical.charAt(at) == '\\')) {
+                        c = canonical.charAt(at++);
+                    }
+                    decoded.append(c);
+                }
+                if (at == canonical.length()) throw Names.invalid("context set", canonical, "unclosed quote");
+                at++;
+                pair = decoded.toString();
+            } else {
+                int end = canonical.indexOf(' ', at);
+                if (end < 0) end = canonical.length();
+                pair = canonical.substring(at, end);
+                at = end;
+            }
             int equals = pair.indexOf('=');
-            if (equals < 0) {
-                throw Names.invalid("context set", canonical, "expected k=v;k2=v2");
+            if (equals < 0 || (at < canonical.length() && (canonical.charAt(at) != ' ' || at + 1 == canonical.length()))) {
+                throw Names.invalid("context set", canonical, "expected k=v k2=v2");
             }
             builder.add(pair.substring(0, equals), pair.substring(equals + 1));
+            at++;
         }
         return builder.build();
     }
@@ -248,15 +281,20 @@ public final class ContextSet implements Iterable<ContextSet.Pair> {
         return pairs.hashCode();
     }
 
-    /** @return the canonical form {@code k=v;k2=v2} */
+    /** @return the canonical form {@code k=v k2=v2} */
     @Override
     public String toString() {
         StringBuilder text = new StringBuilder();
         for (Pair pair : pairs) {
             if (!text.isEmpty()) {
-                text.append(';');
+                text.append(' ');
             }
-            text.append(pair.key).append('=').append(pair.value);
+            if (pair.value.indexOf(' ') >= 0 || pair.value.indexOf('"') >= 0 || pair.value.indexOf('\\') >= 0) {
+                text.append('"').append(pair.key).append('=')
+                        .append(pair.value.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+            } else {
+                text.append(pair.key).append('=').append(pair.value);
+            }
         }
         return text.toString();
     }
@@ -324,7 +362,7 @@ public final class ContextSet implements Iterable<ContextSet.Pair> {
     }
 
     private static String normalizeKey(String key) {
-        return Names.key("context key", key);
+        return Names.contextKey(key);
     }
 
     private static String normalizeValue(String value) {

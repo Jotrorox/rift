@@ -1,15 +1,19 @@
 package io.github.jotrorox.rift.permissions.client;
 
+import io.github.jotrorox.rift.messaging.Json;
+
 import io.github.jotrorox.rift.permissions.CompiledSubject;
 import io.github.jotrorox.rift.permissions.Node;
 import io.github.jotrorox.rift.permissions.SubjectRef;
 import io.github.jotrorox.rift.permissions.Uuids;
-import io.github.jotrorox.rift.permissions.client.Json.Arr;
-import io.github.jotrorox.rift.permissions.client.Json.Null;
-import io.github.jotrorox.rift.permissions.client.Json.Num;
-import io.github.jotrorox.rift.permissions.client.Json.Obj;
-import io.github.jotrorox.rift.permissions.client.Json.Str;
+import io.github.jotrorox.rift.messaging.Json.Arr;
+import io.github.jotrorox.rift.messaging.Json.Null;
+import io.github.jotrorox.rift.messaging.Json.Num;
+import io.github.jotrorox.rift.messaging.Json.Obj;
+import io.github.jotrorox.rift.messaging.Json.Str;
 import java.util.List;
+import java.util.NavigableSet;
+import java.util.TreeSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -28,12 +32,20 @@ import java.util.UUID;
 final class Fallback {
     private static final Set<String> MEMBERS = Set.of("groups", "users");
 
+    private final NavigableSet<Long> expiries = new TreeSet<>();
     private final Map<String, Compiler.Group> groups;
     private final Map<UUID, Compiler.User> users;
 
     private Fallback(Map<String, Compiler.Group> groups, Map<UUID, Compiler.User> users) {
         this.groups = groups;
         this.users = users;
+        groups.values().forEach(g -> g.nodes().forEach(n -> n.expiresAt().ifPresent(expiries::add)));
+        users.values().forEach(u -> u.nodes().forEach(n -> n.expiresAt().ifPresent(expiries::add)));
+    }
+
+    long nextExpiry(long now) {
+        Long next = expiries.higher(now);
+        return next == null ? Long.MAX_VALUE : next;
     }
 
     /**
@@ -71,10 +83,18 @@ final class Fallback {
             Obj user = object(item, "user");
             UUID uuid = Uuids.parse(string(user.get("uuid"), "uuid"));
             Json primary = user.get("primary_group");
-            users.put(uuid, new Compiler.User(uuid,
-                    primary == null || primary instanceof Null ? null : string(primary, "primary_group"), nodes(user)));
+            String name = primary == null || primary instanceof Null ? null
+                    : new SubjectRef.Group(string(primary, "primary_group")).name();
+            if (users.put(uuid, new Compiler.User(uuid, name, nodes(user))) != null) {
+                throw new IllegalArgumentException("user " + Uuids.toHex(uuid) + " is listed twice");
+            }
         }
         Fallback fallback = new Fallback(Map.copyOf(groups), Map.copyOf(users));
+        try {
+            Compiler.compile(new Compiler.User(new UUID(0, 0), null, List.of()), groups, 0, 0);
+        } catch (IllegalStateException e) {
+            throw new IllegalArgumentException("unlisted users: " + e.getMessage(), e);
+        }
         for (UUID uuid : users.keySet()) {
             try {
                 fallback.subject(uuid, 0);

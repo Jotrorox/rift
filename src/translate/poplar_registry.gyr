@@ -1,0 +1,123 @@
+use link.Fault
+use str
+use wire
+
+const POPLAR_DEFAULTS: [u8] = comptime io.read_bytes("data/translation/poplar.nbt")
+static POPLAR_REGISTRIES: [&[u8]; 3] = [
+    "minecraft:worldgen/block_state_provider",
+    "minecraft:block_transformer",
+    "minecraft:decorated_pot_pattern",
+]
+
+fn poplar_group(key: &[u8]) -> u8 {
+    for i in 0..POPLAR_REGISTRIES.len() {
+        if str.eq(key, POPLAR_REGISTRIES[i]) { return 1 << (i as u8) }
+    }
+    0
+}
+
+fn poplar_config(t: &mut State, source: i32, to: i32, sent: i32, body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if source == 777 && sent == 10 { return Ok(()) }
+    let id = if source == 777 && sent > 10 { sent - 1 } else { sent }
+    if id > 19 { return Err(Fault.Invalid) }
+    let target = if to == 777 && id >= 10 { id + 1 } else { id }
+    if to == 777 && (id == 3 || id == 13) {
+        for i in 0..POPLAR_REGISTRIES.len() {
+            if t.registries & (1 << (i as u8)) == 0 {
+                if !registry_default(out, POPLAR_REGISTRIES[i], false, &POPLAR_DEFAULTS) { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+            }
+        }
+        t.registries = if id == 3 { 0 } else { 7 }
+    }
+    if id == 7 || id == 13 { return poplar_data(t, source, to, id, body, out, target) }
+    wire.put_varint(out, target)
+    out.extend(body)
+    Ok(())
+}
+
+// The two registry transitions use different NBT keys for the same
+// conditions. Apply them in order so a change can see its input layout.
+fn poplar_data(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..], target_id: i32) -> Result<(), Fault> {
+    var stage: [u8; >..] = []
+    if source == 775 {
+        sulfur_config(t, 775, 776, id, body, &mut stage)?
+        if stage.len() == 0 { return Err(Fault.Invalid) }
+        return poplar_packet(t, 776, 777, id, &mut stage[1..stage.len()], out, target_id)
+    }
+    if to == 775 {
+        poplar_packet(t, 777, 776, id, body, &mut stage, id)?
+        if stage.len() == 0 { return Ok(()) }
+        return sulfur_config(t, 776, 775, id, &mut stage[1..stage.len()], out, target_id)
+    }
+    poplar_packet(t, source, to, id, body, out, target_id)
+}
+
+fn poplar_packet(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..], target: i32) -> Result<(), Fault> {
+    var r = reader(body, source, to, out)
+    if id == 7 {
+        let reg = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+        let group = poplar_group(reg)
+        if group != 0 && source == 777 { return Ok(()) }
+        t.registries |= group
+        wire.put_varint(out, target)
+        poplar_registry(t, &mut r, reg)
+    } else {
+        wire.put_varint(out, target)
+        for _i in 0..count(&mut r) {
+            let reg = string(&mut r)
+            if to == 776 { tag_list(&mut r, reg, &POPLAR_TAGS_776) } else if str.eq(reg, "minecraft:worldgen/biome") || str.eq(reg, "minecraft:damage_type") {
+                tag_list(&mut r, reg, &POPLAR_DYNAMIC, &t.biome_tags)
+            } else { tag_list(&mut r, reg, &POPLAR_TAGS_777) }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn poplar_registry(t: &mut State, r: &mut Reader, reg: &[u8]) {
+    let biomes = str.eq(reg, "minecraft:worldgen/biome")
+    let damage = str.eq(reg, "minecraft:damage_type")
+    let enchants = str.eq(reg, "minecraft:enchantment")
+    let trim = str.eq(reg, "minecraft:trim_material")
+    let timeline = str.eq(reg, "minecraft:timeline")
+    let dimensions = str.eq(reg, "minecraft:dimension_type")
+    if biomes { for i in 0..18 { t.biome_tags[i] = 0 } }
+    if damage { t.biome_tags[18] = 0 }
+    let add = r.target == 777 && biomes
+    let pos = r.at
+    let n = count(r)
+    let prefix = if add { reserve(r, pos) } else { 0 }
+    var seen = false
+    for i in 0..n {
+        let key = string(r)
+        if r.bad { return }
+        if add {
+            if str.eq(key, "minecraft:dappled_forest") { seen = true }
+            if i < 65535 {
+                for j in 0..POPLAR_BIOMES.len() {
+                    if str.eq(key, POPLAR_BIOMES[j]) { t.biome_tags[j] = (i + 1) as u16 }
+                }
+            }
+        }
+        if damage && i < 65535 && str.eq(key, "minecraft:sulfur_cube_hot") { t.biome_tags[18] = (i + 1) as u16 }
+        if flag(r) {
+            if enchants || trim || timeline || dimensions || biomes {
+                if byte(r) != 10 { r.bad = true }
+                if enchants { poplar_effect(r, 0, 0) } else if trim { poplar_material(r) } else { poplar_environment(r, timeline, biomes) }
+            } else { nbt(r) }
+        }
+        if r.bad { return }
+    }
+    if add {
+        flush_to(r, r.at)
+        if !seen {
+            if !registry_default(r.out, "minecraft:dappled_forest", false, &POPLAR_DEFAULTS) { r.bad = true }
+            if n < 65535 { t.biome_tags[3] = (n + 1) as u16 }
+        }
+        finish_count(r, prefix, if seen { n } else { n + 1 })
+    }
+}

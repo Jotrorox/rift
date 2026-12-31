@@ -1,39 +1,18 @@
-"""minecraft-data style schemas for 26.2 (776) and 26.3 (777), derived from
-the corrected 26.1 schema. minecraft-data covers neither yet.
+"""Derive protocols 776 through 779 from the pinned 26.1.2 schema.
 
-Derivation, one release at a time (26.3 builds on 26.2):
-  1. Packet IDs: the official server's data generator report packets.json
-     gives every state's packets in ID order. Mojang names map to
-     minecraft-data names through 26.1.2's report and schema (same index,
-     same packet); a packet new in the release gets a definition from
-     PATCHES or is marked unverified.
-  2. Registry-backed mappers (data component types, particle types, command
-     argument types, ...) are rebuilt from the release's registries.json by
-     registry name. New entries keep the switch they select complete: a case
-     from PATCHES, or an unverified case.
-  3. PATCHES: layouts that changed, each checked with `javap -c -private`
-     against the release's unobfuscated server classes (the STREAM_CODEC
-     composition or write method named in `why`).
-  4. UNVERIFIED: types and packets whose stream codec classes changed in a way
-     not modelled here. Decoding one raises protodef.Unverified, which the
-     matrix reports as UNVERIFIED (never as a pass, never as a failure).
-
-How the change list was found: every class referencing StreamCodec,
-FriendlyByteBuf or ByteBufCodecs was disassembled in both releases and the
-codec-relevant bytecode (static initialisers, methods taking a buffer)
-compared; classes with no codec difference keep 26.1's layout. Many 26.3
-classes only moved from write methods to StreamCodec.composite with the same
-order; those were compared field by field and need no patch.
+The official data reports supply names and numeric IDs. Match packets by
+name across releases, then rebuild the registry mappings and switches.
+Apply the layout changes checked against each release's stream codecs.
+Any layout marked unverified fails the test if it appears on the wire.
 """
 
 import copy
-import json
 
 import protodef
 
 BASE = "26.1.2"
-DERIVED = {776: "26.2", 777: "26.3"}
-ORDER = ["26.2", "26.3"]
+DERIVED = {776: "26.2", 777: "26.3", 778: "26.4", 779: "26.4.1"}
+ORDER = ["26.2", "26.3", "26.4", "26.4.1"]
 
 
 def _container(*fields):
@@ -52,6 +31,8 @@ NEW_PACKETS = {
     "minecraft:add_transient_block": "add_transient_block",
     "minecraft:swing_animation": "swing_animation",
     "minecraft:punch": "punch",
+    "minecraft:add_entity_motion": "add_entity_motion",
+    "minecraft:commands": "declare_commands",
 }
 
 # Registry-backed mappers: (path, registry, path of the switch it drives or None).
@@ -231,6 +212,100 @@ def _patch_26_3(schema):
     play["SlotDisplay"][1][1]["type"][1]["fields"]["tag"] = "IDSet"
 
 
+def _patch_26_4(schema):
+    types = schema["types"]
+    play = schema["play"]["toClient"]["types"]
+    optional_sound = ["option", "ItemSoundHolder"]
+    options = {"name": "options", "type": "u8"}
+    # Login. ConnectionOptionsPacket: BYTE with the flags encryption (1) and
+    # compression (2), at the end of ClientboundLoginFinishedPacket and in
+    # ClientboundApplyOptionsPacket. ServerboundOptionsAppliedPacket is a unit.
+    # ClientboundKeyPacket: LONG salt, server ID, X.509 key (byte array), BOOL.
+    # ServerboundKeyPacket: X.509 key, 32 bytes of signature.
+    client, server = schema["login"]["toClient"]["types"], schema["login"]["toServer"]["types"]
+    client["packet_success"][1].append(options)
+    client["packet_apply_options"] = ["container", [options]]
+    client["packet_encryption_begin"] = _container(
+        ("salt", "i64"), ("serverId", "string"), ("publicKey", ["buffer", {"countType": "varint"}]),
+        ("shouldAuthenticate", "bool"))
+    server["packet_encryption_begin"] = _container(
+        ("publicKey", ["buffer", {"countType": "varint"}]), ("signature", ["buffer", {"count": 32}]))
+    server["packet_options_applied"] = ["container", []]
+    for section, index, name in ((client, "0x06", "apply_options"), (server, "0x05", "options_applied")):
+        packet = section["packet"][1]
+        packet[0]["type"][1]["mappings"][index] = name
+        packet[1]["type"][1]["fields"][name] = "packet_" + name
+    # CommonPlayerSpawnInfo.STREAM_CODEC lost the hashed seed and the debug flag.
+    spawn = _spawn_info(schema)
+    spawn[1] = [field for field in spawn[1] if field["name"] not in ("hashedSeed", "isDebug")]
+    # VecDelta.read: a BOOL (start immediately) precedes the steps, if any.
+    types["MovementDelta"] = types["MovementDelta26_4"] = "native"
+    for name in ("packet_rel_entity_move", "packet_entity_move_look"):
+        _field(play[name], "movement")["type"] = "MovementDelta26_4"
+    # PositionPath.Stepped.STREAM_CODEC: the steps, then the same BOOL.
+    # ClientboundEntityPositionSyncPacket: the head's yaw follows the pitch.
+    path = _field(types["PositionPath"], "path")["type"][1]["fields"]
+    path["stepped"] = _container(("steps", path["stepped"]), ("startImmediately", "bool"))
+    _insert_before(play["packet_sync_entity_position"], "onGround", {"name": "headYaw", "type": "f32"})
+    # ClientboundExplodePacket.STREAM_CODEC: center, radius, block count,
+    # optional particle, optional sound, weighted block particles.
+    old = {field["name"]: field["type"] for field in play["packet_explosion"][1]}
+    play["packet_explosion"] = _container(
+        ("center", old["center"]), ("radius", old["radius"]), ("blockCount", old["blockCount"]),
+        ("explosionParticle", ["option", old["explosionParticle"]]), ("sound", ["option", old["sound"]]),
+        ("blockParticles", old["blockParticles"]))
+    # ClientboundAddEntityMotionPacket: VAR_INT, Vec3.LP_STREAM_CODEC.
+    play["packet_add_entity_motion"] = _container(("entityId", "varint"), ("velocity", "lpVec3"))
+    # ClientboundTransferPacket (both phases): a map of STRING_UTF8 at the end.
+    types["packet_common_transfer"][1].append(
+        {"name": "properties", "type": ["array", {"countType": "varint", "type": _container(
+            ("key", "string"), ("value", "string"))}]})
+    # TooltipDisplay.STREAM_CODEC: BOOL (split lines) first. Consumable and
+    # Equippable: SoundEvent.STREAM_CODEC.apply(ByteBufCodecs::optional).
+    components = _at(schema, SLOT_COMPONENTS)
+    _insert_before(components["tooltip_display"], "hideTooltip", {"name": "splitLines", "type": "bool"})
+    _field(components["consumable"], "sound")["type"] = optional_sound
+    _field(components["equippable"], "sound")["type"] = optional_sound
+    _field(components["equippable"], "shearingSound")["type"] = optional_sound
+    # DataComponents.DISPENSE_BEHAVIOR has only a persistent codec, which
+    # travels as a tag.
+    components["dispense_behavior"] = "anonymousNbt"
+    # BubbleColumnUpParticleOptions and WaterCurrentDownParticleOptions: FLOAT.
+    particles = _at(schema, PARTICLE_DATA)
+    particles["bubble_column_up"] = particles["current_down"] = "f32"
+    particles["freezing"] = "void"
+    # SerializableArgumentTypes: strings without a mode, a time with optional
+    # bounds, a pattern with an optional template and the context key set
+    # (registry VAR_INT) of the loot arguments.
+    parsers = _at(schema, PARSER_PROPERTIES)
+    for name in ("float", "double", "integer", "long"):
+        parsers["minecraft:" + name] = parsers["brigadier:" + name]
+    for name in ("bool", "word", "quoted_string", "greedy_string"):
+        parsers["minecraft:" + name] = "void"
+    parsers["minecraft:time"] = parsers["brigadier:integer"]
+    parsers["minecraft:pattern"] = _container(("pattern", "string"), ("template", ["option", "anonymousNbt"]))
+    for name in ("loot_table", "loot_predicate", "loot_modifier", "slot_source",
+                 "context_float_provider", "context_int_provider"):
+        parsers["minecraft:" + name] = "varint"
+    # SerializableSuggestionTypes: a registry VAR_INT, and a list of strings
+    # for the literal type (was an Identifier).
+    argument = _at(types, ["command_node", 1, 3, "type", 1, "fields", "2"])
+    types["command_suggestions"] = _container(
+        ("type", ["mapper", {"type": "varint", "mappings": {
+            "0": "ask_server", "1": "available_sounds", "2": "summonable_entities", "3": "post_effects",
+            "4": "literal"}}]),
+        ("words", ["switch", {"compareTo": "type", "fields": {
+            "literal": ["array", {"countType": "varint", "type": "string"}]}, "default": "void"}]))
+    _field(argument, "suggestionType")["type"][1]["fields"]["1"] = "command_suggestions"
+
+
+def _patch_26_4_1(schema):
+    # ServerboundSetGameRulePacket$Entry: ByteBufCodecs.holderRegistry (VAR_INT)
+    # and stringUtf8(64). Every other codec is that of 26.4.
+    schema["play"]["toServer"]["types"]["packet_set_game_rule"] = _container(
+        ("entries", ["array", {"countType": "varint", "type": _container(("rule", "varint"), ("value", "string"))}]))
+
+
 def _spawn_info(schema):
     for section in (schema["types"], schema["play"]["toClient"]["types"]):
         if "SpawnInfo" in section:
@@ -240,7 +315,7 @@ def _spawn_info(schema):
     raise KeyError(f"SpawnInfo type {kind} not found")
 
 
-PATCHES = {"26.2": _patch_26_2, "26.3": _patch_26_3}
+PATCHES = {"26.2": _patch_26_2, "26.3": _patch_26_3, "26.4": _patch_26_4, "26.4.1": _patch_26_4_1}
 
 # Codec classes that changed and are not modelled: (schema path, reason).
 UNVERIFIED = {
@@ -252,6 +327,10 @@ UNVERIFIED = {
         (["play", "toServer", "types", "packet_vehicle_move"], "PositionAndRotation not compared in detail"),
         (["play", "toServer", "types", "packet_update_structure_block"], "ServerboundSetStructureBlockPacket changed"),
     ],
+    "26.4": [
+        (["play", "toClient", "types", "packet_debug_entity_value"], "DebugPathInfo changed"),
+    ],
+    "26.4.1": [],
 }
 
 
@@ -266,11 +345,8 @@ def _ordered(entries):
 
 
 def _reports(version):
-    import matrix_registries
-    from matrix_fixtures import resolve
-    path = matrix_registries.reports(resolve(f"vanilla-{version}"))[2]
-    return (json.loads((path / "registries.json").read_text()),
-            json.loads((path / "packets.json").read_text()))
+    reports = protodef.tables()["reports"][version]
+    return reports["registries"], reports["packets"]
 
 
 def _repacket(schema, old_packets, new_packets):
@@ -339,15 +415,20 @@ def derive(version):
     return schema
 
 
-def movement_delta(reader):
+def movement_delta(reader, immediate=False):
     """26.3 packed movement: VarInt (bit 0 on ground, step count above), then
-    a VecDelta."""
+    a VecDelta. 26.4 also tells whether the steps start immediately."""
     properties = reader.varint()
     steps = (properties & 0xFFFFFFFF) >> 1
     value = {"onGround": bool(properties & 1)}
     if steps == 0:
         value.update(dX=_short(reader), dY=_short(reader), dZ=_short(reader))
     else:
+        if immediate:
+            start = reader.take(1)
+            if start not in (b"\0", b"\1"):
+                raise protodef.DecodeError(f"invalid boolean {start!r}")
+            value["startImmediately"] = start == b"\1"
         if steps > reader.remaining() // 7:
             raise protodef.DecodeError(f"{steps} movement steps in {reader.remaining()} bytes")
         value["steps"] = [{"ticks": reader.varint(), "dX": _short(reader), "dY": _short(reader),
@@ -360,3 +441,4 @@ def _short(reader):
 
 
 protodef.NATIVES["MovementDelta"] = movement_delta
+protodef.NATIVES["MovementDelta26_4"] = lambda reader: movement_delta(reader, immediate=True)

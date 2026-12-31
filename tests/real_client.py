@@ -10,7 +10,7 @@ it join a server and classifies what it logs.
 
     python3 tests/real_client.py --accept-eula setup 1.12.2 1.20.1 26.3
     python3 tests/real_client.py --accept-eula join --version 1.20.1 --address 127.0.0.1:25565
-    python3 tests/real_client.py --accept-eula selftest --versions 1.20.1 26.3
+    python3 tests/real_client.py --accept-eula selftest --binary ./rift --versions 1.20.1 26.3
 
 Only rendering, input and audio are stubbed (the agent rewrites org.lwjgl
 classes); networking and packet handling are the vanilla code. Clients run
@@ -21,9 +21,8 @@ Stdlib only; requires Python 3.11+ and the matching Java runtime
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-import fcntl
 import hashlib
 import json
 import os
@@ -71,6 +70,7 @@ def log(message):
 @contextmanager
 def file_lock(name, blocking=True):
     """Machine-wide exclusive lock (flock) on ~/.cache/rift-via/locks/<name>."""
+    import fcntl
     LOCKS.mkdir(parents=True, exist_ok=True)
     handle = open(LOCKS / name, "a+")
     try:
@@ -401,6 +401,7 @@ import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.InsnList;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.InsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.JumpInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.LabelNode;
+import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.LdcInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.MethodInsnNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.MethodNode;
 import io.github.headlesshq.headlessmc.lwjgl.shadow.asm.tree.TypeInsnNode;
@@ -450,13 +451,34 @@ public final class HeadlessAgent implements ClassFileTransformer {
     @Override
     public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain domain,
                             byte[] bytes) {
+        // 26.4 loads an OpenGL driver through SDL before creating the device.
+        // HeadlessMC already supplies the GL functions and has no native driver.
+        if ("com/mojang/renderpearl/backend/opengl/GlBackend".equals(name)) {
+            return silenceMethods(name, bytes, "loadLibrary", "unloadLibrary");
+        }
+        if ("com/mojang/renderpearl/api/device/DeviceLimits".equals(name)) {
+            // The stub GL driver reports zero texel buffer elements. 26.4
+            // sizes its chunk staging buffer from this limit.
+            ClassNode node = new ClassNode();
+            new ClassReader(bytes).accept(node, 0);
+            for (MethodNode method : node.methods) {
+                if (method.name.equals("maxTexelBufferElements") && method.desc.equals("()I")) {
+                    method.instructions.clear();
+                    method.instructions.add(new LdcInsnNode(1 << 24));
+                    method.instructions.add(new InsnNode(Opcodes.IRETURN));
+                }
+            }
+            ClassWriter writer = new ClassWriter(0);
+            node.accept(writer);
+            return writer.toByteArray();
+        }
         if (name == null || loader == null || name.startsWith("org/lwjgl/") || name.startsWith("java")
                 || name.startsWith("io/github/headlesshq/") || name.startsWith("ca/weblite/")
                 || name.startsWith("com/mojang/text2speech/")) {
             return null;
         }
         if (contains(bytes, OBJC)) {
-            return silenceMacos(name, bytes);
+            return silenceMethods(name, bytes);
         }
         if (Boolean.getBoolean("rift.headless.monitor") && contains(bytes, MONITORS)) {
             return createMissingMonitors(name, bytes);
@@ -515,12 +537,13 @@ public final class HeadlessAgent implements ClassFileTransformer {
         }
     }
 
-    private static byte[] silenceMacos(String name, byte[] bytes) {
+    private static byte[] silenceMethods(String name, byte[] bytes, String... names) {
         try {
             ClassNode node = new ClassNode();
             new ClassReader(bytes).accept(node, 0);
             List<String> silenced = new ArrayList<>();
             for (MethodNode method : node.methods) {
+                if (names.length > 0 && !java.util.Arrays.asList(names).contains(method.name)) continue;
                 if (method.name.startsWith("<") || !method.desc.endsWith(")V")
                         || (method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                     continue;
@@ -540,7 +563,7 @@ public final class HeadlessAgent implements ClassFileTransformer {
             }
             ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             node.accept(writer);
-            System.out.println("[rift-headless] macOS integration disabled in " + name + ": " + silenced);
+            System.out.println("[rift-headless] disabled in " + name + ": " + silenced);
             return writer.toByteArray();
         } catch (Throwable error) {
             System.out.println("[rift-headless] could not patch " + name + ": " + error);
@@ -623,7 +646,7 @@ public final class HeadlessAgent implements ClassFileTransformer {
     }
 }
 """
-HELPERS_VERSION = 5
+HELPERS_VERSION = 8
 
 
 def helpers():
@@ -1251,7 +1274,7 @@ def needs_gate(prepared):
 
 def join(version, host, port, name=None, stay=20, log_dir=None, join_timeout=240, on_joined=None,
          expect_chat=(), heap="1G", strict=False, keep_game_dir=False, before_stop=None, relay=True,
-         corrupt=None, corrupt_after=3.0):
+         corrupt=None, corrupt_after=3.0, probe=None):
     """Start a headless vanilla `version` client, join host:port, stay `stay` seconds.
 
     The client connects through a local observing Relay (see there; pass
@@ -1277,6 +1300,8 @@ def join(version, host, port, name=None, stay=20, log_dir=None, join_timeout=240
     connect = ("127.0.0.1", observer.port) if observer else (host, int(port))
     write_options(game_dir, data_version(prepared))
     cmd = command(prepared, game_dir, name, *connect, heap)
+    if probe:
+        cmd.insert(1, f"-javaagent:{probe}")
     (game_dir / "command.txt").write_text(" ".join(cmd) + "\n")
     expected = list(expect_chat)
     entries, joined_at, deadline, last_atlas = [], None, None, None
@@ -1566,8 +1591,32 @@ def scenario_commands(version, name):
     return commands
 
 
-def selftest_one(version, stay, root, name=None):
-    """Join a matching pinned vanilla server directly; returns (ok, summary lines)."""
+@contextmanager
+def test_route(binary, directory, backend_port):
+    """Keep the proxy and its trace alive until the client's final checkpoint."""
+    if binary is None:
+        yield backend_port
+        return
+    from minecraft import process, wait_ready
+    from operations import config
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    proxy = Path(binary).resolve(strict=True)
+    path = directory / "rift.lua"
+    path.write_text(config({"lobby": backend_port}))
+    log_path = directory / "rift.log"
+    env = os.environ | {"RIFT_LOG_LEVEL": "debug", "RIFT_LOG_FORMAT": "plain"}
+    with process([str(proxy), "--config", str(path)], directory, log_path.name, env=env) as proc:
+        def listener():
+            return re.search(r"listening on 127\.0\.0\.1:(\d+)", log_path.read_text())
+        wait_ready(proc, listener, log_path, timeout=15)
+        yield int(listener()[1])
+        if proc.poll() is not None:
+            raise RuntimeError(f"Rift exited during test: {log_path}")
+
+
+def selftest_one(version, stay, root, name=None, binary=None):
+    """Join a matching pinned vanilla server directly or through Rift."""
     name = name or default_name()
     directory = root / f"server-{version}"
     server = Server(version, directory)
@@ -1592,9 +1641,10 @@ def selftest_one(version, stay, root, name=None):
         snapshot["log"] = server.log()
 
     try:
-        result = join(version, "127.0.0.1", server.port, name=name, stay=stay, log_dir=root,
-                      on_joined=on_joined, expect_chat=[nonce, f"{nonce}-after-commands"],
-                      before_stop=before_stop)
+        with test_route(binary, directory, server.port) as port:
+            result = join(version, "127.0.0.1", port, name=name, stay=stay, log_dir=root,
+                          on_joined=on_joined, expect_chat=[nonce, f"{nonce}-after-commands"],
+                          before_stop=before_stop)
     finally:
         server.stop()
     server_log = snapshot.get("log") or server.log()
@@ -1612,6 +1662,8 @@ def selftest_one(version, stay, root, name=None):
     ok = result.ok and not problems
     lines = [result.report()] + [f"  {item}" for item in evidence] + [f"  PROBLEM: {item}" for item in problems]
     lines.append(f"  server log: {server.log_path}")
+    if binary is not None:
+        lines.append(f"  Rift log: {directory / 'rift.log'}")
     return ok, result, lines
 
 
@@ -1896,20 +1948,29 @@ class Relay:
         if state == "encrypted":
             session["raw"] = True
             return raw
-        payload = self.decode(frame, session)
+        # 26.4 switches the two directions separately. The client sends its
+        # acknowledgement in the previous format before enabling compression.
+        payload = frame if not clientbound and "plain_ack" in session else self.decode(frame, session)
         packet_id, offset = read_varint_from(payload, 0)
         body = payload[offset:]
         if not clientbound:
             if state == "handshake":
                 return self.handshake(body, raw, session)
+            if packet_id == session.get("plain_ack"):
+                del session["plain_ack"]
             if self.joined_at is not None and body in self.pending:
                 self.pending.remove(body)
                 self.answered += 1
             return raw
         if state == "login":
             if packet_id == 0x03:
-                session["compression"], _ = read_varint_from(body, 0)
-            elif packet_id == 0x02:
+                threshold, _ = read_varint_from(body, 0)
+                session["announced" if self.protocol >= 778 else "compression"] = threshold
+            elif packet_id in (0x02, 0x06) and self.protocol >= 778 and body[-1] & 2:
+                if session["compression"] < 0:
+                    session["plain_ack"] = 3 if packet_id == 2 else 5
+                    session["compression"] = session["announced"]
+            if packet_id == 0x02:
                 session["state"] = self.state = "configuration" if self.protocol >= 764 else "play"
             elif packet_id == 0x01:
                 session["state"] = self.state = "encrypted"
@@ -2014,7 +2075,8 @@ def main(argv=None):
                              help="substring that must appear in a [CHAT] line (repeatable)")
     join_parser.add_argument("--strict", action="store_true", help="also fail on unknown warnings")
     join_parser.add_argument("--heap", default="1G")
-    self_parser = commands.add_parser("selftest", help="join matching pinned vanilla servers directly")
+    self_parser = commands.add_parser("selftest", help="join matching pinned vanilla servers")
+    self_parser.add_argument("--binary", type=Path, help="route positive tests through this Rift binary")
     self_parser.add_argument("--versions", nargs="+", default=["26.3", "1.21.4", "1.20.1", "1.16.5", "1.12.2"])
     self_parser.add_argument("--stay", type=float, default=40,
                              help="seconds in the world (>30 covers two keep-alive intervals)")
@@ -2031,6 +2093,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.accept_eula:
         parser.error("pass --accept-eula to accept the Minecraft EULA (https://aka.ms/MinecraftEULA)")
+    if args.action == "selftest" and args.binary is not None and (
+            not args.binary.is_file() or not os.access(args.binary, os.X_OK)):
+        parser.error("--binary must name an executable Rift build")
 
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -2057,11 +2122,12 @@ def main(argv=None):
     outcomes, failed = [], 0
     for version in args.versions if args.action == "selftest" else ():
         try:
-            ok, result, lines = selftest_one(version, args.stay, root)
+            ok, result, lines = selftest_one(version, args.stay, root, binary=args.binary)
         except Exception as exc:  # report and continue with the next version
             ok, result, lines = False, None, [f"FAIL {version}: {type(exc).__name__}: {exc}"]
         failed += not ok
         outcomes.append({"version": version, "ok": ok, "result": asdict(result) if result else None,
+                         "binary": str(args.binary.resolve()) if args.binary else None,
                          "report": lines})
         if not args.json:
             print("\n".join(lines), flush=True)

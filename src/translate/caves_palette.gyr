@@ -1,0 +1,160 @@
+// 1.15 packs entries continuously across network-order words. 1.16
+// starts an entry in the next word whenever it would straddle a boundary.
+// 1.18 adds a zero-bit single value and a second container for biomes.
+use wire
+
+fn caves_long(r: &mut Reader) -> u64 {
+    let high = int32(r) as u32
+    let low = int32(r) as u32
+    ((high as u64) << 32) | low as u64
+}
+
+fn caves_put_long(out: &mut [u8; >..], value: u64) {
+    put_bits(out, (value >> 32) as u32)
+    put_bits(out, value as u32)
+}
+
+fn caves_words(n: usize, bits: usize, padded: bool) -> usize {
+    if !padded { return (n * bits + 63) / 64 }
+    let per = 64 / bits
+    (n + per - 1) / per
+}
+
+fn caves_unpack(r: &mut Reader, values: &mut [i32], width: usize, padded: bool) {
+    let mask: u64 = (1 << width as u64) - 1
+    var word: u64 = 0
+    var left: usize = 0
+    for i in 0..values.len() {
+        var next: u64 = 0
+        var carry: usize = 0
+        if left < width {
+            if !padded { next = word; carry = left }
+            word = caves_long(r)
+            if r.bad { return }
+            left = 64
+        }
+        values[i] = ((next | (word << carry as u64)) & mask) as i32
+        let consumed = width - carry
+        word >>= consumed as u64
+        left -= consumed
+    }
+}
+
+fn caves_pack(out: &mut [u8; >..], values: &[i32], width: usize, padded: bool) {
+    var word: u64 = 0
+    var bit: usize = 0
+    for i in 0..values.len() {
+        let v = values[i] as u64
+        if bit + width > 64 {
+            let spill = if padded { 0 } else { 64 - bit }
+            if spill != 0 { word |= v << bit as u64 }
+            caves_put_long(out, word)
+            word = v >> spill as u64
+            bit = width - spill
+        } else {
+            word |= v << bit as u64
+            bit += width
+        }
+    }
+    if bit != 0 { caves_put_long(out, word) }
+}
+
+fn caves_container_id(r: &mut Reader, blocks: bool) -> i32 {
+    let raw = vint(r)
+    let id = if blocks { caves_block_state_id(r.source, raw) } else { raw }
+    if id < 0 { r.bad = true }
+    id
+}
+
+// Decode into global IDs in the receiver's registry. Checking every
+// index also rejects a bad palette before the chunk can reach the client.
+fn caves_container(r: &mut Reader, values: &mut [i32], blocks: bool) {
+    let sent = byte(r) as usize
+    if r.bad { return }
+    if sent == 0 && r.source >= 757 {
+        let value = caves_container_id(r, blocks)
+        if vint(r) != 0 { r.bad = true; return }
+        for i in 0..values.len() { values[i] = value }
+        return
+    }
+    let width: usize = if blocks { sent.max(4) } else { sent }
+    if width == 0 || width > 31 { r.bad = true; return }
+    let indirect = width <= (if blocks { 8 } else { 3 })
+    var palette: [i32; ..256] = []
+    if indirect {
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true; return }
+        for _i in 0..n {
+            palette.push(caves_container_id(r, blocks))
+            if r.bad { return }
+        }
+    } else if blocks && width != (if r.source == 578 { 14 } else { 15 }) {
+        r.bad = true
+        return
+    }
+    let n = caves_words(values.len(), width, r.source != 578)
+    if vint(r) != n as i32 || r.bad || n > (r.end - r.at) / 8 { r.bad = true; return }
+    caves_unpack(r, values, width, r.source != 578)
+    if indirect {
+        for i in 0..values.len() {
+            let id = values[i] as usize
+            if id >= palette.len() { r.bad = true; return }
+            values[i] = palette[id]
+        }
+    } else if blocks {
+        for i in 0..values.len() {
+            values[i] = caves_block_state_id(r.source, values[i])
+            if values[i] < 0 { r.bad = true; return }
+        }
+    }
+}
+
+// Before 1.18 even a uniform section needs 4096 four-bit indices.
+static ZERO_SECTION: [u8; 2048] = [0; 2048]
+
+// Build a fresh palette in encounter order. Downgrades often merge
+// several source states into one, so retaining the sender's palette can
+// leave duplicate keys. The bounded index keeps large palettes linear.
+fn caves_put_container(out: &mut [u8; >..], values: &[i32], version: i32, blocks: bool, biome_bits: usize = 0) {
+    let max: usize = if blocks { 256 } else { 8 }
+    var palette: [i32; ..256] = []
+    var table: [u16; 512] = [0; 512]
+    var indices: [i32; 4096] = [0; 4096]
+    for i in 0..values.len() {
+        let v = values[i]
+        if i > 0 && v == values[i - 1] {
+            indices[i] = indices[i - 1]
+            continue
+        }
+        var pos = (((v as u64 * 2654435761) >> 23) & 511) as usize
+        while table[pos] != 0 && palette[table[pos] as usize - 1] != v { pos = (pos + 1) & 511 }
+        if table[pos] == 0 {
+            if palette.len() == max {
+                let width: usize = if blocks { if version == 578 { 14 } else { 15 } } else { biome_bits.max(4) }
+                out.push(width as u8)
+                wire.put_varint(out, caves_words(values.len(), width, version != 578) as i32)
+                caves_pack(out, values, width, version != 578)
+                return
+            }
+            palette.push(v)
+            table[pos] = palette.len() as u16
+        }
+        indices[i] = table[pos] as i32 - 1
+    }
+    if palette.len() == 1 && version >= 757 {
+        out.push(0)
+        wire.put_varint(out, palette[0])
+        out.push(0)
+        return
+    }
+    let width = caves_bits(palette.len()).max(if blocks { 4 } else { 1 })
+    out.push(width as u8)
+    wire.put_varint(out, palette.len() as i32)
+    for i in 0..palette.len() { wire.put_varint(out, palette[i]) }
+    wire.put_varint(out, caves_words(values.len(), width, version != 578) as i32)
+    if blocks && palette.len() == 1 && values.len() == 4096 {
+        out.extend(&ZERO_SECTION)
+        return
+    }
+    caves_pack(out, &indices[0..values.len()], width, version != 578)
+}

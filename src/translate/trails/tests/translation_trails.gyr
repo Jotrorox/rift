@@ -1,0 +1,238 @@
+use translate
+use wire
+use str
+
+fn trails_convert(state: &mut translate.State, down: bool, input: &[u8], expected: &[u8]) {
+    var output: [u8; >..] = []
+    translate.rewrite(state, input, down, translate.PLAY, &mut output).unwrap()
+    assert(wire.equal(&output, expected))
+}
+
+fn trails_reject(state: &mut translate.State, down: bool, input: &[u8]) {
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    assert(translate.batch(state, input, down, translate.PLAY, &mut output, &mut cuts).is_err())
+}
+
+fn trails_configured(state: &mut translate.State, down: bool, input: &[u8], expected: &[u8]) {
+    var output: [u8; >..] = []
+    assert(translate.trails_config(state, input, down, &mut output).unwrap())
+    assert(wire.equal(&output, expected))
+}
+
+fn trails_key(out: &mut [u8; >..], s: &[u8]) {
+    out.push(0)
+    out.push(s.len() as u8)
+    out.extend(s)
+}
+
+fn trails_patterns(out: &mut [u8; >..], older: bool) {
+    out.push(10)
+    if older { out.extend(&[0, 0]) }
+    out.push(10)
+    trails_key(out, "minecraft:trim_pattern")
+    out.push(9)
+    trails_key(out, "value")
+    out.extend(&[10, 0, 0, 0, 2])
+    for n in 0..2 {
+        out.push(3)
+        trails_key(out, "id")
+        out.extend(&[0, 0, 0, n as u8, 8])
+        trails_key(out, "name")
+        trails_key(out, if n == 0 { "test:first" } else { "test:second" })
+        out.push(10)
+        trails_key(out, "element")
+        out.push(8)
+        trails_key(out, "template_item")
+        trails_key(out, "minecraft:stick")
+        if !older {
+            out.push(1)
+            trails_key(out, "decal")
+            out.push(0)
+        }
+        out.extend(&[0, 0])
+    }
+    out.extend(&[0, 1])
+    trails_key(out, "decal")
+    out.extend(&[1, 0])
+}
+
+fn trails_world_fixture(out: &mut [u8; >..], older: bool, join: bool, keep: u8) {
+    let settings: [u8; 6] = [150, 1, 8, 4, 0, 1]
+    if join {
+        out.push(if older { 0x28 } else { 0x29 })
+        out.extend(&[0, 0, 0, 7, 1])
+        if older { out.extend(&[1, 255]) }
+        out.push(2)
+        wire.put_string(out, "minecraft:overworld")
+        wire.put_string(out, "rift:other")
+        if older { trails_patterns(out, true) } else { out.extend(&settings); out.push(0) }
+    } else { out.push(if older { 0x41 } else { 0x43 }) }
+    wire.put_string(out, "minecraft:overworld")
+    wire.put_string(out, "rift:other")
+    out.extend(&[1, 2, 3, 4, 5, 6, 7, 8])
+    if join && older { out.extend(&settings) } else { out.extend(&[1, 255]) }
+    out.extend(&[0, 1])
+    if !join && older { out.push(keep) }
+    out.push(1)
+    wire.put_string(out, "minecraft:the_nether")
+    out.extend(&[8, 7, 6, 5, 4, 3, 2, 1, 200, 1])
+    if !join && !older { out.push(keep) }
+}
+
+#[test]
+fn translation_trails_join() {
+    var up = translate.new(764, 763)
+    let before = translate.retained_bytes()
+    var down = translate.route(763)
+    assert(translate.append_stage(&mut down, 764))
+    var older: [u8; >..] = []
+    var newer: [u8; >..] = []
+    var again: [u8; >..] = []
+    var registry: [u8; >..] = [5]
+    trails_world_fixture(&mut older, true, true, 0)
+    trails_world_fixture(&mut newer, false, true, 0)
+    trails_world_fixture(&mut again, true, false, 0)
+    trails_patterns(&mut registry, false)
+    var packet: [u8; >..] = []
+    translate.trails_registry(&mut up, &older, &mut packet).unwrap()
+    assert(wire.equal(&packet, &registry))
+    trails_convert(&mut up, true, &older, &newer)
+    var silent: [u8; >..<] = []
+    assert(translate.single(&mut down, &newer, true, translate.PLAY, &mut silent).is_err())
+    translate.single(&mut down, &registry, true, translate.CONFIG, &mut silent).unwrap()
+    assert(silent.len() == 0)
+    for n in 0..registry.len() {
+        assert(translate.single(&mut down, &registry[0..n], true, translate.CONFIG, &mut silent).is_err())
+    }
+    // A malformed reconfiguration cannot replace the retained codec.
+    translate.single(&mut down, &newer, true, translate.PLAY, &mut silent).unwrap()
+    assert(wire.equal(&silent, &older))
+    var repeated: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut down, &newer, true, translate.PLAY, &mut repeated, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == older.len())
+    assert(wire.equal(&repeated[0..cuts[0]], &older))
+    assert(wire.equal(&repeated[cuts[0]..repeated.len()], &again))
+    assert(translate.retained_bytes() > before)
+    translate.close(down)
+    assert(translate.retained_bytes() == before)
+    for n in 0..older.len() { trails_reject(&mut up, true, &older[0..n]) }
+}
+
+#[test]
+fn translation_trails_world_reset() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    trails_world_fixture(&mut a, true, false, 3)
+    trails_world_fixture(&mut b, false, false, 3)
+    trails_convert(&mut up, true, &a, &b)
+    trails_convert(&mut down, true, &b, &a)
+    for n in 0..a.len() { trails_reject(&mut up, true, &a[0..n]) }
+    trails_convert(&mut up, true, &[0x1e, 1, 2, 3, 4, 5, 6, 7, 8], &[0x1f, 5, 6, 7, 8, 1, 2, 3, 4])
+}
+
+#[test]
+fn translation_trails_phase() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    trails_configured(&mut up, true, &[0x32, 1, 2, 3, 4], &[4, 1, 2, 3, 4])
+    trails_configured(&mut up, false, &[4, 4, 3, 2, 1], &[0x20, 4, 3, 2, 1])
+    trails_configured(&mut down, false, &[0x0d, 1, 112, 5], &[1, 1, 112, 5])
+    trails_configured(&mut down, true, &[1, 2, 123, 125], &[0x1a, 2, 123, 125])
+    var brand: [u8; >..] = [0x17]
+    wire.put_string(&mut brand, "minecraft:brand")
+    wire.put_string(&mut brand, "Rift")
+    brand.extend(&[1, 2, 3])
+    var expected: [u8; >..] = [0]
+    expected.extend(&brand[1..brand.len() - 3])
+    trails_configured(&mut up, true, &brand, &expected)
+    var features: [u8; >..] = [7, 2]
+    wire.put_string(&mut features, "minecraft:trade_rebalance")
+    wire.put_string(&mut features, "minecraft:vanilla")
+    var old: [u8; >..] = [0x6b, 1]
+    wire.put_string(&mut old, "minecraft:vanilla")
+    trails_configured(&mut down, true, &features, &old)
+    var fallback: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.trails_defaults(true, true, &mut fallback, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == old.len())
+    assert(fallback[0] == 7 && fallback[cuts[0]] == 8)
+    var tags: [u8; >..] = []
+    assert(translate.trails_config(&mut down, &fallback[cuts[0]..fallback.len()], true, &mut tags).unwrap())
+    assert(tags[0] == 0x6e && str.contains(&tags, "minecraft:mineable/shovel"))
+}
+
+#[test]
+fn translation_trails_controls() {
+    var up = translate.new(764, 763)
+    var down = translate.new(763, 764)
+    trails_convert(&mut up, true, &[0x51, 1, 1, 88], &[0x53, 1, 1, 88])
+    trails_convert(&mut down, true, &[0x53, 19, 1, 88], &[])
+    trails_convert(&mut down, true, &[0x20, 12, 0, 0, 0, 0], &[])
+    trails_convert(&mut down, false, &[0x27, 1, 1, 1, 33], &[0x2a, 1, 0, 1, 32])
+    trails_convert(&mut up, false, &[0x2a, 1, 2, 1, 33], &[0x27, 1, 3, 0])
+    trails_convert(&mut up, false, &[7, 0, 0, 0, 0], &[])
+    trails_reject(&mut up, false, &[7, 0, 0])
+    trails_reject(&mut down, true, &[0x0c, 1, 2])
+    trails_reject(&mut down, true, &[0x71])
+}
+
+#[test]
+fn translation_trails_dynamic_tags() {
+    var up = translate.new(764, 763)
+    // The damage registry contains two entries with non-vanilla numeric IDs.
+    var old: [u8; >..] = [0x28, 0, 0, 0, 4, 0, 1, 255, 0, 10, 0, 0, 10]
+    trails_key(&mut old, "minecraft:damage_type")
+    old.push(9)
+    trails_key(&mut old, "value")
+    old.extend(&[10, 0, 0, 0, 2])
+    for n in 0..2 {
+        old.push(8)
+        trails_key(&mut old, "name")
+        trails_key(&mut old, if n == 0 { "minecraft:arrow" } else { "minecraft:explosion" })
+        old.push(3)
+        trails_key(&mut old, "id")
+        old.extend(&[0, 0, 0, (200 + n) as u8, 0])
+    }
+    old.extend(&[0, 0])
+    wire.put_string(&mut old, "rift:custom")
+    wire.put_string(&mut old, "rift:world")
+    old.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 20, 2, 2, 0, 1, 0, 0, 0, 0])
+    var registry: [u8; >..] = []
+    translate.trails_registry(&mut up, &old, &mut registry).unwrap()
+    var tags: [u8; >..] = [0x6e, 2]
+    wire.put_string(&mut tags, "minecraft:damage_type")
+    tags.push(0)
+    wire.put_string(&mut tags, "minecraft:game_event")
+    tags.push(1)
+    wire.put_string(&mut tags, "rift:test")
+    tags.extend(&[3, 20, 21, 22])
+    var newer: [u8; >..] = [8, 2]
+    wire.put_string(&mut newer, "minecraft:damage_type")
+    newer.push(2)
+    wire.put_string(&mut newer, "minecraft:always_kills_armor_stands")
+    newer.extend(&[1, 200, 1])
+    wire.put_string(&mut newer, "minecraft:no_knockback")
+    newer.extend(&[1, 201, 1])
+    wire.put_string(&mut newer, "minecraft:game_event")
+    newer.push(1)
+    wire.put_string(&mut newer, "rift:test")
+    newer.extend(&[2, 20, 21])
+    trails_configured(&mut up, true, &tags, &newer)
+}
+
+#[test]
+fn translation_trails_release_pending_replies() {
+    let before = translate.retained_bytes()
+    var route = translate.route(764)
+    assert(translate.append_stage(&mut route, 763))
+    var reply: [u8; >..<] = []
+    translate.single(&mut route, &[0x1d, 0, 0, 0, 0, 0, 0, 0, 1], false, translate.PLAY, &mut reply).unwrap()
+    assert(reply.len() == 0 && translate.retained_bytes() > before)
+    translate.reset(&mut route)
+    assert(translate.retained_bytes() == before)
+    translate.close(route)
+}

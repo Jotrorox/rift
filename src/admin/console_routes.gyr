@@ -1,0 +1,110 @@
+use cluster
+use encoding.json
+use fmt
+use http
+use managed
+use mem
+use str
+
+const SERVER_ACTIONS: &[u8] = "/api/servers/"
+// A single decoded ASCII byte can use six bytes when escaped as JSON.
+const CONSOLE_BODY: usize = managed.CONSOLE_LIMIT * 6 + 1024
+
+fn log_reply(text: &[u8], page: &managed.LogPage, resource: bool, reply: &mut mem.Buffer<u8>) -> u16 {
+    var out: [u8; >..] = []
+    out.extend(if resource { "{\"text\":" } else { "{\"ok\":true,\"message\":" })
+    quote(&mut out, text)
+    fmt.push(&mut out, ",\"cursor\":{},\"truncated\":{},\"has_more\":{}}}", page.cursor, page.truncated, page.has_more)
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    200
+}
+
+// Both routes have checked the token grant and its server scope.
+async fn console_request(name: &[u8], send: bool, line: &[u8], resource: bool, reply: &mut mem.Buffer<u8>) -> u16 {
+    if name.len() == 0 || !send && !managed.log_cursor(line) {
+        return fail(reply, 400, "Use logs SERVER [CURSOR] or console SERVER COMMAND.")
+    }
+    if send && !managed.console_line(line) { return fail(reply, 400, "Expected one console line of up to 4096 bytes without control characters.") }
+    let i = match managed.resolve_instance(name) {
+        Some(i) => i,
+        None => return fail(reply, 404, "Unknown managed server."),
+    }
+    var page = managed.EMPTY_LOG
+    if !managed.delegated(i) {
+        var text: [u8; >..] = []
+        let ok = managed.owner_console(i, send, line, &mut text, &mut page)
+        if ok && !send { return log_reply(&text, &page, resource, reply) }
+        return console_reply(if ok { 200 } else { 400 }, &text, reply)
+    }
+    var result = mem.empty<u8>()
+    let status = await cluster.remote_console(i, send, line, &mut result, &mut page)
+    let code = if status == 403 {
+        fail(reply, status, "The owner has not granted control of this server.")
+    } else if status == 409 {
+        fail(reply, status, "The server instance changed or is no longer registered.")
+    } else if status == 503 && !send {
+        fail(reply, status, "The owner did not return this log page.")
+    } else if status == 503 {
+        fail(reply, status, "No reply from the owner. Check the server before resending a command.")
+    } else if status == 200 && !send {
+        log_reply(mem.values(&result), &page, resource, reply)
+    } else {
+        console_reply(status, mem.values(&result), reply)
+    }
+    let _ = mem.release(result)
+    code
+}
+
+async fn console_route(op: &[u8], args: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    let (name, line) = words(args)
+    await console_request(name, str.eq(op, "console"), line, false, reply)
+}
+
+fn console_body(body: &[u8], line: &mut [u8; ..managed.CONSOLE_LIMIT]) -> bool {
+    var document: [u8; >..] = []
+    document.extend(body)
+    let request = match json.parse(&document, &mut EDIT_NODES) { Ok(v) => v, Err(_) => return false }
+    if !request.is_object() || request.len() != 1 { return false }
+    var buffer: [u8; managed.CONSOLE_LIMIT] = [0; managed.CONSOLE_LIMIT]
+    let value = request.get("command")
+    if !value.is_string() { return false }
+    let command = match value.text(&mut buffer) { Some(s) => s, None => return false }
+    if command.len() > managed.CONSOLE_LIMIT { return false }
+    line.extend(command)
+    true
+}
+
+async fn server_action(who: &Actor, req: &http.MessageHead, body: &mut mem.Buffer<u8>, reply: &mut mem.Buffer<u8>) -> u16 {
+    let (target, action) = str.split_once(&req.path[SERVER_ACTIONS.len()..req.path.len()], b'/').unwrap_or(("", ""))
+    let send = str.eq(action, "console")
+    if !managed.valid_name(target) || !send && !str.eq(action, "logs") { return fail(reply, 404, "Unknown server action.") }
+    if send && req.method != http.Post || !send && req.method != http.Get && req.method != http.Head {
+        return fail(reply, 405, "Use GET for logs or POST for console commands.")
+    }
+    let op: &[u8] = if send { "console" } else { "logs" }
+    if who.grants & grant_for(op) == 0 || !allows_server(who, target) {
+        audit(who, op, "", 403)
+        return fail(reply, 403, "Permission denied.")
+    }
+    var name: [u8; ..32] = []
+    name.extend(target)
+    var line: [u8; ..managed.CONSOLE_LIMIT] = []
+    var valid = true
+    if send {
+        valid = req.query.len() == 0 && console_body(mem.values(body), &mut line)
+    } else if req.query.len() != 0 {
+        valid = str.starts_with(req.query, "cursor=") && req.query.len() > 7 && managed.log_cursor(&req.query[7..req.query.len()])
+        if valid { line.extend(&req.query[7..req.query.len()]) }
+    }
+    let status = if valid {
+        await console_request(&name, send, &line, true, reply)
+    } else if send {
+        fail(reply, 400, "Expected a JSON object with one command of up to 4096 bytes.")
+    } else {
+        fail(reply, 400, "Expected one nonnegative byte cursor.")
+    }
+    // Following an idle log should not replicate a new audit entry on
+    // every poll. Record all console actions and failed log requests.
+    if send || status != 200 { audit(who, op, &name, status) }
+    status
+}

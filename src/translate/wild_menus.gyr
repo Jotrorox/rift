@@ -1,0 +1,51 @@
+use wire
+
+fn wild_open_menu(t: &mut State, r: &mut Reader) {
+    let container = vint(r)
+    let menu = wild_map(r, WILD_MENU)
+    let _ = string(r, 262144)
+    if r.source.min(r.target) == 758 && done(r) {
+        t.sneaking = menu == 17 // Loom in both 1.18.2 and 1.19.
+        t.window = container
+    }
+}
+
+fn wild_close_menu(t: &mut State, r: &mut Reader) {
+    let id = byte(r)
+    if done(r) && t.window == id as i32 { t.sneaking = false }
+}
+
+// The old loom selected a pattern by its one-based registry number.
+// 1.19 carries a zero-based index into the selectable patterns instead.
+fn wild_loom(t: &State, r: &mut Reader, button: bool) {
+    let container = byte(r)
+    let loom = t.sneaking && container as i32 == t.window
+    if button {
+        let choice = byte(r)
+        if !done(r) || !loom { return }
+        if r.source == 759 && choice < 34 { r.bytes[1] = choice + 1 } else if r.source == 758 && choice > 0 && choice < 128 { r.bytes[1] = choice - 1 }
+        return
+    }
+    let property = int16(r)
+    let field = int16(r) as i16 as i32
+    if !done(r) || !loom || property != 0 { return }
+    let choice: i32 = if r.source == 758 {
+        if field == 0 { -1 } else if field > 0 && field <= 34 { field - 1 } else { 0 }
+    } else { (field + 1).max(0).min(32767) }
+    r.bytes[3] = (choice >> 8) as u8
+    r.bytes[4] = choice as u8
+}
+
+fn wild_beacon(r: &mut Reader) {
+    for _i in 0..2 {
+        if r.source == 758 {
+            let effect = vint(r)
+            r.out.push(if effect > 0 { 1 } else { 0 })
+            if effect > 0 { wire.put_varint(r.out, effect) }
+        } else {
+            let effect = if flag(r) { vint(r) } else { -1 }
+            wire.put_varint(r.out, effect)
+        }
+    }
+    r.mark = r.at
+}

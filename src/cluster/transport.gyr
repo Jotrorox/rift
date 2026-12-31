@@ -1,0 +1,749 @@
+// Each ordered pair has an outbound route. The route owner serializes
+// calls, announces new subscriptions before request traffic, and never
+// retries an in-flight bus delivery. Heartbeats and reconnects are handled
+// by the Gyr peer transport.
+use bus
+use bytes
+use config
+use control
+use exec.event
+use fmt
+use logger
+use hal.timer
+use mem
+use os.clock
+use players
+use quic
+use quic.peers
+use raft
+
+const ALPN: [u8] = "rift-cluster/6"
+const INTEREST: u8 = 1
+const ROSTER: u8 = 2
+const DELIVERY: u8 = 3
+const CONSENSUS: u8 = 4
+const RETIRE: u8 = 6
+// An authenticated route may be reconnecting while its old socket times
+// out. Reserve one such overlap per peer without relaxing the frame cap.
+const PEER_LIMIT: usize = 8 * 1024 * 1024 + 2
+const MAX_INBOUND: usize = 2 * bus.PEERS
+const RPC_TIMEOUT: Duration = 5.s()
+// Match the control prefix in quic.peers. Read the body incrementally:
+// holding an 8 MiB mapping per socket would reserve 4 GiB at full overlap.
+const PEER_HELLO: u8 = 240
+const PEER_PING: u8 = 241
+// Doubling 4097 reaches a complete 8 MiB + 2 byte frame without one
+// last doubling for the two envelope bytes.
+const SMALL_FRAME: usize = 4097
+const KEEP_BYTES: usize = SMALL_FRAME * 16
+// Bound partially assembled bulk messages even when every route streams
+// at once. Control frames, presence and small grants need no reservation.
+const BULK_READERS: usize = 24
+static var READING_BULK: usize = 0
+
+struct Link {
+    inbound: bool, outbound: bool, generation: u64, sent: u64, received: u64,
+    lost: u64, connected: u64, last: u64,
+}
+const DISCONNECTED: Link = Link {
+    inbound: false, outbound: false, generation: 0, sent: 0, received: 0, lost: 0, connected: 0, last: 0,
+}
+static var LINKS: [Link; bus.PEERS] = [DISCONNECTED; bus.PEERS]
+static var ACCEPTED: usize = 0
+static var ROUTED: [bool; bus.PEERS] = [false; bus.PEERS]
+static var OWNED: [[u8; ..64]; bus.PEERS] = [[]; bus.PEERS]
+static var REVOKED: raft.Members = raft.EMPTY_MEMBERS
+static var ROUTE_TASK: [u32; bus.PEERS] = [0; bus.PEERS]
+static var QUEUED: [bool; bus.PEERS] = [false; bus.PEERS]
+// Cold learners, authenticated reverse routes, and voting peers have
+// independent budgets. A slow or unreachable class cannot fill another.
+const DIAL_LIMIT: [usize; 4] = [12, 16, 8, 16]
+static var DIALS: [usize; 4] = [0; 4]
+static var WAITING_SINCE: [u64; bus.PEERS] = [0; bus.PEERS]
+static var DIAL_TICKET: u64 = 0
+
+fn quorum_route(id: usize) -> bool { voter(id) || raft.has(LEAVING, id) }
+
+fn dial_group(peer: usize) -> usize {
+    let base: usize = if quorum_route(LIVE.members[peer].id) { 2 } else { 0 }
+    if LINKS[peer].inbound { base + 1 } else { base }
+}
+
+fn claim_dial(peer: usize, group: usize) -> bool {
+    if WAITING_SINCE[peer] == 0 {
+        DIAL_TICKET += 1
+        WAITING_SINCE[peer] = DIAL_TICKET
+    }
+    let limit: usize = if LIVE.members.len() < 31 { 32 } else { DIAL_LIMIT[group] }
+    // A membership edit may lower the budget while earlier handshakes
+    // still own their slots. Let them finish before admitting more.
+    if DIALS[group] >= limit { return false }
+    var free = limit - DIALS[group]
+    // Reserve capacity for earlier waiters even if their staggered
+    // retry timer expires later. Each peer has at most one waiting task.
+    for i in 0..LIVE.members.len() {
+        if WAITING_SINCE[i] == 0 || WAITING_SINCE[i] >= WAITING_SINCE[peer] || dial_group(i) != group { continue }
+        free -= 1
+        if free == 0 { return false }
+    }
+    WAITING_SINCE[peer] = 0
+    DIALS[group] += 1
+    true
+}
+
+fn outbound_ready(peer: usize) -> bool { LINKS[peer].outbound && current_route(peer) }
+
+fn notify_route(peer: usize) {
+    QUEUED[peer] = true
+    if ROUTE_TASK[peer] != 0 { event.wake_set(ROUTE_TASK[peer]) }
+}
+
+// Dynamic tasks can share a waker. Ignore notifications for another
+// route, while still allowing a fresh Raft frame to skip an idle delay.
+async fn pause_route(peer: usize, us: u32) {
+    let until = event.now() +% us
+    while !QUEUED[peer] && !event.due(until) && current_route(peer) {
+        event.schedule(until)
+        await event.pending()
+    }
+    QUEUED[peer] = false
+}
+
+fn credentials() -> peers.Credentials {
+    peers.Credentials { chain: &LIVE.certificate, key: &LIVE.key, ca: &LIVE.ca }
+}
+
+fn identity(secrets: &[peers.Secret], info: &[u8]) -> peers.Identity {
+    peers.Identity { alpn: &ALPN, name: &LIVE.name, token: &LIVE.token, secrets: secrets, metadata: info }
+}
+
+struct Roster {}
+fn admit(_policy: &Roster, peer: &peers.Peer) -> bool {
+    if let peers.Class.Bulk = peer.class {
+        let i = match member(&peer.name) { Some(i) => i, None => return false }
+        return equal_bytes(&peer.metadata, ENROLLMENT) && can_fetch(i)
+    }
+    if let peers.Class.Control = peer.class {
+        let i = match member(&peer.name) { Some(i) => i, None => return false }
+        let id = LIVE.members[i].id
+        return !omitted(id) && !retired(id) && !retired(LIVE.id) && metadata_matches(id, &peer.metadata)
+    }
+    false
+}
+
+fn apply(peer: usize, code: u8, data: &[u8]) -> bool {
+    // Mapped transport buffers must not be retained by bytes.Reader.
+    var packet: [u8; >..] = []
+    packet.extend(data)
+    let restricted = is_witness() || witness(LIVE.members[peer].id)
+    if code == INTEREST { return !restricted && bus.install(peer, &packet).is_ok() }
+    if code == PROFILE_PAGE { return !restricted && install_profiles(peer, &packet).is_ok() }
+    if code == ROSTER { return !restricted && replace_players(peer, &packet).is_ok() }
+    if code != DELIVERY || packet.len() < 8 { return false }
+    LINKS[peer].received += 1
+    if bytes.get_u64be(&packet, 0) == 0 { return deliver_action(peer, &packet[8..packet.len()]).unwrap_or(false) }
+    !restricted && bus.incoming(&packet).unwrap_or(false)
+}
+
+// The same deadline covers all fragments. A full buffer is never EOF:
+// read one further byte at the hard limit to distinguish FIN from overflow.
+async fn read_frame(peer: usize, c: &quic.Connection, s: &mut quic.Stream, data: &mut mem.Buffer<u8>) -> usize {
+    let start = clock.now()
+    var used: usize = 0
+    var spins: usize = 0
+    var extra: [u8; 1] = [0; 1]
+    while clock.elapsed(&start) < RPC_TIMEOUT {
+        if used == mem.len(data) && used < PEER_LIMIT {
+            let grow = if used == 0 { SMALL_FRAME } else { used.min(PEER_LIMIT - used) }
+            let bulk = used <= KEEP_BYTES && used + grow > KEEP_BYTES
+            if bulk {
+                let limit: usize = if quorum_route(LIVE.members[peer].id) { BULK_READERS } else { BULK_READERS - 8 }
+                while READING_BULK >= limit {
+                    if clock.elapsed(&start) >= RPC_TIMEOUT { return 0 }
+                    await timer.after(2.ms())
+                }
+            }
+            if mem.try_extend_zeroed(data, grow).is_err() { return 0 }
+            if bulk { READING_BULK += 1 }
+        }
+        let end = mem.len(data)
+        let read = if used == PEER_LIMIT { quic.read(s, &mut extra) } else { quic.read(s, &mut mem.values_mut(data)[used..end]) }
+        match read {
+            Ok(0) => return used,
+            Ok(n) => {
+                if used == PEER_LIMIT { return 0 }
+                used += n
+                spins = 0
+            }
+            Err(quic.Error.Again) => {
+                if quic.poll(c).is_err() { return 0 }
+                // Yield promptly while data is moving, then back off for a
+                // stalled sender just as quic.read_message does.
+                if event.exec_full() && spins < 3 {
+                    spins += 1
+                    event.wake_set(event.me())
+                    await event.pending()
+                } else { await timer.after(1.ms()) }
+            }
+            Err(_) => return 0,
+        }
+    }
+    0
+}
+
+async fn process(peer: usize, gen: u64, c: &quic.Connection, s: &mut quic.Stream, data: &mut mem.Buffer<u8>, pieces: &mut mem.Buffer<u8>) -> bool {
+    let end = await read_frame(peer, c, s, data)
+    if end < 2 || LINKS[peer].generation != gen || retired(LIVE.members[peer].id) { return false }
+    let frame = mem.values(data)
+    let kind = frame[0]
+    if kind == PEER_PING {
+        return (await peers.respond(s, peers.OK, "", RPC_TIMEOUT)).is_ok()
+    }
+    if kind == PEER_HELLO || frame[1] != 1 { return false }
+    LINKS[peer].last = clock.monotonic_us()
+    let packet = &frame[2..end]
+    if kind == CAPABILITIES_RPC { return await answer_capabilities(peer, s, packet) }
+    if INBOUND_CAPS[peer].supported & ENABLED != ENABLED { return false }
+    if kind == REPAIR_RPC { return await receive_repair(peer, s, packet) }
+    // A best-effort notice on an existing authenticated route can stop
+    // a removed learner promptly. The durable fence is on every remaining
+    // member, independent of delivery or the removed machine's data.
+    if kind == RETIRE {
+        if voter(LIVE.id) || LIVE.members[peer].id != LEADER || packet.len() != 8 ||
+            bytes.get_u64be(packet, 0) != TERM { return false }
+        if !control.DRAINING { control.stop() }
+        return (await peers.respond(s, peers.OK, "", 1.s())).is_ok()
+    }
+    if kind == CONSENSUS || kind == BLOCK_RPC {
+        return await receive_request(peer, s, packet, kind == BLOCK_RPC)
+    }
+    if kind == HISTORY_RPC { return await serve_history(peer, s, packet) }
+    if kind == FILE_RPC || kind == WORLD_RPC || kind == BACKUP_RPC || kind == COPY_RPC || kind == CONSOLE_RPC { return await receive_files(peer, kind, s, packet) }
+    var status: [u8; ..SERVICE_REPLY] = []
+    if kind == ROSTER_PART || kind == INTEREST_PART || (kind == ROSTER || kind == INTEREST) && mem.len(pieces) > 0 {
+        let interest = kind == INTEREST_PART || kind == INTEREST
+        let final_kind = if interest { INTEREST } else { ROSTER }
+        let limit = if interest { bus.INTEREST_LIMIT } else { ROSTER_LIMIT }
+        if packet.len() == 0 || packet.len() > ROSTER_CHUNK ||
+            is_witness() || witness(LIVE.members[peer].id) { return false }
+        // One in-flight snapshot per route. Keep its kind with the pieces
+        // so an interleaved update cannot be mistaken for its final chunk.
+        if mem.len(pieces) == 0 {
+            if ASSEMBLING >= BULK_READERS || mem.try_push(pieces, final_kind).is_err() { return false }
+            ASSEMBLING += 1
+        }
+        if mem.values(pieces)[0] != final_kind || packet.len() + mem.len(pieces) > limit + 1 ||
+            mem.try_extend(pieces, packet).is_err() { return false }
+        if kind == final_kind {
+            if !apply(peer, kind, &mem.values(pieces)[1..mem.len(pieces)]) { return false }
+            ASSEMBLING -= 1
+            mem.clear(pieces)
+        }
+        status.push(1)
+    } else if kind == PRESENCE {
+        if !presence_reply(peer, packet, &mut status) { return false }
+    } else if kind == SERVICES {
+        if !receive_services(peer, packet, &mut status) { return false }
+    } else {
+        status.push(if apply(peer, kind, packet) { 1 } else { 0 })
+    }
+    (await peers.respond(s, peers.OK, &status, RPC_TIMEOUT)).is_ok()
+}
+
+async fn receive(c: &quic.Connection) {
+    let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: wire_proof(modern_proof()) }]
+    let info = metadata(LIVE.id)
+    let enrollment: [peers.Secret; 1] = [peers.Secret { name: "deployment_group", value: &LIVE.group }]
+    let who = match await peers.welcome_classes(c, &identity(&secrets, &info), &identity(&enrollment, ENROLLMENT), &Roster {}) {
+        Ok(v) => v,
+        Err(_) => return,
+    }
+    let peer = match member(&who.name) { Some(i) => i, None => return }
+    if retired(LIVE.members[peer].id) { return }
+    if let peers.Class.Bulk = who.class { await serve_source(c, peer); return }
+    // Admission may have yielded while a replacement retired the slot.
+    if !metadata_matches(LIVE.members[peer].id, &who.metadata) { return }
+    var buf = mem.empty<u8>()
+    var pieces = mem.empty<u8>()
+    LINKS[peer].generation += 1
+    let gen = LINKS[peer].generation
+    INBOUND_CAPS[peer] = UNKNOWN
+    LINKS[peer].inbound = true
+    notify_route(peer)
+    LINKS[peer].last = clock.monotonic_us()
+    bus.forget(peer)
+    clear_players(peer)
+    var start = clock.now()
+    var idle: u32 = 1
+    var maintenance: u64 = 0
+    while LINKS[peer].generation == gen && clock.elapsed(&start) < RPC_TIMEOUT {
+        // The listener's accept loop pumps datagrams for every inbound
+        // session on this socket. On large meshes, idle handlers only
+        // need periodic per-connection retransmit and timeout processing.
+        let now = clock.monotonic_us()
+        if LIVE.members.len() <= 8 || now >= maintenance {
+            if quic.poll(c).is_err() { break }
+            maintenance = now + 40000
+        }
+        var s = match quic.accept_stream(c) {
+            Ok(st) => st,
+            Err(quic.Error.Again) => {
+                await timer.after((idle as u64).ms())
+                if LIVE.members.len() > 8 {
+                    let id = LIVE.members[peer].id
+                    let urgent = quorum_route(id) && (LIVE.members.len() <= 30 || id == LEADER || LIVE.id == LEADER)
+                    idle = (idle * 2).min(if urgent { 4 } else { 12 })
+                }
+                continue
+            }
+            Err(_) => break,
+        }
+        let ok = await process(peer, gen, c, &mut s, &mut buf, &mut pieces)
+        quic.close_stream(s)
+        if mem.len(&pieces) == 0 && mem.capacity(&pieces) != 0 {
+            let _ = mem.release(pieces)
+            pieces = mem.empty<u8>()
+        }
+        if mem.len(&buf) > KEEP_BYTES {
+            READING_BULK -= 1
+            let _ = mem.release(buf)
+            buf = mem.empty<u8>()
+        }
+        if !ok { break }
+        start = clock.now()
+        idle = 1
+    }
+    let _ = mem.release(buf)
+    if mem.len(&pieces) > 0 { ASSEMBLING -= 1 }
+    let _ = mem.release(pieces)
+    if LINKS[peer].generation == gen {
+        INBOUND_CAPS[peer] = UNKNOWN
+        LINKS[peer].inbound = false
+        services_lost(peer)
+        bus.forget(peer)
+        clear_players(peer)
+        players.refresh()
+    }
+}
+
+// Incoming sessions and outgoing routes share the same bounded QUIC pool.
+#[pool(dynamic, stack = peers)]
+async fn peer_task(pending: Option<quic.Connection>, peer: usize, node: bool, listener: Option<quic.Listener>) {
+    if let Some(l) = listener { await accept_nodes(l) }
+    if let Some(c) = pending {
+        if node {
+            await control_host(&c)
+            NODE_ACCEPTED -= 1
+        } else {
+            await receive(&c)
+            ACCEPTED -= 1
+        }
+        quic.close(c)
+    } else if node {
+        if NODES.agent { await dial_controller(peer) }
+    } else {
+        await outgoing(peer)
+    }
+}
+
+fn launch_peer(pending: Option<quic.Connection>, peer: usize, node: bool = false, listener: Option<quic.Listener> = None) -> bool {
+    match spawn peer_task(pending, peer, node, listener) {
+        Ok(_) => true,
+        Err(busy) => {
+            if let Some(unused) = busy.pending { quic.close(unused) }
+            if let Some(unused) = busy.listener { quic.close_listener(unused) }
+            false
+        }
+    }
+}
+
+fn accept(l: &mut quic.Listener) {
+    expire_services()
+    for _ in 0..8 {
+        let c = match quic.accept(l) { Ok(v) => v, Err(_) => return }
+        if ACCEPTED >= MAX_INBOUND { quic.close(c); continue }
+        if launch_peer(Some(c), 0) { ACCEPTED += 1 }
+    }
+}
+
+async fn send(peer: usize, route: &mut peers.Route, code: u8, body: &[u8], receipt: usize = 0) -> bool {
+    let kind = peers.Kind { code: code, class: peers.Class.Control }
+    var answer: [u8; SERVICE_REPLY + 1] = [0; SERVICE_REPLY + 1]
+    let sent = if code == SERVICES { clock.monotonic_us() } else { 0 }
+    let n = match await peers.call(route, kind, body, &mut answer, RPC_TIMEOUT) {
+        Ok(n) => n,
+        Err(_) => return false,
+    }
+    if !current_route(peer) { return false }
+    if code == SERVICES { return n > 1 && confirm_services(peer, sent, &answer[1..n]) }
+    if n != 2 { return false }
+    if code == DELIVERY {
+        bus.delivered(receipt, if answer[1] == 0 { bus.Acknowledgement.Refused } else { bus.Acknowledgement.Accepted })
+        if answer[1] == 0 { LINKS[peer].lost += 1 } else { LINKS[peer].sent += 1 }
+        return true
+    }
+    answer[1] != 0
+}
+
+struct Sent { initial: bool, directory: bool, interests: u64, players: u64, reports: [u64; GAMES] }
+const NEW: Sent = Sent { initial: true, directory: false, interests: 0, players: 0, reports: [0; GAMES] }
+
+// Pin one revision for all routes sending the same roster or subscription
+// list. A route copies just one bounded chunk across each await. Independent
+// cache partitions let a busy roster and an inbox refresh progress together.
+const ROSTER_COPIES: usize = 4
+const COPIES: usize = ROSTER_COPIES * 2
+const ROSTER_CHUNK: usize = 512 * 1024
+const ROSTER_PART: u8 = 22
+const INTEREST_PART: u8 = 23
+static var ASSEMBLING: usize = 0
+static var ROSTERS: Option<mem.Rows<u8>> = None
+// Both revision zero and a zero-byte subscription list are valid snapshots.
+static var VERSIONS: [Option<u64>; COPIES] = [None; COPIES]
+static var SIZES: [usize; COPIES] = [0; COPIES]
+static var READERS: [usize; COPIES] = [0; COPIES]
+
+fn roster_copy(revision: u64, interest: bool) -> usize {
+    let start: usize = if interest { ROSTER_COPIES } else { 0 }
+    var free = COPIES
+    for i in start..start + ROSTER_COPIES {
+        if VERSIONS[i] == Some(revision) { return i }
+        if READERS[i] == 0 { free = i }
+    }
+    free
+}
+
+fn take_rosters() -> mem.Rows<u8> {
+    let owned = ROSTERS
+    ROSTERS = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn build_roster(i: usize, next: u64) -> bool {
+    if VERSIONS[i] == Some(next) { return true }
+    var rows = take_rosters()
+    while mem.count(&rows) <= i {
+        if mem.add_row(&mut rows).is_err() { ROSTERS = Some(rows); return false }
+    }
+    var body = mem.empty<u8>()
+    let valid = if i >= ROSTER_COPIES {
+        bus.interests(&mut body) && mem.len(&body) <= bus.INTEREST_LIMIT
+    } else { encode_players(&mut body) && mem.len(&body) <= ROSTER_LIMIT }
+    if valid {
+        SIZES[i] = mem.len(&body)
+        mem.swap_row(&mut rows, i, &mut body)
+        VERSIONS[i] = Some(next)
+    }
+    let _ = mem.release(body)
+    ROSTERS = Some(rows)
+    valid
+}
+
+async fn send_chunks(peer: usize, route: &mut peers.Route, i: usize, buf: &mut mem.Buffer<u8>) -> bool {
+    let kind = if i >= ROSTER_COPIES { INTEREST } else { ROSTER }
+    let part = if i >= ROSTER_COPIES { INTEREST_PART } else { ROSTER_PART }
+    if SIZES[i] == 0 { return await send(peer, route, kind, "") }
+    var pos: usize = 0
+    while pos < SIZES[i] {
+        let end = (pos + ROSTER_CHUNK).min(SIZES[i])
+        let rows = take_rosters()
+        mem.clear(buf)
+        let copied = mem.try_extend(buf, &mem.row(&rows, i)[pos..end]).is_ok()
+        ROSTERS = Some(rows)
+        if !copied { return false }
+        if end == SIZES[i] { return await send(peer, route, kind, mem.values(buf)) }
+        if !await send(peer, route, part, mem.values(buf)) ||
+            !await send_request(peer, route) || !await check_presence(peer, route) { return false }
+        pos = end
+    }
+    false
+}
+
+async fn send_roster(peer: usize, route: &mut peers.Route, sent: &mut Sent, buf: &mut mem.Buffer<u8>) -> bool {
+    let next = bus.PLAYERS_REVISION
+    let i = roster_copy(next, false)
+    if i == COPIES { return true }
+    if !build_roster(i, next) { return false }
+    READERS[i] += 1
+    let ok = await send_profiles(peer, route, sent.players, buf) && await send_chunks(peer, route, i, buf)
+    READERS[i] -= 1
+    if ok { sent.directory = true; sent.players = next }
+    ok
+}
+
+async fn cycle(peer: usize, route: &mut peers.Route, buf: &mut mem.Buffer<u8>, sent: &mut Sent) -> bool {
+    if DIVERGED != 0 { return await ask_repair(peer, route) }
+    if !await send_request(peer, route) || !current_route(peer) { return false }
+    if !allocated(LIVE.id) || retired(LIVE.members[peer].id) { return true }
+    if !await check_presence(peer, route) { return false }
+    if OUT[peer].len != 0 && !await send_request(peer, route) { return false }
+    let live = match peers.active(route) { Some(c) => c, None => return false }
+    if !await send_files(peer, live) || !current_route(peer) { return false }
+    // A witness still carries term-bound control actions, including
+    // admission and stream requests during a temporary leadership term.
+    // It has no client interests, player directory or service grants.
+    if is_witness() || witness(LIVE.members[peer].id) {
+        sent.initial = false
+        sent.directory = true
+        sent.interests = bus.REVISION
+        sent.players = bus.PLAYERS_REVISION
+    }
+    if sent.initial || sent.interests != bus.REVISION {
+        if OUT[peer].len != 0 && !await send_request(peer, route) { return false }
+        let next = bus.REVISION
+        let i = roster_copy(next, true)
+        if i != COPIES {
+            if !build_roster(i, next) { return false }
+            READERS[i] += 1
+            let ok = await send_chunks(peer, route, i, buf)
+            READERS[i] -= 1
+            if !ok { return false }
+            sent.interests = next
+            sent.initial = false
+        } else if sent.initial { return true }
+    }
+    if !sent.directory || sent.players != bus.PLAYERS_REVISION {
+        if OUT[peer].len != 0 && !await send_request(peer, route) { return false }
+        if !await send_roster(peer, route, sent, buf) { return false }
+    }
+    // A busy roster cache can defer our first directory. The receiver
+    // must have its epoch before it can accept any service demand.
+    if !sent.directory { return true }
+    if control.READY && !is_witness() && !witness(LIVE.members[peer].id) { send_reports(peer, sent) }
+    if services_due(peer) {
+        if OUT[peer].len != 0 && !await send_request(peer, route) { return false }
+        mem.clear(buf)
+        if !encode_services(peer, buf) || !await send(peer, route, SERVICES, mem.values(buf)) { return false }
+    }
+    // A snapshot can be superseded in flight or delayed by a busy cache.
+    // Drain the FIFO prefix covered by the last acknowledged snapshot.
+    for _ in 0..16 {
+        // Yield to a newly queued Raft message between large deliveries.
+        if OUT[peer].len != 0 || services_due(peer) || sent.players != bus.PLAYERS_REVISION { break }
+        mem.clear(buf)
+        var receipt: usize = 0
+        if !bus.outgoing_delivery(peer, buf, &mut receipt, sent.interests) { break }
+        if !await send(peer, route, DELIVERY, mem.values(buf), receipt) {
+            bus.delivered(receipt, bus.Acknowledgement.Unavailable)
+            LINKS[peer].lost += 1
+            return false
+        }
+    }
+    if OUT[peer].len == 0 { await pull_history(peer, route) }
+    true
+}
+
+fn offline_route(peer: usize) {
+    OUTBOUND_CAPS[peer] = UNKNOWN
+    if LINKS[peer].outbound {
+        bus.offline(peer)
+        services_lost(peer)
+        LINKS[peer].outbound = false
+    }
+    if !OUT[peer].active { release_outbound(peer) }
+}
+
+async fn outgoing(peer: usize) {
+    let target = LIVE.members[peer]
+    OWNED[peer] = target.name
+    var modern = modern_proof()
+    var info = metadata(LIVE.id)
+    var options = peers.DEFAULT_ROUTE
+    options.transport = transport()
+    if quorum_route(target.id) { options.max_retry = 1.s() }
+    // Presence traffic already exercises both directions at least once
+    // every 2.5 s. Keep explicit pings for unallocated joining peers.
+    if LIVE.members.len() > 30 && allocated(LIVE.id) { options.ping_interval = 0.ns() } else if LIVE.members.len() > 8 { options.ping_interval = 2.s() }
+    var route = match peers.route(&target.name, peers.Class.Control, &ALPN, options) {
+        Ok(r) => r,
+        Err(_) => { ROUTED[peer] = false; return }
+    }
+    var data = mem.empty<u8>()
+    var sent = NEW
+    ROUTE_TASK[peer] = event.me()
+    let jitter = ((target.id * 7919 + LIVE.id * 1093) % 50000) as u32
+    while current_route(peer) {
+        let dialing = peers.active(&route).is_none()
+        let group = dial_group(peer)
+        if dialing && !claim_dial(peer, group) {
+            await pause_route(peer, 50000 + jitter)
+            continue
+        }
+        // A route may outlive the founding permission layer. Recompute
+        // the handshake when dialing after the first committed image.
+        if dialing { info = metadata(LIVE.id) }
+        // A crash between committing a queue upgrade and broadcasting
+        // its commit index can leave two proofs in use. Try the other
+        // one only on a fresh handshake, never on a live route.
+        let secrets: [peers.Secret; 1] = [peers.Secret { name: "membership", value: wire_proof(modern) }]
+        let id = identity(&secrets, &info)
+        let result = await peers.maintain_if(&mut route, &id, &target.address, &credentials(), &Roster {})
+        if dialing { DIALS[group] -= 1 }
+        if !current_route(peer) { break }
+        if peers.active(&route).is_none() {
+            if dialing && LIVE.queues {
+                match result {
+                    Err(peers.Error.Backoff) => {}
+                    _ => { modern = !modern }
+                }
+            }
+            offline_route(peer)
+            let wait: u32 = if quorum_route(target.id) || LINKS[peer].inbound || LIVE.members.len() <= 8 { 100000 } else { 500000 }
+            await pause_route(peer, wait + jitter)
+            continue
+        }
+        if let Ok(Some(remote)) = result {
+            if !metadata_matches(target.id, &remote.metadata) || !await negotiate(peer, &mut route) {
+                peers.lost(&mut route, peers.generation(&route))
+                offline_route(peer)
+                await pause_route(peer, 250000 + jitter)
+                continue
+            }
+            // Drop messages for a previous connection before a new link can
+            // reuse one of the remote process's subscription identifiers.
+            bus.offline(peer)
+            services_lost(peer)
+            bus.online(peer, 0)
+            ENDPOINTS[peer] = NO_HANDOFF_DESTINATION
+            // Stagger the first advertisement after a wave of reconnects,
+            // without delaying leader discovery, renewals or drain probes.
+            if wide_group() && LEADER != 0 && LEADER != target.id && !draining() {
+                ENDPOINTS[peer].next = clock.monotonic_us() + 20 * (jitter as u64)
+            }
+            sent = NEW
+            LINKS[peer].outbound = true
+            LINKS[peer].connected += 1
+        }
+        if OUTBOUND_CAPS[peer].supported & ENABLED != ENABLED ||
+            !await cycle(peer, &mut route, &mut data, &mut sent) {
+            peers.lost(&mut route, peers.generation(&route))
+            offline_route(peer)
+        }
+        if mem.capacity(&data) > KEEP_BYTES {
+            let _ = mem.release(data)
+            data = mem.empty<u8>()
+        }
+        await pause_route(peer, if LIVE.members.len() > 8 { 15000 } else { 5000 })
+    }
+    if retired(target.id) && LEADER == LIVE.id && peers.active(&route).is_some() {
+        let kind = peers.Kind { code: RETIRE, class: peers.Class.Control }
+        var term: [u8; 8] = [0; 8]
+        bytes.set_u64be(&mut term, 0, TERM)
+        var answer: [u8; 2] = [0; 2]
+        let _ = await peers.call(&mut route, kind, &term, &mut answer, 1.s())
+    }
+    peers.close(route)
+    offline_route(peer)
+    WAITING_SINCE[peer] = 0
+    ROUTE_TASK[peer] = 0
+    let _ = mem.release(data)
+    ROUTED[peer] = false
+}
+
+fn current_route(peer: usize) -> bool {
+    !retired(LIVE.id) && !retired(LIVE.members[peer].id) && equal_bytes(&OWNED[peer], &LIVE.members[peer].name)
+}
+
+fn detach_route(i: usize) {
+    REPAIR_FROM[i] = 0
+    INBOUND_CAPS[i] = UNKNOWN
+    OUTBOUND_CAPS[i] = UNKNOWN
+    LINKS[i].generation += 1
+    LINKS[i].inbound = false
+    LINKS[i].outbound = false
+    ENDPOINTS[i] = NO_HANDOFF_DESTINATION
+    HEARD[i] = 0
+    OUT[i].answered = false
+    if !OUT[i].active { release_outbound(i) }
+    notify_route(i)
+    bus.offline(i)
+    bus.forget(i)
+    services_lost(i)
+    forget_services(i)
+    clear_players(i)
+    players.refresh()
+}
+
+fn refresh_routes() {
+    if retired(LIVE.id) {
+        if !control.DRAINING { control.stop() }
+        return
+    }
+    if !raft.equal(REVOKED, RETIRED) {
+        for i in 0..LIVE.members.len() {
+            let id = LIVE.members[i].id
+            if !retired(id) || raft.has(REVOKED, id) { continue }
+            detach_route(i)
+        }
+        REVOKED = RETIRED
+    }
+    // Start the quorum first, independently of where voters sort in the
+    // configured roster. Interleave both ends for cold-start discovery
+    // and spread the first wave across listeners in large voting groups.
+    let n = LIVE.members.len()
+    let first: usize = if n >= 31 && raft.count(VOTERS) > 31 { LIVE.id - 1 } else { 0 }
+    for pass in 0..2 {
+        for k in 0..n {
+            let offset = if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 }
+            let i = (first + offset) % n
+            let id = LIVE.members[i].id
+            if ROUTED[i] || omitted(id) || retired(id) || quorum_route(id) != (pass == 0) { continue }
+            if !launch_peer(None, i) { fatal("cannot allocate a peer route") }
+            ROUTED[i] = true
+        }
+    }
+}
+
+fn transport() -> quic.Options {
+    var options = quic.CLUSTER_OPTIONS
+    options.max_message = PEER_LIMIT
+    options.backlog = MAX_INBOUND
+    options.handshake_ms = 4000
+    // Routine presence already keeps both directions active. Let it
+    // arrive before QUIC schedules a redundant transport keepalive.
+    if wide_group() { options.keepalive_ms = 3500 }
+    options.streams = 8
+    options.retry = quic.Retry.Above(4)
+    options
+}
+
+async fn supervisor(var listener: quic.Listener) {
+    if LIVE.store.len() != 0 {
+        await consensus(&mut listener)
+    } else {
+        refresh_routes()
+        loop {
+            accept(&mut listener)
+            await timer.after(2.ms())
+        }
+    }
+    quic.close_listener(listener)
+}
+
+static var CLUSTER_STARTED: bool = false
+
+fn start_peers() -> bool {
+    let addr = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
+    let l = match peers.listen(addr, &credentials(), &ALPN, transport()) {
+        Ok(v) => v,
+        Err(_) => return bad("cannot open peer listener"),
+    }
+    logger.info(fmt.text(n = 1024, "cluster {} on {} (mutual TLS over QUIC)", &LIVE.name, quic.local_addr(&l)).bytes())
+    if let Err(busy) = spawn supervisor(l) {
+        quic.close_listener(busy.listener)
+        return bad("cannot start peer listener")
+    }
+    if LIVE.configuration && !is_witness() && (spawn template_worker()).is_err() { return bad("cannot start template replication") }
+    true
+}
+
+pub fn start() -> bool {
+    if CLUSTER_STARTED { return true }
+    if LIVE.name.len() == 0 && NODES.name.len() == 0 { return true }
+    start_directory()
+    if LIVE.name.len() > 0 && !start_peers() { return false }
+    if NODES.name.len() > 0 && !start_nodes() { return false }
+    if !NODES.agent && (spawn poll_backups()).is_err() { return bad("cannot start backup copy task") }
+    CLUSTER_STARTED = true
+    true
+}

@@ -1,0 +1,55 @@
+use translate
+
+fn sample_registry(value: u8, data: &mut [u8; >..]) {
+    data.extend(&[5, 10, 7, 0, 1, 120, 0, 0, 64, 0])
+    for _i in 0..16384 { data.push(value) }
+    data.push(0)
+}
+
+#[test]
+fn shared_immutable_registries_survive_reentry_and_cancelled_transfers() {
+    let before = translate.retained_bytes()
+    var original: [u8; >..] = []
+    var different: [u8; >..] = []
+    sample_registry(1, &mut original)
+    sample_registry(2, &mut different)
+    var live = translate.route(763)
+    assert(translate.target(&mut live, 764))
+    live.configuring = true
+    translate.collect_configuration(&mut live, &original, false).unwrap()
+    let once = translate.retained_bytes()
+    assert(once == before + 5 * 4096)
+    for _i in 0..32 {
+        var pending = translate.route(763)
+        assert(translate.target(&mut pending, 764))
+        pending.configuring = true
+        translate.collect_configuration(&mut pending, &original, false).unwrap()
+        translate.collect_configuration(&mut pending, &original, false).unwrap()
+        assert(translate.retained_bytes() == once)
+        translate.collect_configuration(&mut pending, &different, false).unwrap()
+        assert(translate.retained_bytes() == before + 10 * 4096)
+        assert(translate.collect_configuration(&mut pending, &[5, 10, 7], false).is_err())
+        pending.close()
+        assert(translate.retained_bytes() == once)
+    }
+    translate.collect_configuration(&mut live, &[2], true).unwrap()
+    assert(!live.configuring)
+    translate.reset(&mut live)
+    assert(translate.retained_bytes() == before)
+    live.close()
+}
+
+#[test]
+fn abandoned_configuration_releases_payloads_and_never_acks_a_missing_registry() {
+    let before = translate.retained_bytes()
+    var r = translate.route(763)
+    assert(translate.target(&mut r, 765))
+    r.configuring = true
+    translate.collect_configuration(&mut r, &[0, 3, 97, 58, 98, 1], false).unwrap()
+    translate.collect_configuration(&mut r, &[8, 0], false).unwrap()
+    assert(translate.retained_bytes() > before)
+    assert(translate.collect_configuration(&mut r, &[2], true).is_err())
+    assert(r.configuring)
+    r.close()
+    assert(translate.retained_bytes() == before)
+}

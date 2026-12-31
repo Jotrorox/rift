@@ -1,0 +1,103 @@
+// Weighted sums were computed from the uncompressed per-release registry
+// reports and substitution rules. Each source ID has a distinct weight.
+// Read the serialized result to cover table lookup and VarInt replacement.
+use translate
+use wire
+
+fn stat_registry(t: &mut translate.State, id: u8, target: u8, category: u8, n: i32, kept: i32, expected: u64) {
+    var packet: [u8; >..] = []
+    packet.push(id)
+    wire.put_varint(&mut packet, n)
+    for i in 0..n {
+        packet.push(category)
+        wire.put_varint(&mut packet, i)
+        wire.put_varint(&mut packet, i + 1)
+    }
+    var out: [u8; >..] = []
+    translate.rewrite(t, &packet, true, translate.PLAY, &mut out).unwrap()
+    var cursor = wire.reader()
+    assert(wire.varint(&out, &mut cursor) == target as i32)
+    assert(wire.varint(&out, &mut cursor) == kept)
+    var sum: u64 = 0
+    for _i in 0..kept {
+        assert(wire.varint(&out, &mut cursor) == category as i32)
+        let mapped = wire.varint(&out, &mut cursor)
+        let amount = wire.varint(&out, &mut cursor)
+        assert(mapped >= 0 && amount > 0)
+        sum += (mapped as u64 + 1) * amount as u64
+    }
+    assert(sum == expected && !cursor.bad && cursor.at == out.len())
+}
+
+#[test]
+fn caves_all_statistics_registries() {
+    let v: [i32; 6] = [578, 735, 754, 755, 756, 757]
+    let id: [u8; 6] = [7, 6, 6, 7, 7, 7]
+    let blocks: [i32; 6] = [680, 763, 763, 898, 898, 898]
+    let items: [i32; 6] = [884, 975, 976, 1100, 1100, 1101]
+    let mobs: [i32; 6] = [103, 107, 108, 113, 113, 113]
+    let stats: [i32; 6] = [71, 74, 74, 75, 75, 75]
+    let block_sum: [u64; 6] = [106980061, 121195683, 152157204, 196214711, 241786949, 241786949]
+    let item_sum: [u64; 6] = [252322152, 268694790, 347941826, 368301158, 444349522, 445406306]
+    let mob_sum: [u64; 6] = [374183, 390275, 452655, 459594, 487369, 487369]
+    let stat_sum: [u64; 6] = [124202, 124202, 140597, 140603, 143450, 143450]
+    for i in 0..6 {
+        let j = i ^ 1
+        var t = translate.new(v[j], v[i])
+        stat_registry(&mut t, id[i], id[j], 0, blocks[i], blocks[i], block_sum[i])
+        stat_registry(&mut t, id[i], id[j], 1, items[i], items[i], item_sum[i])
+        stat_registry(&mut t, id[i], id[j], 6, mobs[i], mobs[i], mob_sum[i])
+        stat_registry(&mut t, id[i], id[j], 8, stats[i], if i == 1 { 71 } else { stats[i] }, stat_sum[i])
+    }
+}
+
+#[test]
+fn caves_every_changed_block_state() {
+    let v: [i32; 4] = [578, 735, 754, 755]
+    let id: [u8; 4] = [12, 11, 11, 12]
+    let states: [i32; 4] = [11337, 17104, 17112, 20342]
+    let expected: [u64; 4] = [532898307424, 1236209357548, 1703558263156, 2444182621178]
+    var packet: [u8; >..<] = []
+    var out: [u8; >..<] = []
+    for i in 0..4 {
+        let j = i ^ 1
+        var t = translate.new(v[j], v[i])
+        var sum: u64 = 0
+        for state in 0..states[i] {
+            packet.clear()
+            out.clear()
+            packet.extend(&[id[i], 0, 0, 0, 0, 0, 0, 0, 0])
+            wire.put_varint(&mut packet, state)
+            translate.rewrite(&mut t, &packet, true, translate.PLAY, &mut out).unwrap()
+            var cursor = wire.reader()
+            cursor.at = 9
+            let mapped = wire.varint(&out, &mut cursor)
+            assert(out[0] == id[j] && cursor.at == out.len() && !cursor.bad)
+            assert(mapped >= 0 && mapped < states[j])
+            sum += (state as u64 + 1) * (mapped as u64 + 1)
+        }
+        assert(sum == expected[i])
+        packet.clear()
+        packet.extend(&[id[i], 0, 0, 0, 0, 0, 0, 0, 0])
+        wire.put_varint(&mut packet, states[i])
+        reject(&mut t, true, &packet)
+    }
+}
+
+#[test]
+fn nether_walls_jigsaws_and_stairs() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    // Connected wall sides become "low", and both "low" and "tall"
+    // project onto connected sides. Jigsaws keep their facing and
+    // waterlogged crimson stairs keep their geometry on acacia stairs.
+    let before: [i32; 8] = [10348, 11276, 11275, 14694, 16416, 15739, 15750, 15385]
+    let after: [i32; 8] = [10987, 15744, 15747, 11049, 10693, 11277, 11274, 6905]
+    for i in 0..8 {
+        var source: [u8; >..] = [if i < 3 { 12 } else { 11 }, 0, 0, 0, 0, 0, 0, 0, 0]
+        var target: [u8; >..] = [if i < 3 { 11 } else { 12 }, 0, 0, 0, 0, 0, 0, 0, 0]
+        wire.put_varint(&mut source, before[i])
+        wire.put_varint(&mut target, after[i])
+        if i < 3 { check(&mut up, true, &source, &target) } else { check(&mut down, true, &source, &target) }
+    }
+}

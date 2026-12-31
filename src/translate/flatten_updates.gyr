@@ -1,0 +1,299 @@
+// Incremental block changes share the same 1.13 states as chunk loading.
+// Delay neighbour notifications until the input packet has been checked.
+use link
+use link.Fault
+use wire
+
+struct FlattenPosition { x: i32, y: i32, z: i32 }
+
+fn flatten_position(r: &mut Reader) -> FlattenPosition {
+    let v = flatten_u64(r)
+    FlattenPosition {
+        x: (v as i64 >> 38) as i32,
+        y: ((v >> 26) & 4095) as i32,
+        z: (v as u32 << 6) as i32 >> 6,
+    }
+}
+
+fn flatten_position_index(p: FlattenPosition) -> usize {
+    if p.y < 0 || p.y > 255 { return 0 }
+    flatten_grid((p.x & 15) as usize, p.y as usize, (p.z & 15) as usize)
+}
+
+// A subsequent 1.13 banner or skull tag has no dye/rotation of its own.
+// Retain recent explicit updates in space used by 1.14 positional audio
+// on the other edge. Occupancy is independent of the entity sleep bits.
+fn flatten_recent(t: &mut State, p: FlattenPosition, state: u16, read: bool) -> u16 {
+    if t.client != 340 || p.y < 0 || p.y > 255 { return FLATTEN_UNSEEN }
+    var selected: usize = 16
+    for i in 0..16 {
+        let q = 64 + i * 12
+        if t.slots[10] & (1 << i) == 0 { continue }
+        if flatten_read_int(&t.classes, q) != p.x || flatten_read_int(&t.classes, q + 4) != p.z || t.classes[q + 8] as i32 != p.y { continue }
+        if read { return ((t.classes[q + 9] as u16) << 8) | t.classes[q + 10] as u16 }
+        selected = i
+        t.slots[10] &= ~(1 << i)
+        break
+    }
+    if read || flatten_special(state) == 0 { return FLATTEN_UNSEEN }
+    if selected == 16 {
+        selected = t.slots[9] as usize
+        t.slots[9] = (t.slots[9] + 1) % 16
+    }
+    let at = 64 + selected * 12
+    flatten_set_int(&mut t.classes, at, p.x)
+    flatten_set_int(&mut t.classes, at + 4, p.z)
+    t.classes[at + 8] = p.y as u8
+    t.classes[at + 9] = (state >> 8) as u8
+    t.classes[at + 10] = state as u8
+    t.slots[10] |= 1 << selected
+    state
+}
+
+fn flatten_forget_tiles(t: &mut State, x: i32, z: i32) {
+    for i in 0..16 {
+        let p = 64 + 12 * i
+        if t.slots[10] & (1 << i) != 0 && flatten_read_int(&t.classes, p) >> 4 == x && flatten_read_int(&t.classes, p + 4) >> 4 == z {
+            t.slots[10] &= ~(1 << i)
+        }
+    }
+}
+
+fn flatten_set_block(index: usize, state: u16) {
+    flatten_watch_sides(index)
+    let before = FLATTEN_GRID[index]
+    let kind = flatten_special(state)
+    if kind == 0 || kind != flatten_special(before) { FLATTEN_GRID[index] = state; return }
+    // A data-value update can rotate a block without changing its tile.
+    FLATTEN_GRID[index] = match kind {
+        FLATTEN_BED => 748 + (before - 748) / 16 * 16 + (state - 748) % 16,
+        FLATTEN_BANNER => {
+            let color = if before < 7110 { (before - 6854) / 16 } else { (before - 7110) / 4 }
+            if state < 7110 { 6854 + color * 16 + (state - 6854) % 16 } else { 7110 + color * 4 + (state - 7110) % 4 }
+        }
+        FLATTEN_SKULL => {
+            let standing = (before - 5447) % 20
+            let side = (state - 5447) % 20
+            5447 + (before - 5447) / 20 * 20 + (if side >= 4 && standing >= 4 { standing } else { side })
+        }
+        _ => before,
+    }
+}
+
+fn flatten_append_tile(t: &mut State, r: &mut Reader, p: FlattenPosition, state: u16, cuts: &mut [usize; >..]) {
+    let kind = flatten_special(state)
+    let _ = flatten_recent(t, p, state, false)
+    if kind == 0 || kind == FLATTEN_NOTE || p.y < 0 || p.y > 255 { return }
+    if cuts.len() >= 65535 || r.out.len() > link.MAX_PACKET { r.bad = true; return }
+    flatten_next(r, cuts, 9)
+    flatten_send_position(r.out, p.x, p.y, p.z)
+    r.out.push(kind)
+    flatten_new_tile(r.out, p.x, p.y, p.z, state)
+}
+
+fn flatten_single(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let p = flatten_position(r)
+    let raw = vint(r)
+    let mapped = flatten_map(r.source, FLATTEN_BLOCK_STATE, raw)
+    if !done(r) || mapped < 0 { return Err(Fault.Invalid) }
+    r.out.push(11)
+    r.out.extend(&r.bytes[0..8])
+    r.mark = r.at
+    let index = flatten_position_index(p)
+    if r.target == 340 || index == 0 {
+        wire.put_varint(r.out, mapped)
+        if r.target == 340 { flatten_append_tile(t, r, p, raw as u16, cuts) }
+    } else {
+        let x = p.x >> 4
+        let z = p.z >> 4
+        let slot = flatten_load_column(t, x, z, index)
+        flatten_set_block(index, mapped as u16)
+        wire.put_varint(r.out, flatten_join(index) as i32)
+        flatten_save_column(t, slot, x, z, index)
+        flatten_send_edges(r, cuts, x, z)
+    }
+    Ok(())
+}
+
+fn flatten_multiple(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let old = r.source == 340
+    let x = int32(r)
+    let z = int32(r)
+    let n = count(r, 65536)
+    let start = r.at
+    if r.bad || x < -2097152 || x >= 2097152 || z < -2097152 || z >= 2097152 { return Err(Fault.Invalid) }
+    let slot = if old && n != 0 { flatten_load_column(t, x, z) } else { FLATTEN_COLUMNS }
+    r.out.push(if old { 15 } else { 16 })
+    r.out.extend(&r.bytes[0..start])
+    for _i in 0..n {
+        let coords = byte(r)
+        let y = byte(r)
+        let value = flatten_map(r.source, FLATTEN_BLOCK_STATE, vint(r))
+        if r.bad || value < 0 { return Err(Fault.Invalid) }
+        if old {
+            let index = flatten_grid((coords >> 4) as usize, y as usize, (coords & 15) as usize)
+            flatten_set_block(index, value as u16)
+        } else {
+            r.out.extend(&[coords, y])
+            wire.put_varint(r.out, value)
+        }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    r.at = start
+    for _i in 0..n {
+        let coords = byte(r)
+        let y = byte(r)
+        let raw = vint(r)
+        let bx = (coords >> 4) as i32
+        let bz = (coords & 15) as i32
+        if old {
+            let index = flatten_grid(bx as usize, y as usize, bz as usize)
+            r.out.extend(&[coords, y])
+            wire.put_varint(r.out, flatten_join(index) as i32)
+        } else {
+            r.mark = r.at
+            let pos = FlattenPosition { x: x * 16 + bx, y: y as i32, z: z * 16 + bz }
+            flatten_append_tile(t, r, pos, raw as u16, cuts)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+    }
+    r.mark = r.at
+    if old && n > 0 {
+        flatten_save_column(t, slot, x, z)
+        flatten_send_edges(r, cuts, x, z)
+    }
+    Ok(())
+}
+
+fn flatten_tile_update(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let pos = flatten_position(r)
+    let index = flatten_position_index(pos)
+    let action = byte(r)
+    let tag = flatten_tag(r)
+    if !done(r) || tag.kind != 0 && tag.kind != 10 { return Err(Fault.Invalid) }
+    r.mark = r.at
+    if r.target == 340 && action > 11 { return Ok(()) }
+    let id = flatten_child(r, tag, "id")
+    let kind = flatten_tile_id(flatten_bare(field_text(r, id)), action)
+    var state = FLATTEN_UNSEEN
+    var emitted = false
+    if r.source == 340 {
+        if index != 0 && (kind == FLATTEN_BED || kind == FLATTEN_BANNER || kind == FLATTEN_SKULL ||
+            kind == FLATTEN_POT || kind == FLATTEN_NOTE) {
+            let x = pos.x >> 4
+            let z = pos.z >> 4
+            let slot = flatten_load_column(t, x, z, index)
+            let before = FLATTEN_GRID[index]
+            let base = if before == FLATTEN_UNSEEN && kind == FLATTEN_POT { 5265 } else if before == FLATTEN_UNSEEN && kind == FLATTEN_NOTE { 249 } else { before }
+            state = flatten_apply_tile(r, tag, base, kind)
+            if state != before {
+                r.out.push(11)
+                r.out.extend(&r.bytes[0..8])
+                wire.put_varint(r.out, state as i32)
+                FLATTEN_GRID[index] = state
+                flatten_save_column(t, slot, x, z, index)
+                emitted = true
+            }
+        }
+        if kind == FLATTEN_POT || kind == FLATTEN_NOTE { return Ok(()) }
+    } else { state = flatten_recent(t, pos, 0, true) }
+    if emitted { flatten_next(r, cuts, 9) } else { r.out.push(9) }
+    r.out.extend(&r.bytes[0..9])
+    flatten_write_tile(r, tag, kind, state)
+    Ok(())
+}
+
+fn flatten_block_event(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let pos = flatten_position(r)
+    let action = byte(r)
+    let value = byte(r)
+    let block = vint(r)
+    let target = flatten_map(r.source, FLATTEN_BLOCK, block)
+    if !done(r) || target < 0 { return Err(Fault.Invalid) }
+    r.mark = r.at
+    r.out.push(10)
+    r.out.extend(&r.bytes[0..10])
+    wire.put_varint(r.out, target)
+    let index = flatten_position_index(pos)
+    if r.source == 340 && block == 25 && action < 10 && value < 25 && index != 0 {
+        let x = pos.x >> 4
+        let z = pos.z >> 4
+        let slot = flatten_load_column(t, x, z, index)
+        let before = FLATTEN_GRID[index]
+        let power: u16 = if flatten_special(before) == FLATTEN_NOTE { before & 1 } else { 1 }
+        let state = 248 + action as u16 * 50 + value as u16 * 2 + power
+        if before != state {
+            flatten_next(r, cuts, 11)
+            r.out.extend(&r.bytes[0..8])
+            wire.put_varint(r.out, state as i32)
+            FLATTEN_GRID[index] = state
+            flatten_save_column(t, slot, x, z, index)
+        }
+    }
+    Ok(())
+}
+
+// The explosion packet lists removed blocks as offsets from the integer
+// origin. Update only cached columns it actually touches. The original
+// explosion remains the primary packet and already clears each named cell.
+fn flatten_explode(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let a = float_value(int32(r))
+    let b = float_value(int32(r))
+    let c = float_value(int32(r))
+    skip(r, 4)
+    let size = int32(r)
+    if r.bad || size < 0 || size as usize > (r.end - r.at) / 3 ||
+        !(a >= -33554432.0 && a < 33554432.0 && b >= -33554432.0 && b < 33554432.0 && c >= -33554432.0 && c < 33554432.0) {
+        return Err(Fault.Invalid)
+    }
+    let start = r.at
+    skip(r, size as usize * 3)
+    skip(r, 12)
+    if !done(r) { return Err(Fault.Invalid) }
+    r.out.push(if r.target == 340 { 28 } else { 30 })
+    flush_to(r, r.at)
+    if r.source != 340 || t.cached == 0 || size == 0 { return Ok(()) }
+    let center_x = a as i32
+    let center_y = b as i32
+    let center_z = c as i32
+    for slot in 0..(t.cached / PAGE_SIZE).min(FLATTEN_COLUMNS) {
+        let bytes = flatten_page(t, slot)
+        if bytes.len() != PAGE_SIZE || bytes[0] == 0 { continue }
+        let x = flatten_read_int(bytes, 1)
+        let z = flatten_read_int(bytes, 5)
+        let dx = center_x - x * 16
+        let dz = center_z - z * 16
+        if dx < -127 || dx > 143 || dz < -127 || dz > 143 { continue }
+        var active = false
+        for j in 0..size as usize {
+            let at = start + j * 3
+            let bx = dx + r.bytes[at] as i8 as i32
+            let by = center_y + r.bytes[at + 1] as i8 as i32
+            let bz = dz + r.bytes[at + 2] as i8 as i32
+            if bx < 0 || bx >= 16 || by < 0 || by >= 256 || bz < 0 || bz >= 16 { continue }
+            if !active {
+                let _ = flatten_load_column(t, x, z)
+                active = true
+            }
+            flatten_set_block(flatten_grid(bx as usize, by as usize, bz as usize), 0)
+        }
+        if active {
+            // Avoid regenerating a connected neighbour destroyed by the
+            // same explosion on the opposite side of the column boundary.
+            for j in 0..size as usize {
+                let at = start + j * 3
+                let bx = dx + r.bytes[at] as i8 as i32
+                let by = center_y + r.bytes[at + 1] as i8 as i32
+                let bz = dz + r.bytes[at + 2] as i8 as i32
+                if bx < -1 || bx > 16 || by < 0 || by >= 256 || bz < -1 || bz > 16 { continue }
+                if bx >= 0 && bx < 16 && bz >= 0 && bz < 16 { continue }
+                let index = ((by + 2) * 400 + (bz + 2) * 20 + bx + 2) as usize
+                FLATTEN_PRIOR[index] = 65535
+                FLATTEN_GRID[index] = 0
+            }
+            flatten_save_column(t, slot, x, z)
+            flatten_send_edges(r, cuts, x, z)
+        }
+    }
+    Ok(())
+}

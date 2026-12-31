@@ -1,0 +1,91 @@
+// In 1.16 attribute identifiers became namespaced and use snake case.
+// The client resets them on a 1.15 respawn, even when the newer server
+// asks to keep them. Retain the latest values only for the local player.
+use link.Fault
+use str
+use wire
+
+static CAVES_ATTRIBUTE_OLD: [&[u8]; 13] = [
+    "generic.maxHealth", "generic.followRange", "generic.knockbackResistance", "generic.movementSpeed",
+    "generic.flyingSpeed", "generic.attackDamage", "generic.attackSpeed", "generic.armor",
+    "generic.armorToughness", "generic.luck", "zombie.spawnReinforcements", "horse.jumpStrength",
+    "generic.attackKnockback",
+]
+static CAVES_ATTRIBUTE_NEW: [&[u8]; 13] = [
+    "minecraft:generic.max_health", "minecraft:generic.follow_range", "minecraft:generic.knockback_resistance",
+    "minecraft:generic.movement_speed", "minecraft:generic.flying_speed", "minecraft:generic.attack_damage",
+    "minecraft:generic.attack_speed", "minecraft:generic.armor", "minecraft:generic.armor_toughness",
+    "minecraft:generic.luck", "minecraft:zombie.spawn_reinforcements", "minecraft:horse.jump_strength",
+    "minecraft:generic.attack_knockback",
+]
+
+fn caves_attribute_index(name: &[u8]) -> usize {
+    let key = if str.starts_with(name, "minecraft:") { &name[10..name.len()] } else { name }
+    for i in 0..13 {
+        let modern = CAVES_ATTRIBUTE_NEW[i]
+        if str.eq(key, CAVES_ATTRIBUTE_OLD[i]) || str.eq(key, &modern[10..modern.len()]) { return i }
+    }
+    13
+}
+
+fn caves_attribute_tail(r: &mut Reader) {
+    skip(r, 8)
+    let n = count(r)
+    skip(r, n * 25)
+}
+
+fn caves_legacy_attributes(t: &mut State, r: &mut Reader, dest: i32, saved: &mut [u8; >..<]) -> Result<(), Fault> {
+    let entity = vint(r)
+    let n = int32(r)
+    if r.bad || n < 0 || n as usize > (r.end - r.at) / 10 { return Err(Fault.Invalid) }
+    var order: [usize; ..13] = []
+    var entries: [CavesSlot; 13] = [CAVES_EMPTY; 13]
+    for _i in 0..n {
+        let index = caves_attribute_index(string(r))
+        let start = r.at
+        caves_attribute_tail(r)
+        if r.bad { return Err(Fault.Invalid) }
+        if index >= 13 || index == 12 && r.target == 578 { continue }
+        if entries[index].stop == 0 { order.push(index) }
+        entries[index] = CavesSlot { start: start, stop: r.at }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    wire.put_varint(r.out, dest)
+    wire.put_varint(r.out, entity)
+    put_bits(r.out, order.len() as u32)
+    for i in 0..order.len() {
+        let key = order[i]
+        let span = entries[key]
+        let pos = r.out.len()
+        wire.put_string(r.out, if r.target == 578 { CAVES_ATTRIBUTE_OLD[key] } else { CAVES_ATTRIBUTE_NEW[key] })
+        r.out.extend(&r.bytes[span.start..span.stop])
+        entries[key] = CavesSlot { start: pos, stop: r.out.len() }
+    }
+    if r.target != 578 || entity != t.player { return Ok(()) }
+
+    restore(t, saved)
+    let offset = (t.slots[1] + t.slots[2]) as usize
+    if offset > saved.len() { return Err(Fault.Invalid) }
+    var old = reader(saved, r.target, r.target, r.out)
+    old.at = offset
+    store(t, &saved[0..offset])?
+    for _i in 0..t.slots[3] {
+        let start = old.at
+        let key = caves_attribute_index(string(&mut old))
+        caves_attribute_tail(&mut old)
+        if key >= 13 || old.bad { return Err(Fault.Invalid) }
+        let fresh = entries[key]
+        if fresh.stop != 0 {
+            extend_store(t, &r.out[fresh.start..fresh.stop])?
+            entries[key] = CAVES_EMPTY
+        } else { extend_store(t, &saved[start..old.at])? }
+    }
+    if !done(&old) { return Err(Fault.Invalid) }
+    for i in 0..order.len() {
+        let span = entries[order[i]]
+        if span.stop == 0 { continue }
+        extend_store(t, &r.out[span.start..span.stop])?
+        t.slots[3] += 1
+    }
+    Ok(())
+}

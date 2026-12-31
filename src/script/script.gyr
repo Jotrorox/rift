@@ -1,0 +1,433 @@
+// Two statically allocated tasks alternate as the active interpreter. The
+// other owns a fresh candidate only while a reload is pending. A rejected
+// candidate can neither disturb live Lua closures nor replace their timers.
+use admin
+use cluster
+use config
+use config.Interpreter
+use control
+use managed
+use plugins
+use policy
+use permissions
+use exec.event
+use hal.timer
+use fmt
+use logger
+use lua
+use lua.HostValue
+use os.clock
+use os.file
+use os.stdio
+use presentation
+use str
+
+static var STARTER: u32 = 0
+static var OWNER: u32 = 0
+
+pub async fn configured() -> bool {
+    STARTER = event.me()
+    while config.INTERPRETER == Interpreter.Starting { await event.pending() }
+    config.INTERPRETER == Interpreter.Active
+}
+
+fn bad(what: &[u8]) -> bool {
+    if config.LAST_ERROR.len() == 0 {
+        config.LAST_ERROR.extend(&what[0..what.len().min(512)])
+        fmt.eprintln("rift: error: configuration: {}", &config.LAST_ERROR)
+    }
+    false
+}
+
+fn problem(what: &[u8], name: &[u8]) -> bool {
+    let message = fmt.text(n = 512, "{} '{}'", what, name)
+    bad(message.bytes())
+}
+
+fn output(bytes: &[u8]) { if bytes.len() > 0 { stdio.out(bytes) } }
+
+fn error(msg: &[u8]) -> lua.Error {
+    var e = lua.Error { line: 0, message: [] }
+    e.message.extend(&msg[0..msg.len().min(256)])
+    e
+}
+
+fn is_nil(v: HostValue) -> bool { match v { HostValue.Nil => true, _ => false } }
+fn is_function(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b'f', Err(_) => false }
+}
+fn is_table(m: &lua.VM, v: HostValue) -> bool {
+    match lua.value_type(m, v) { Ok(t) => t[0] == b't' && t[1] == b'a', Err(_) => false }
+}
+
+fn put(m: &mut lua.VM, t: HostValue, name: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    let s = lua.new_string(m, value)?
+    lua.set_field(m, t, name, s)
+}
+
+// The CLI uses this mode to validate without running services or
+// publishing state. It shares the startup VM's data stacks.
+pub static var CHECK_ONLY: bool = false
+
+fn staging() -> bool {
+    config.INTERPRETER == Interpreter.Active && cluster.distributed() &&
+        (config.REQUEST == config.Request.Read || config.REQUEST == config.Request.Write)
+}
+
+// The candidate is parsed synchronously into shared address tables.
+// While worker initialization awaits I/O, expose only the committed tables
+// to the relay, then exchange them back before publishing or reverting.
+fn swap_addresses() {
+    for i in 0..config.MAX_LISTENERS {
+        let saved = config.LISTENERS[i]
+        config.LISTENERS[i] = OLD_LISTENERS[i]
+        OLD_LISTENERS[i] = saved
+    }
+    for i in 0..config.MAX_BACKENDS {
+        let saved = config.BACKENDS[i]
+        config.BACKENDS[i] = OLD_BACKENDS[i]
+        OLD_BACKENDS[i] = saved
+    }
+    for i in 0..config.MAX_BACKENDS {
+        let saved = config.BACKEND_HOSTS[i]
+        config.BACKEND_HOSTS[i] = OLD_DNS[i]
+        OLD_DNS[i] = saved
+    }
+    for i in 0..config.MAX_HOSTS {
+        let saved = config.HOSTS[i]
+        config.HOSTS[i] = OLD_HOSTS[i]
+        OLD_HOSTS[i] = saved
+    }
+    let nlisteners = config.NLISTENERS
+    config.NLISTENERS = OLD_NLISTENERS
+    OLD_NLISTENERS = nlisteners
+    let nbackends = config.NBACKENDS
+    config.NBACKENDS = OLD_NBACKENDS
+    OLD_NBACKENDS = nbackends
+    let nhosts = config.NHOSTS
+    config.NHOSTS = OLD_NHOSTS
+    OLD_NHOSTS = nhosts
+    let metrics = config.METRICS
+    config.METRICS = OLD_METRICS
+    OLD_METRICS = metrics
+    let online = config.ONLINE
+    config.ONLINE = OLD_ONLINE
+    OLD_ONLINE = online
+    let fallback = config.FALLBACK
+    config.FALLBACK = OLD_FALLBACK
+    OLD_FALLBACK = fallback
+    let secret = config.SECRET
+    config.SECRET = OLD_SECRET
+    OLD_SECRET = secret
+}
+
+// Only the standby interpreter can prepare a generation. Keep a bounded
+// copy of its source across the asynchronous worker validation. The growing
+// arrays used by the parser and file readers stay local to synchronous code.
+static var CANDIDATE_FILE: [u8; ..config.MAX_SOURCE] = []
+static var CANDIDATE_STAMP: file.Stamp = file.Stamp { mtime: 0, size: 0 }
+
+fn parse_candidate(m: &mut lua.VM, rt: &mut Runtime) -> bool {
+    config.LAST_ERROR.clear()
+    config.CAN_STAGE = config.INTERPRETER == Interpreter.Active && cluster.distributed()
+    config.NEEDS_RESTART = 0
+    config.STAGED = false
+    var source: [u8; >..] = []
+    CANDIDATE_STAMP = config.PUBLISHED_STAMP
+    if config.INTERPRETER == Interpreter.Starting && cluster.using_deployment() {
+        cluster.startup_source(&mut source)
+    } else if config.PENDING && config.REQUEST != config.Request.Read {
+        source.extend(&config.SOURCE)
+    } else {
+        CANDIDATE_STAMP = match read_source(&config.PATH, &mut source) {
+            Some(st) => st,
+            None => return problem("cannot read configuration (expected a regular file up to 256 KiB)", &config.PATH),
+        }
+    }
+    begin()
+    var out: [u8; >..] = []
+    let valid = match load(m, rt, &source, &mut out) {
+        Ok(ok) => ok,
+        Err(e) => {
+            let msg = fmt.text(n = 512, "line {}: {}", e.line, &e.message)
+            bad(msg.bytes())
+        }
+    }
+    output(&out)
+    if !valid { revert(); return false }
+    CANDIDATE_FILE.clear()
+    CANDIDATE_FILE.extend(&source)
+    true
+}
+
+async fn prepare(m: &mut lua.VM, rt: &mut Runtime, check_only: bool) -> bool {
+    let stage = staging()
+    if !parse_candidate(m, rt) { return false }
+    if check_only {
+        if config.SEEDING { config.SOURCE.clear(); config.SOURCE.extend(&CANDIDATE_FILE) }
+        return true
+    }
+    // A failed enrollment or adoption must leave the working file and
+    // empty destination untouched, including when a peer variant differs.
+    if config.INTERPRETER == Interpreter.Starting &&
+        (!cluster.validate_restart(&CANDIDATE_FILE) || !await validate_members(false)) {
+        revert()
+        return false
+    }
+    let changing = config.INTERPRETER == Interpreter.Active && !cluster.is_witness()
+    let verify = config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage || cluster.restart_required()
+    // Binding can fail. Reserve the candidate's sockets before a replacement
+    // worker activates its store and data files, and release them on revert.
+    if !admin.prepare_listeners(verify) { revert(); return false }
+    if changing {
+        swap_addresses()
+        let valid = await plugins.stage(verify, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
+        await between_callbacks()
+        swap_addresses()
+        if !valid { revert(); return false }
+        if !verify && !permissions.refresh_candidate(m, rt.root) {
+            revert()
+            await plugins.cancel_stage()
+            return false
+        }
+    }
+    let ok = finish_candidate(rt, stage, changing, &CANDIDATE_FILE, CANDIDATE_STAMP)
+    if !ok && changing && !verify { await plugins.cancel_stage() }
+    ok
+}
+
+fn finish_candidate(rt: &Runtime, stage: bool, changing: bool, source: &[u8], var stamp: file.Stamp) -> bool {
+    // Plugin staging may have yielded while the host accepted a new game.
+    if changing && !slots_still_free() {
+        revert()
+        return bad("a removed backend came into use while reloading, retry the change")
+    }
+    if changing && !managed.capacity_still_fits() {
+        revert()
+        return bad("managed registrations exceed the proposed cluster.services.capacity")
+    }
+    if config.REQUEST == config.Request.Validate || config.REQUEST == config.Request.Probe || stage {
+        revert()
+        if stage && config.REQUEST == config.Request.Read {
+            config.SOURCE.clear()
+            config.SOURCE.extend(source)
+            config.pending_file(stamp)
+        }
+        // A save's If-Match may identify an unpublished local edit. Check
+        // the proposer just like its peers before asking Raft to commit.
+        if config.REQUEST == config.Request.Probe || (stage && config.REQUEST == config.Request.Write) {
+            var scratch: [u8; >..] = []
+            if read_source(&config.PATH, &mut scratch).is_none() ||
+                (!cluster.recognized(&scratch) && !config.equal(source, &scratch)) {
+                return bad("peer configuration contains an unpublished edit")
+            }
+        }
+        return true
+    }
+    if !cluster.restart_required() && !permissions.prepare_reload() { revert(); return false }
+    if config.REQUEST == config.Request.Install {
+        if !cluster.shared_valid() {
+            revert()
+            return bad("evaluated shared configuration differs from the committed deployment")
+        }
+        var scratch: [u8; >..] = []
+        if read_source(&config.PATH, &mut scratch).is_none() || !config.unchanged() || !cluster.may_install(&scratch, source) {
+            revert()
+            return bad("local configuration changed or is unknown to the cluster, inspect cluster configuration")
+        }
+        if !cluster.cache_deployment() { revert(); return false }
+        if !config.equal(source, &scratch) {
+            if !admin.archive_source(&scratch) || !config.unchanged() || file.write_atomic_mode(&config.PATH, source, 0x180).is_err() {
+                revert()
+                return bad("could not archive and install the committed configuration")
+            }
+        }
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
+    }
+    if changing && !admin.stage_history(source) {
+        revert()
+        return bad("could not archive the validated configuration")
+    }
+    var previous: [u8; >..] = []
+    if config.REQUEST == config.Request.Write {
+        if read_source(&config.PATH, &mut previous).is_none() || !config.unchanged() ||
+            file.write_atomic_mode(&config.PATH, source, 0x180).is_err() {
+            revert()
+            return bad("could not save the validated configuration")
+        }
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
+    }
+    if config.INTERPRETER == Interpreter.Starting && cluster.using_deployment() {
+        if !cluster.publish_start() { revert(); return false }
+        stamp = file.stamp(&config.PATH).unwrap_or(file.Stamp { mtime: 0, size: 0 })
+    }
+    if config.REQUEST == config.Request.Install && cluster.restart_required() {
+        config.PUBLISHED_STAMP = stamp
+        revert()
+        cluster.staged()
+        logger.info("configuration deployed, restart required")
+        return true
+    }
+    if changing && !permissions.persist_reload() {
+        // The configuration write and the permission database have separate
+        // durability boundaries. Undo only our own replacement on failure.
+        if config.REQUEST == config.Request.Write {
+            var disk: [u8; >..] = []
+            if read_source(&config.PATH, &mut disk).is_none() || !config.equal(source, &disk) ||
+                file.write_atomic_mode(&config.PATH, &previous, 0x180).is_err() {
+                logger.error("could not restore the configuration file after a permission store failure")
+            }
+        }
+        revert()
+        return false
+    }
+    config.PUBLISHED_STAMP = stamp
+    admin.publish_records(source)
+    commit(rt)
+    if changing { plugins.publish() }
+    cluster.loaded_source(source)
+    config.REVISION += 1
+    true
+}
+
+fn retire(m: &mut lua.VM) {
+    var out: [u8; >..] = []
+    let _ = lua.close(m, &mut out)
+    output(&out)
+}
+
+// Both tasks have their own VM storage. Ready is signalled only after the
+// complete configuration has been checked and the worker is ready for hooks.
+// Keep each VM constructor in its own task. A pooled or shared async
+// constructor would give both interpreters the same growing arrays.
+pub async fn run(path: [u8; ..1024]) {
+    config.set_path(&path)
+    config.WORKERS |= event.me()
+    loop {
+        while config.INTERPRETER == Interpreter.Active && (!config.PENDING || OWNER == event.me()) { await event.pending() }
+        var vm = lua.create()
+        var rt = runtime()
+        var ok = await prepare(&mut vm, &mut rt, CHECK_ONLY)
+        if config.INTERPRETER == Interpreter.Starting && ok && !CHECK_ONLY {
+            let storage: Result<Option<file.File>, lua.Error> = if cluster.is_witness() { Ok(None) } else { open_storage() }
+            match storage {
+                Ok(lock) => if let Err(busy) = spawn standby(lock) {
+                    if let Some(f) = busy.lock { let _ = file.close(f) }
+                    ok = bad("cannot start the standby interpreter")
+                },
+                Err(e) => { ok = bad(&e.message) }
+            }
+        }
+        await worker(&mut vm, &mut rt, ok)
+        retire(&mut vm)
+        if config.INTERPRETER == Interpreter.Failed || CHECK_ONLY { return }
+    }
+}
+
+#[pool(1)]
+async fn standby(lock: Option<file.File>) {
+    config.WORKERS |= event.me()
+    while !control.CLOSING {
+        while !control.CLOSING && (!config.PENDING || OWNER == event.me()) { await event.pending() }
+        if control.CLOSING { break }
+        var vm = lua.create()
+        var rt = runtime()
+        let ok = await prepare(&mut vm, &mut rt, false)
+        await worker(&mut vm, &mut rt, ok)
+        retire(&mut vm)
+    }
+    if let Some(f) = lock { let _ = file.close(f) }
+}
+
+// This VM only computes the returned table. Resource preparation, plugin
+// activation and storage access still run exclusively on the actual host.
+fn verify_peer(peer: &[u8], provisioned: bool) -> bool {
+    var vm = lua.create()
+    var rt = runtime()
+    var out: [u8; >..] = []
+    let result = load(&mut vm, &mut rt, &CANDIDATE_FILE, &mut out, peer)
+    let _ = lua.close(&mut vm, &mut out)
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            // Imported files live on the host. A peer can legitimately be
+            // the only machine with its bootstrap module installed. The
+            // actual host must still match the committed hash on admission.
+            // The roster can also reserve a learner's slot before any
+            // local listener or module settings exist for that host.
+            if !provisioned || str.contains(&e.message, "cannot load module '") { return true }
+            problem("cannot evaluate shared configuration for peer", peer)
+        }
+    }
+}
+
+async fn validate_members(all: bool) -> bool {
+    for i in 0..cluster.validation_count() {
+        if let Some((name, provisioned)) = cluster.validation_peer(i, all) {
+            if !verify_peer(&name, provisioned) { return false }
+            if control.DRAINING { return false }
+            await timer.after(1.ms())
+        }
+    }
+    true
+}
+
+async fn worker(m: &mut lua.VM, rt: &mut Runtime, var ok: bool) {
+    if ok && cluster.distributed() && !CHECK_ONLY && (staging() || config.REQUEST == config.Request.Validate) {
+        ok = await validate_members(config.REQUEST == config.Request.Validate)
+    }
+    if staging() && ok {
+        if await cluster.deploy() {
+            // Keep the caller's ticket open. The standby loop retires this
+            // validation VM and builds a fresh one for atomic publication.
+            config.REQUEST = config.Request.Install
+            return
+        }
+        ok = false
+    }
+    if config.REQUEST == config.Request.Probe { cluster.validated_probe(ok) }
+    if config.REQUEST == config.Request.Install { cluster.installed(ok) }
+    let starting = config.INTERPRETER == Interpreter.Starting
+    if starting && ok && !CHECK_ONLY && !cluster.is_witness() && cluster.persistent() && plugins.configured() {
+        // Component init reads and stages its private store. Catch up before
+        // exposing an empty or stale value to a new worker generation.
+        ok = cluster.start()
+        while ok && cluster.awaiting_quorum() {
+            if control.DRAINING || control.SIGNALS.load() != 0 { ok = false; break }
+            await timer.after(10.ms())
+        }
+    }
+    if starting && ok && !cluster.is_witness() {
+        ok = await plugins.start(CHECK_ONLY, &rt.names[0..rt.ncommands], &rt.plugins[0..rt.nplugins])
+    }
+    let activate = ok && !config.STAGED && !CHECK_ONLY && config.REQUEST != config.Request.Validate && config.REQUEST != config.Request.Probe
+    if activate {
+        OWNER = event.me()
+        if !cluster.is_witness() {
+            config.observe(0, rt.counts[LOCAL_EVENT] > 0)
+            plugins.augment()
+            policy.hook_limits()
+            plugins.bind(rt.counts[MESSAGE] > 0)
+            presentation.listen()
+        }
+        event.wake_set(config.WORKERS)
+    }
+    if starting {
+        config.INTERPRETER = if ok { Interpreter.Active } else { Interpreter.Failed }
+        event.wake_set(STARTER)
+    } else {
+        if activate { logger.info(fmt.text(n = 1024, "reloaded configuration, revision {}", config.REVISION).bytes()) }
+        config.complete(ok)
+    }
+    if !activate { return }
+    while OWNER == event.me() && !control.CLOSING {
+        if cluster.is_witness() { await event.pending(); continue }
+        if await poll(m, rt) {
+            event.wake_set(OWNER)
+        } else if let Some(deadline) = next_deadline(rt) {
+            let now = clock.monotonic_us()
+            if now >= deadline { event.wake_set(OWNER) } else { event.schedule(event.now() +% (deadline - now).min(1000000000) as u32) }
+        }
+        await event.pending()
+    }
+}

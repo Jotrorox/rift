@@ -1,0 +1,71 @@
+// Command ownership changes with the active configuration. Keep a single
+// decision for execution, the exported Brigadier tree and tab completion.
+use config
+use lua
+use lua.HostValue
+use str
+
+pub struct Commands {
+    pub network: bool,
+    pub permissions: bool,
+    pub server: Option<bool>,
+    pub hub: Option<bool>,
+    pub lobby: bool,
+    pub queue: bool,
+    pub perms: Option<bool>,
+    pub rp: Option<bool>,
+}
+
+const NO_COMMANDS: Commands = Commands {
+    network: false, permissions: false, server: None, hub: None, lobby: false, queue: false, perms: None, rp: None,
+}
+
+fn override_flag(m: &mut lua.VM, t: HostValue, key: &[u8]) -> Result<Option<bool>, lua.Error> {
+    if nil(lua.get_field(m, t, key)?) { return Ok(None) }
+    Ok(Some(flag(m, t, key, false)?))
+}
+
+fn commands(m: &mut lua.VM, root: HostValue, groups: &[usize]) -> Result<bool, lua.Error> {
+    let net = lua.get_field(m, root, "network")?
+    let access = !nil(net) && !nil(lua.get_field(m, net, "access")?)
+    NEXT.commands.network = config.backend_count() > 1 || NEXT.initial.len() > 0 || NEXT.hubs.len() > 0 ||
+        NEXT.bungeecord || !NEXT.recover_kicks || NEXT.server_permission.len() > 0 || access
+    NEXT.commands.permissions = !nil(lua.get_field(m, root, "permissions")?)
+    NEXT.commands.queue = !nil(lua.get_field(m, root, "queue")?)
+    for i in 0..config.NBACKENDS {
+        if !config.present(i) { continue }
+        if NEXT.capacity[i] > 0 { NEXT.commands.queue = true }
+        if i < groups.len() && groups[i] > 0 {
+            NEXT.commands.network = true
+            NEXT.commands.queue = true
+        }
+    }
+    if nil(net) { return Ok(VALID) }
+    let t = lua.get_field(m, net, "commands")?
+    if nil(t) { return Ok(VALID) }
+    if !fields(m, t, "network.commands", "server hub lobby queue perms rp")? { return Ok(false) }
+    NEXT.commands.server = override_flag(m, t, "server")?
+    NEXT.commands.hub = override_flag(m, t, "hub")?
+    NEXT.commands.lobby = flag(m, t, "lobby", false)?
+    NEXT.commands.queue = flag(m, t, "queue", NEXT.commands.queue)?
+    NEXT.commands.perms = override_flag(m, t, "perms")?
+    NEXT.commands.rp = override_flag(m, t, "rp")?
+    Ok(VALID)
+}
+
+pub fn builtin(name: &[u8]) -> bool {
+    let set = &CURRENT.commands
+    // Player hooks include persistent workers registered after configuration
+    // validation. An explicit false always leaves the name to the backend.
+    let enabled = set.network || config.ON_LOGIN || config.ON_JOIN || config.ON_LEAVE || config.ON_TRANSFER ||
+        config.ON_SWITCH || config.ON_KICK || config.ON_CHAT || config.ON_COMMAND
+    if str.eq_ignore_case(name, "server") { return set.server.unwrap_or(enabled) }
+    if str.eq_ignore_case(name, "hub") { return set.hub.unwrap_or(enabled) }
+    // Optional commands defer to registered extensions. On a standalone
+    // permissions backend, keep /rp available to its native adapter.
+    if str.eq_ignore_case(name, "lobby") { return set.lobby && !config.command(name) }
+    if str.eq_ignore_case(name, "queue") { return set.queue && !config.command(name) }
+    if str.eq_ignore_case(name, "perms") { return !config.command(name) && set.perms.unwrap_or(enabled || set.permissions) }
+    if str.eq_ignore_case(name, "rp") { return !config.command(name) && set.rp.unwrap_or(enabled && set.perms.unwrap_or(true)) }
+    false
+}

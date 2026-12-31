@@ -1,0 +1,238 @@
+// The session exclusively owns the path from client to backend, including
+// every edge's evolving protocol state. A pending transfer owns a different
+// path and cannot change the active world's entity IDs or reply queues.
+use link
+use link.Fault
+use hal.host
+use mem
+
+pub affine struct Route {
+    pub client: i32,
+    pub backend: i32,
+    steps: mem.Buffer<u8>,
+    bridge: Bridge,
+    pub configuring: bool,
+}
+
+static var ALLOCATED: usize = 0
+
+pub fn live_stages() -> usize { ALLOCATED }
+
+pub fn route(client: i32) -> Route {
+    Route { client: client, backend: client, steps: mem.empty<u8>(), bridge: EMPTY_BRIDGE, configuring: false }
+}
+
+// Each route owns one page-aligned mapping. State has bounded arrays and
+// booleans, so it cannot be loaded from arbitrary bytes. Only this module
+// writes the mapping, always with a complete initialized State. No view
+// survives growth, a reset or a call into a codec.
+fn count_steps(r: &Route) -> usize { mem.len(&r.steps) / host.size_of<State>() }
+
+fn read_step(steps: &mem.Buffer<u8>, index: usize) -> State {
+    let count = mem.len(steps) / host.size_of<State>()
+    let base = host.addr(mem.values(steps))
+    host.view_as<State, mem.Buffer<u8>>(steps, base, count)[index]
+}
+
+fn write_step(steps: &mut mem.Buffer<u8>, index: usize, value: State) {
+    let count = mem.len(steps) / host.size_of<State>()
+    let base = host.addr(mem.values(steps))
+    host.view_mut_as<State, mem.Buffer<u8>>(steps, base, count)[index] = value
+}
+
+fn recycle(steps: &mem.Buffer<u8>) {
+    let count = mem.len(steps) / host.size_of<State>()
+    for i in 0..count {
+        var t = read_step(steps, i)
+        discard(&mut t)
+        clear_tracking(&mut t)
+        release_pages(&mut t.responses)
+    }
+    ALLOCATED -= count
+}
+
+pub fn close(r: Route) {
+    let Route { steps, bridge, .. } = r
+    var old = bridge
+    release_bridge(&mut old)
+    recycle(&steps)
+    let _ = mem.release(steps)
+}
+
+pub fn reset(r: &mut Route) {
+    release_bridge(&mut r.bridge)
+    r.configuring = false
+    recycle(&r.steps)
+    mem.clear(&mut r.steps)
+    r.backend = r.client
+}
+
+// Native routes allocate nothing. A staged handoff owns a separate mapping
+// and can be discarded without touching the current world's translations.
+pub fn append_stage(r: &mut Route, to: i32) -> bool {
+    let n = count_steps(r)
+    if to == r.backend || n == HOPS || !adjacent(r.backend, to) { return false }
+    if mem.try_extend_zeroed(&mut r.steps, host.size_of<State>()).is_err() { return false }
+    var t = new(r.backend, to)
+    t.origin = r.client
+    write_step(&mut r.steps, n, t)
+    ALLOCATED += 1
+    r.backend = to
+    true
+}
+
+pub fn target(r: &mut Route, backend: i32) -> bool {
+    reset(r)
+    if r.client == backend { return supports(r.client, backend) }
+    let path = itinerary(r.client, backend)
+    if path.len() == 0 { return false }
+    if mem.try_reserve(&mut r.steps, path.len() * host.size_of<State>()).is_err() { return false }
+    for v in &path {
+        if !append_stage(r, v) { reset(r); return false }
+    }
+    true
+}
+
+// Append the output of one stage to the next packet batch. Each split is
+// kept as a packet boundary, including when a later stage drops a packet.
+const MAX_BATCH: usize = link.MAX_PACKET * 2
+const MAX_CUTS: usize = 65536
+
+fn pass_stage(t: &mut State, down: bool, phase: u8, data: &mut [u8], ends: &[usize],
+    out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    var pos: usize = 0
+    for i in 0..ends.len() + 1 {
+        let end = if i < ends.len() { ends[i] } else { data.len() }
+        if end < pos || end > data.len() || end - pos > link.MAX_PACKET { return Err(Fault.Invalid) }
+        if end > pos {
+            if out.len() > 0 && (cuts.len() == 0 || cuts[cuts.len() - 1] < out.len()) { cuts.push(out.len()) }
+            let actual = if phase == CONFIG && t.client < 764 && t.backend < 764 { PLAY } else { phase }
+            edit(t, &mut data[pos..end], down, actual, out, cuts)?
+            if t.respawn {
+                respond(t, &[4, 0])?
+                t.respawn = false
+            }
+            if out.len() > MAX_BATCH || cuts.len() > MAX_CUTS { return Err(Fault.Invalid) }
+        }
+        pos = end
+    }
+    Ok(())
+}
+
+// Each codec may edit its input while it builds the next batch. Keep one
+// private input buffer and always write to the caller's output. Having one
+// destination also avoids specializing every codec for a second data stack.
+fn traverse(r: &mut Route, begin: usize, end: usize, down: bool, phase: u8, packet: &[u8],
+    out: &mut [u8; >..<], cuts: &mut [usize; >..<]) -> Result<(), Fault> {
+    if phase == LOGIN && begin == 0 && end == count_steps(r) && r.client != r.backend {
+        return login_packet(r.client, r.backend, down, packet, out)
+    }
+    if packet.len() == 0 || packet.len() > link.MAX_PACKET || phase > PLAY { return Err(Fault.Invalid) }
+    if begin > end || end > count_steps(r) { return Err(Fault.Invalid) }
+    out.clear()
+    cuts.clear()
+    let count = end - begin
+    var data: [u8; >..<] = []
+    var ends: [usize; >..<] = []
+    if count == 0 { out.extend(packet); return Ok(()) }
+    data.extend(packet)
+    var carried = false
+    var projected: [u64; 4] = [0; 4]
+    var creative_source: u8 = 0
+    for i in 0..count {
+        let slot = if down { end - i - 1 } else { begin + i }
+        if i != 0 {
+            if out.len() == 0 { return Ok(()) }
+            data.clear()
+            data.extend(out)
+            ends.clear()
+            ends.extend(cuts)
+            out.clear()
+            cuts.clear()
+        }
+        var t = read_step(&r.steps, slot)
+        // When an old client supplies a complete carried stack, keep it
+        // inside the route until the last inventory conversion. The final
+        // 26.4 -> 26.4.1 patch only edits game rules and passes clicks
+        // through unchanged, so it must already receive hashes.
+        t.full_carried = carried
+        let rules_only = i + 2 == count && t.backend == 778 && r.backend == 779
+        carried = !down && i + 1 < count && !rules_only && (carried || t.client == 769 && t.backend == 770)
+        t.forward_carried = carried
+        // Track the affected slot numbers through this packet only.
+        // Another stage may project a substitute's name or components
+        // through a format that cannot be rebuilt byte for byte.
+        t.projected_slots = projected
+        // A creative copy must refer to the same issued slot at every
+        // stage, even when two distinct items share an intermediate form.
+        t.creative_source = creative_source
+        let result = pass_stage(&mut t, down, phase, &mut data, &ends, out, cuts)
+        projected = t.projected_slots
+        creative_source = t.creative_source
+        // Keep ownership of any pages acquired before an invalid packet.
+        write_step(&mut r.steps, slot, t)
+        result?
+    }
+    Ok(())
+}
+
+pub fn convert(r: &mut Route, packet: &[u8], down: bool, phase: u8, out: &mut [u8; >..<], cuts: &mut [usize; >..<]) -> Result<(), Fault> {
+    traverse(r, 0, count_steps(r), down, phase, packet, out, cuts)
+}
+
+pub fn single(r: &mut Route, packet: &[u8], down: bool, phase: u8, out: &mut [u8; >..<]) -> Result<(), Fault> {
+    var cuts: [usize; >..<] = []
+    convert(r, packet, down, phase, out, &mut cuts)?
+    if cuts.len() > 0 && cuts[0] != out.len() { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+fn enqueue(dst: &mut link.Link, out: &[u8], cuts: &[usize]) -> Result<(), Fault> {
+    var pos: usize = 0
+    for i in 0..cuts.len() + 1 {
+        let end = if i == cuts.len() { out.len() } else { cuts[i] }
+        if end < pos || end > out.len() { return Err(Fault.Invalid) }
+        if end > pos { link.queue(dst, &out[pos..end])? }
+        pos = end
+    }
+    Ok(())
+}
+
+// A reply originates at the stage that understood the request, in its
+// input protocol. Return through exactly the edges that precede that stage.
+pub fn reply(r: &mut Route, origin: &mut link.Link, down: bool, phase: u8) -> Result<(), Fault> {
+    let count = count_steps(r)
+    for j in 0..count {
+        let i = if down { count - 1 - j } else { j }
+        var t = read_step(&r.steps, i)
+        if t.responses.size == 0 { continue }
+        let (begin, end) = if down { (i + 1, count) } else { (0, i) }
+        var data: [u8; >..] = []
+        copy_pages(&t.responses, &mut data)
+        release_pages(&mut t.responses)
+        write_step(&mut r.steps, i, t)
+        var pos: usize = 0
+        while pos < data.len() {
+            if data.len() - pos < 4 { return Err(Fault.Invalid) }
+            var n: usize = 0
+            for _i in 0..4 { n = (n << 8) | data[pos] as usize; pos += 1 }
+            if n == 0 || n > data.len() - pos { return Err(Fault.Invalid) }
+            if begin == end { link.queue(origin, &data[pos..pos + n])? } else {
+                var out: [u8; >..<] = []
+                var cuts: [usize; >..<] = []
+                traverse(r, begin, end, !down, phase, &data[pos..pos + n], &mut out, &mut cuts)?
+                enqueue(origin, &out, &cuts)?
+            }
+            pos += n
+        }
+    }
+    Ok(())
+}
+
+pub fn queue(r: &mut Route, dst: &mut link.Link, packet: &[u8], down: bool, phase: u8) -> Result<(), Fault> {
+    if r.client == r.backend { return link.queue(dst, packet) }
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    traverse(r, 0, count_steps(r), down, phase, packet, &mut out, &mut cuts)?
+    enqueue(dst, &out, &cuts)
+}

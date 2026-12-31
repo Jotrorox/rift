@@ -1,0 +1,290 @@
+// The first frame holds a complete checkpoint. Later frames contain one
+// accepted record or the new state of exactly one consumer. Each stream
+// chooses whether replies wait for a flush. Compaction is always atomic.
+use bus.locks
+use bytes
+use config
+use encoding.hex
+use math.crc32c
+use os.file
+use os.mmap
+use os.path as paths
+use os.sys
+use raft.disk
+use str
+
+static var FAILED: [bool; REPLICA_LANE] = [false; REPLICA_LANE]
+static var FILE_SIZE: [usize; REPLICA_LANE] = [0; REPLICA_LANE]
+
+fn storage_lane(settings: &Settings, index: usize) -> usize {
+    if index == CHANGES_SLOT { CHANGE_LANE } else { settings.retained[index].lane }
+}
+
+fn lane(index: usize) -> usize { storage_lane(&LIVE, index) }
+fn storage_failed(index: usize) -> bool { lane(index) < REPLICA_LANE && FAILED[lane(index)] }
+fn replicated(index: usize) -> bool { lane(index) == REPLICA_LANE }
+fn routed(index: usize) -> bool { replicated(index) || lane(index) == SHARED_LANE }
+
+fn storage_path(settings: &Settings, target: usize) -> &[u8] {
+    if target == GLOBAL_LANE { return &settings.storage }
+    if target == CHANGE_LANE { return &settings.changes }
+    if target >= REPLICA_LANE { return "" }
+    &settings.retained[target - FILE_LANE].file
+}
+
+fn lane_count(settings: &Settings, target: usize) -> usize {
+    if target == CHANGE_LANE { return 1 }
+    var n: usize = 0
+    for i in 0..settings.retained.len() {
+        if settings.retained[i].lane == target { n += 1 }
+    }
+    n
+}
+
+fn lock_name(base: &[u8], lock: &[u8]) -> bool {
+    lock.len() == base.len() + 5 && str.eq_ignore_case(&lock[0..base.len()], base) &&
+        str.eq_ignore_case(&lock[base.len()..lock.len()], ".lock")
+}
+
+// A file must never replace a different journal's active lock. Check the
+// parent as well as the basename so "./" or a directory symlink cannot
+// conceal the overlap. Distinct filenames need no filesystem lookups.
+fn journal_overlap(a: &[u8], b: &[u8]) -> bool {
+    if a.len() == 0 || b.len() == 0 { return false }
+    let left = paths.basename(a)
+    let right = paths.basename(b)
+    if !str.eq_ignore_case(left, right) && !lock_name(left, right) && !lock_name(right, left) { return false }
+    let parent = paths.dirname(a)
+    let other = paths.dirname(b)
+    if str.eq(parent, other) { return true }
+    var x: [u8; >..] = []
+    var y: [u8; >..] = []
+    if paths.canonicalize(&mut x, parent).is_err() || paths.canonicalize(&mut y, other).is_err() { return false }
+    config.same_path(&x, &y, x.len() > 0 && x[0] != b'/')
+}
+
+fn regular_file(name: &[u8], flags: i32) -> Option<file.File> {
+    match file.lstat(name) {
+        Ok(meta) => if meta.kind != file.Kind.File { return None },
+        Err(e) => if e.code != sys.ENOENT { return None },
+    }
+    let f = match file.open_with(name, flags | sys.O_NONBLOCK, 0x180) { Ok(v) => v, Err(_) => return None }
+    if let Ok(meta) = file.fstat(&f) {
+        if meta.kind == file.Kind.File { return Some(f) }
+    }
+    let _ = file.close(f)
+    None
+}
+
+fn write_segments(f: &mut file.File, target: usize) -> bool {
+    var w = encoder(target)
+    var frame: [u8; >..<] = []
+    var batch: [u8; >..<] = []
+    word(&mut batch, SEGMENTED)
+    while w.code != 0 {
+        next_segment(&mut w, target, &mut frame)
+        batch.extend(&frame)
+        if batch.len() >= CHUNK || w.code == 0 {
+            if file.write(f, &batch).is_err() { return false }
+            batch.clear()
+        }
+    }
+    true
+}
+
+fn write_checkpoint(path: &[u8], target: usize) -> bool {
+    if live_size(target) <= INLINE_LIMIT {
+        var buf: [u8; >..] = []
+        word(&mut buf, 0)
+        checkpoint(target, &mut buf)
+        bytes.set_u32be(&mut buf, 0, (buf.len() - 4) as u32)
+        if file.write_atomic_mode(path, &buf, 0x180).is_err() { return false }
+        FILE_SIZE[target] = buf.len()
+        return true
+    }
+    var nonce: [u8; 16] = [0; 16]
+    sys.random(&mut nonce)
+    var suffix: [u8; 32] = [0; 32]
+    let _ = hex.encode(&nonce, &mut suffix)
+    var tmp: [u8; >..] = []
+    tmp.extend(path)
+    tmp.extend(".tmp-")
+    tmp.extend(&suffix)
+    var f = match file.open_with(&tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let ok = write_segments(&mut f, target) && file.sync(&f).is_ok()
+    let size = file.size(&f).unwrap_or(0)
+    if file.close(f).is_err() || !ok || size == 0 || file.rename(&tmp, path).is_err() {
+        let _ = file.remove(&tmp)
+        return false
+    }
+    FILE_SIZE[target] = size as usize
+    true
+}
+
+fn compact_journal(target: usize) -> bool {
+    let path = storage_path(&LIVE, target)
+    if !write_checkpoint(path, target) { return false }
+    let parent = paths.dirname(path)
+    let name: &[u8] = if parent.len() == 0 { "." } else { parent }
+    disk.sync_directory(name).is_ok()
+}
+
+fn live_size(target: usize) -> usize {
+    var count: usize = 32
+    for at in 0..LIVE.retained.len() + 1 {
+        let i = if at == LIVE.retained.len() { CHANGES_SLOT } else { at }
+        if lane(i) == target {
+            let s = &LOG[i]
+            count += 128 + s.occupied + s.consumers * CONSUMER_SIZE + s.pending * 20
+        }
+    }
+    count
+}
+
+fn persist(index: usize, opcode: u8, owner: &[u8], args: &[u8], response: &[u8] = "") -> bool {
+    let target = lane(index)
+    let changes = target == CHANGE_LANE
+    let path = storage_path(&LIVE, target)
+    if path.len() == 0 { return true }
+    let previous = FILE_SIZE[lane(index)]
+    if previous >= 2 * live_size(target) + 2 * PAYLOAD { return compact_journal(target) }
+    let rule = retention_rule(&LIVE, index)
+    let s = &LOG[index]
+    var frame: [u8; >..] = []
+    word(&mut frame, 0)
+    frame.push(opcode)
+    put_string(&mut frame, &rule.name)
+    if opcode == 10 {
+        put_id(&mut frame, s.first)
+        put_id(&mut frame, s.next - 1)
+        if changes { put_id(&mut frame, CHANGE_REVISION) }
+        encode_record(index, s.next - 1, &mut frame)
+    } else {
+        var r = bytes.reader(args)
+        if read_string(&mut r).is_err() { return false }
+        let name = match read_string(&mut r) { Ok(v) => v, Err(_) => return false }
+        if opcode == 16 {
+            put_string(&mut frame, owner)
+            put_string(&mut frame, name)
+        } else {
+            let at = match consumer(s, owner, name) { Some(i) => i, None => return false }
+            if at.limit > 255 && (opcode == 15 || opcode == 13) {
+                put_string(&mut frame, owner)
+                put_string(&mut frame, name)
+                if opcode == 15 {
+                    frame[4] = ACK_DELTA
+                    put_id(&mut frame, r.read_u64be().unwrap_or(0))
+                } else {
+                    frame[4] = FETCH_DELTA
+                    put_id(&mut frame, at.cursor)
+                    if !write_fetch_delta(response, &mut frame) { return false }
+                }
+            } else { write_consumer(&at, false, false, &mut frame) }
+        }
+    }
+    let crc = crc32c.of(&frame[4..frame.len()])
+    word(&mut frame, crc)
+    bytes.set_u32be(&mut frame, 0, (frame.len() - 4) as u32)
+    // The journal lock excludes other writers. Windows requires full
+    // write access to flush a handle, so seek to the verified end.
+    var f = match regular_file(path, sys.O_WRONLY) { Some(v) => v, None => return false }
+    let ok = file.seek(&mut f, file.Seek.End(0)).ok() == Some(previous as u64) &&
+        file.write(&mut f, &frame).is_ok() && (!rule.sync || file.sync_data(&f).is_ok())
+    if file.close(f).is_err() || !ok { return false }
+    FILE_SIZE[lane(index)] += frame.len()
+    true
+}
+
+fn apply_delta(settings: &Settings, target: usize, frame: &[u8]) -> Result<(), bytes.Error> {
+    let data = &frame[0..frame.len() - 4]
+    if bytes.get_u32be(frame, data.len()) != crc32c.of(data) { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(data)
+    let code = r.read_u8()?
+    let index = match lookup(settings, read_string(&mut r)?) { Some(i) => i, None => return Err(bytes.Error.Tag) }
+    if storage_lane(settings, index) != target { return Err(bytes.Error.Tag) }
+    let rule = retention_rule(settings, index)
+    let s = &mut LOG[index]
+    match code {
+        10 => {
+            let first = r.read_u64be()?
+            if r.read_u64be()? != s.next { return Err(bytes.Error.Tag) }
+            if target == CHANGE_LANE { CHANGE_REVISION = r.read_u64be()? }
+            read_record(index, rule, &mut r, false)?
+            if first != s.first { return Err(bytes.Error.Tag) }
+        }
+        12 | 13 | 15 => read_consumer(index, rule, &mut r, false, false, true)?,
+        ACK_DELTA | FETCH_DELTA => read_window_delta(index, code, &mut r)?,
+        16 => {
+            let owner = read_string(&mut r)?
+            let name = read_string(&mut r)?
+            let at = match consumer(s, owner, name) { Some(i) => i, None => return Err(bytes.Error.Tag) }
+            delete_consumer(s, &at)
+        }
+        _ => return Err(bytes.Error.Tag),
+    }
+    if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
+}
+
+fn replay(settings: &Settings, target: usize, data: &[u8]) -> Result<(), bytes.Error> {
+    if data.len() < 4 { return Err(bytes.Error.Length) }
+    let initial = bytes.get_u32be(data, 0) as usize
+    var at: usize = 4
+    var frame: [u8; >..<] = []
+    if initial == SEGMENTED as usize {
+        var state = START
+        while state.code != 0 {
+            if data.len() - at < 4 { return Err(bytes.Error.Length) }
+            let n = bytes.get_u32be(data, at) as usize
+            at += 4
+            if n > SEGMENT_LIMIT || data.len() - at < n { return Err(bytes.Error.Length) }
+            frame.clear()
+            frame.extend(&data[at..at + n])
+            read_segment(settings, target, &mut state, &frame)?
+            at += n
+        }
+    } else {
+        if initial > MAX_CHECKPOINT || initial > data.len() - 4 { return Err(bytes.Error.Length) }
+        at += initial
+        frame.extend(&data[4..at])
+        decode(settings, target, &frame)?
+    }
+    while at < data.len() {
+        // A crash during append may leave one short final frame. It was
+        // never acknowledged. Acquiring the lock rewrites the valid prefix.
+        if data.len() - at < 4 { break }
+        let n = bytes.get_u32be(data, at) as usize
+        if n < 7 || n > FRAME_LIMIT { return Err(bytes.Error.Length) }
+        at += 4
+        if data.len() - at < n { break }
+        frame.clear()
+        frame.extend(&data[at..at + n])
+        apply_delta(settings, target, &frame)?
+        at += n
+    }
+    Ok(())
+}
+
+fn restore(settings: &Settings, target: usize) -> bool {
+    clear_journals(settings, target)
+    let name = storage_path(settings, target)
+    if name.len() == 0 { return true }
+    if let Err(e) = file.lstat(name) { return e.code == sys.ENOENT }
+    let f = match regular_file(name, sys.O_RDONLY) { Some(v) => v, None => return false }
+    let mapped = mmap.map(&f)
+    let _ = file.close(f)
+    let image = match mapped { Ok(v) => v, Err(_) => return false }
+    let ok = replay(settings, target, mmap.bytes(&image)).is_ok()
+    mmap.unmap(image).is_ok() && ok
+}
+
+fn acquire_storage(guard: &mut locks.Locks, target: usize) -> bool {
+    let path = storage_path(&LIVE, target)
+    if path.len() == 0 { return true }
+    var name: [u8; >..] = []
+    name.extend(path)
+    name.extend(".lock")
+    locks.acquire(guard, &name) && restore(&LIVE, target) && compact_journal(target)
+}

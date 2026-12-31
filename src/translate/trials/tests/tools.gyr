@@ -1,0 +1,70 @@
+use str
+use translate
+use wire
+
+fn check(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8], phase: u8 = translate.PLAY) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, phase, &mut out).unwrap()
+    assert(str.eq(&out, expected))
+}
+
+fn reject(t: &mut translate.State, down: bool, packet: &[u8], phase: u8 = translate.PLAY) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    assert(translate.batch(t, packet, down, phase, &mut out, &mut cuts).is_err())
+}
+
+fn two(t: &mut translate.State, down: bool, packet: &[u8], a: &[u8], b: &[u8], phase: u8 = translate.PLAY) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(t, packet, down, phase, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1)
+    assert(str.eq(&out[0..cuts[0]], a))
+    assert(str.eq(&out[cuts[0]..out.len()], b))
+}
+
+fn entity(id: i32, data: i32 = 0, number: u8 = 42) -> [u8; >..] {
+    var packet: [u8; >..] = [1, number]
+    for _i in 0..16 { packet.push(0) }
+    wire.put_varint(&mut packet, id)
+    for _i in 0..27 { packet.push(0) }
+    wire.put_varint(&mut packet, data)
+    packet.extend(&[0, 0, 0, 0, 0, 0])
+    packet
+}
+
+fn item(out: &mut [u8; >..], id: i32) {
+    out.push(1)
+    wire.put_varint(out, id)
+    out.extend(&[0, 0])
+}
+
+fn section(version: i32, state: i32, block_entity: u8) -> [u8; >..] {
+    var packet: [u8; >..] = [if version >= 768 { 40 } else { 39 }]
+    for _i in 0..8 { packet.push(0) }
+    packet.extend(&[10, 0])
+    wire.put_varint(&mut packet, 7 + wire.varint_len(state as usize) as i32)
+    packet.extend(&[0, 1, 0])
+    wire.put_varint(&mut packet, state)
+    packet.extend(&[0, 0, 3, 0])
+    if block_entity > 0 { packet.extend(&[1, 4, 0, 1, block_entity, 10, 0]) } else { packet.push(0) }
+    packet.extend(&[0, 0, 0, 0, 0, 0])
+    packet
+}
+
+fn varpacket(id: i32, value: i32) -> [u8; >..] {
+    var packet: [u8; >..] = []
+    wire.put_varint(&mut packet, id)
+    wire.put_varint(&mut packet, value)
+    packet
+}
+
+fn three(t: &mut translate.State, down: bool, packet: &[u8], a: &[u8], b: &[u8], c: &[u8]) {
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(t, packet, down, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2)
+    assert(str.eq(&out[0..cuts[0]], a))
+    assert(str.eq(&out[cuts[0]..cuts[1]], b))
+    assert(str.eq(&out[cuts[1]..out.len()], c))
+}

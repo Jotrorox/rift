@@ -1,0 +1,20 @@
+// Darwin fcntl.h.
+pub const NOFOLLOW: i32 = 0x0100
+
+use hal.host.{Errno, Fd}
+use os.sys
+
+// Darwin sockaddr_un has a one-byte length and 104 bytes for sun_path.
+pub fn local_fd(sa: &mut [u8; 110], length: usize) -> Result<Fd, Errno> {
+    if length > 106 { return Err(Errno { code: sys.EINVAL }) }
+    sa[0] = length as u8
+    sa[1] = 1
+    let socket = sys_socket(1, 1, 0)?
+    let one: i32 = 1
+    if sys_fcntl(&socket, 2, 1).is_err() || sys_setsockopt(&socket, 0xffff, 0x1022, &one, 4).is_err() ||
+        sys.set_nonblocking(&socket).is_err() {
+        let _ = sys.close(socket)
+        return Err(Errno { code: sys.EINVAL })
+    }
+    Ok(socket)
+}

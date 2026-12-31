@@ -1,0 +1,231 @@
+// Named-root NBT of the six releases' vanilla synchronized registries.
+// Repeated registries share data. The packet body is followed by a private
+// copy of these bytes so received and default entries share one cursor.
+const WILD_NBT: [u8] = comptime io.read_bytes("data/translation/wild.nbt")
+const WILD_PATTERNS: usize = 0
+const WILD_MATERIALS: usize = 1
+const WILD_CHAT: usize = 2
+const WILD_DIMENSIONS: usize = 3
+const WILD_DAMAGE: usize = 4
+const WILD_BIOMES: usize = 5
+
+// Rows identify the six registries sent by each release. An absent
+// registry is represented by zero. Offsets exclude the tag and its name.
+static WILD_SYNC: [usize; 36] = [
+    0, 0, 0, 1, 0, 2,
+    0, 0, 3, 4, 0, 5,
+    0, 0, 6, 4, 0, 5,
+    0, 0, 7, 8, 0, 9,
+    10, 11, 7, 8, 12, 13,
+    14, 15, 7, 8, 16, 17,
+]
+static WILD_RANGES: [usize; 36] = [
+    0, 0, 24, 1464, 1485, 23582, 23598, 25345, 25366, 27302, 27323, 50397,
+    50413, 52154, 52170, 53911, 53932, 55868, 55889, 80151, 80170, 80215,
+    80235, 80281, 80299, 86134, 86155, 109166, 109185, 112294, 112314, 114591,
+    114609, 120726, 120747, 144576,
+]
+struct WildRow { name: Field, id: i32, element: Field }
+
+fn wild_registry_name(index: usize) -> &[u8] {
+    match index {
+        WILD_PATTERNS => "minecraft:trim_pattern",
+        WILD_MATERIALS => "minecraft:trim_material",
+        WILD_CHAT => "minecraft:chat_type",
+        WILD_DIMENSIONS => "minecraft:dimension_type",
+        WILD_DAMAGE => "minecraft:damage_type",
+        _ => "minecraft:worldgen/biome",
+    }
+}
+
+fn wild_default(version: i32, index: usize, base: usize) -> Field {
+    let n = 2 * WILD_SYNC[(version - 758) as usize * 6 + index]
+    Field { kind: if n == 0 { 0 } else { 10 }, start: 0, value: base + WILD_RANGES[n], stop: base + WILD_RANGES[n + 1] }
+}
+
+// The largest vanilla registry in these reports has 64 biomes. Index
+// only these trusted defaults. Stream the backend's potentially much
+// larger registry one row at a time without retaining a second copy.
+type WildDefaults = [WildRow; ..64]
+
+fn wild_row_list(r: &mut Reader, body: Field) -> (Field, usize) {
+    var contents: Fields = []
+    children(r, body, &mut contents)
+    let list = field(r, &contents, "value")
+    (list, list_length(r, list))
+}
+
+fn wild_next_row(r: &mut Reader) -> WildRow {
+    var row: Fields = []
+    fields(r, &mut row)
+    let name = field(r, &row, "name")
+    let element = field(r, &row, "element")
+    let number = field(r, &row, "id")
+    let id = field_bits(r, number) as i32
+    if name.kind != 8 || field_text(r, name).len() == 0 || element.kind != 10 || number.kind != 3 || id < 0 || id >= 2147418112 {
+        r.bad = true
+    }
+    WildRow { name: name, id: id, element: element }
+}
+
+fn wild_rows(r: &mut Reader, body: Field, out: &mut WildDefaults) {
+    if body.kind == 0 { return }
+    let (list, n) = wild_row_list(r, body)
+    if n > 64 { r.bad = true; return }
+    for _i in 0..n {
+        let row = wild_next_row(r)
+        if r.bad { return }
+        out.push(row)
+    }
+    if r.at != list.stop { r.bad = true }
+}
+
+fn wild_row_index(r: &Reader, rows: &[WildRow], key: &[u8]) -> usize {
+    let name = wild_key(key)
+    for i in 0..rows.len() {
+        if wild_equal(wild_key(field_text(r, rows[i].name)), name) { return i }
+    }
+    rows.len()
+}
+
+fn wild_same(r: &mut Reader, a: Field, b: Field) -> bool {
+    if a.stop - a.value != b.stop - b.value { return false }
+    if wild_equal(&r.bytes[a.value..a.stop], &r.bytes[b.value..b.stop]) { return true }
+    // Compound fields are unordered. Servers which serialize a cache
+    // through a different map still qualify for the vanilla replacement.
+    var first: Fields = []
+    var second: Fields = []
+    children(r, a, &mut first)
+    children(r, b, &mut second)
+    if first.len() != second.len() { return false }
+    for i in 0..first.len() {
+        let f = first[i]
+        let g = field(r, &second, field_key(r, f))
+        if f.kind != g.kind || !wild_equal(&r.bytes[f.value..f.stop], &r.bytes[g.value..g.stop]) { return false }
+    }
+    true
+}
+
+fn wild_omit_template(r: &mut Reader, index: usize, value: Field) -> bool {
+    if r.target != 762 || index != WILD_PATTERNS { return false }
+    var pattern: Fields = []
+    children(r, value, &mut pattern)
+    let item = wild_key(field_text(r, field(r, &pattern, "template_item")))
+    wild_equal(item, "host_armor_trim_smithing_template") || wild_equal(item, "raiser_armor_trim_smithing_template") ||
+        wild_equal(item, "shaper_armor_trim_smithing_template") || wild_equal(item, "silence_armor_trim_smithing_template") ||
+        wild_equal(item, "wayfinder_armor_trim_smithing_template")
+}
+
+fn wild_header(out: &mut [u8; >..], name: &[u8], id: i32) {
+    name_field(out, "name", name)
+    tag_name(out, 3, "id")
+    put_bits(out, id as u32)
+    tag_name(out, 10, "element")
+}
+
+fn wild_write_registry(t: &mut State, r: &mut Reader, index: usize, sent: Field, before: Field, after: Field) {
+    // Preserve the server's IDs, including noncontiguous IDs and custom
+    // entries. Normally missing vanilla entries follow its highest ID.
+    let key = wild_registry_name(index)
+    tag_name(r.out, 10, key)
+    if sent.kind == 0 {
+        r.out.extend(&r.bytes[after.value..after.stop])
+        return
+    }
+    var old: WildDefaults = []
+    var target: WildDefaults = []
+    wild_rows(r, before, &mut old)
+    wild_rows(r, after, &mut target)
+    let (list, n) = wild_row_list(r, sent)
+    if r.bad { return }
+    name_field(r.out, "type", key)
+    tag_name(r.out, 9, "value")
+    let size = r.out.len()
+    r.out.push(10)
+    put_bits(r.out, 0)
+    var kept: usize = 0
+    var next: i32 = 0
+    var present: [bool; 64] = [false; 64]
+    // 1.19.4 can omit the five newer templates but keep the IDs of all
+    // surviving trims. Put missing patterns back into those holes before
+    // the 1.20.5 codec turns list positions into IDs. Bound the scratch
+    // space by the number of rows, independent of the largest received ID.
+    var occupied: [bool; >..] = []
+    if index == WILD_PATTERNS && r.source == 762 && r.target == 763 {
+        for _i in 0..n + target.len() { occupied.push(false) }
+    }
+    for _i in 0..n {
+        let row = wild_next_row(r)
+        if r.bad { return }
+        if wild_omit_template(r, index, row.element) { continue }
+        let name = field_text(r, row.name)
+        let previous = wild_row_index(r, &old, name)
+        let to = wild_row_index(r, &target, name)
+        if to < target.len() {
+            present[to] = true
+            wild_record(t, index, target[to].id as usize, row.id)
+        }
+        wild_header(r.out, name, row.id)
+        let start = r.out.len()
+        if previous < old.len() && to < target.len() && wild_same(r, row.element, old[previous].element) {
+            let f = target[to].element
+            r.out.extend(&r.bytes[f.value..f.stop])
+        } else { wild_element(r, index, row.element) }
+        if r.bad { return }
+        if index == WILD_DIMENSIONS && (r.source == 758 || r.target == 758) {
+            let raw = if r.source == 758 { &r.bytes[row.element.value..row.element.stop] } else { &r.out[start..r.out.len()] }
+            if !wild_save(t, name, raw) {
+                r.bad = true
+                return
+            }
+        }
+        r.out.push(0)
+        kept += 1
+        if occupied.len() > 0 {
+            if (row.id as usize) < occupied.len() { occupied[row.id as usize] = true }
+        } else if next <= row.id { next = row.id + 1 }
+    }
+    if r.at != list.stop { r.bad = true; return }
+    for i in 0..target.len() {
+        if present[i] { continue }
+        let row = target[i]
+        while (next as usize) < occupied.len() && occupied[next as usize] { next += 1 }
+        wild_record(t, index, row.id as usize, next)
+        wild_header(r.out, field_text(r, row.name), next)
+        r.out.extend(&r.bytes[row.element.value..row.element.stop])
+        r.out.push(0)
+        next += 1
+        kept += 1
+    }
+    if kept == 0 { r.out[size] = 0 }
+    for i in 0..4 { r.out[size + 1 + i] = (kept >> ((3 - i) * 8)) as u8 }
+    r.out.push(0)
+}
+
+fn wild_registries(t: &mut State, r: &mut Reader) {
+    t.saved.clear()
+    let start = r.at
+    var top: Fields = []
+    named_compound(r, &mut top)
+    if r.bad { return }
+    let stop = r.at
+    flush_to(r, start)
+    let body = r.end
+    r.end = r.bytes.len()
+    wild_cache_chat(t, r, &top, body)
+    if r.bad { return }
+    r.out.extend(&[10, 0, 0])
+    if r.source == 762 && r.target == 761 { wild_damage_types(t, r, field(r, &top, "minecraft:damage_type")) }
+    for i in 0..6 {
+        let before = wild_default(r.source, i, body)
+        let after = wild_default(r.target, i, body)
+        if after.kind == 0 { continue }
+        let sent = field(r, &top, wild_registry_name(i))
+        wild_write_registry(t, r, i, sent, before, after)
+        if r.bad { return }
+    }
+    r.out.push(0)
+    r.end = body
+    r.at = stop
+    r.mark = stop
+}

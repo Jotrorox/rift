@@ -1,0 +1,190 @@
+// Retain each host's latest durable registrations independently of current
+// membership. A survivor can restore the other hosts as they return. The
+// Raft entry carries the authenticated peer name, not a local route index.
+use bus
+use bytes
+use control
+use hal.timer
+use managed
+use os.clock
+use os.sys
+
+const REGISTRY: u8 = 8
+const HOST_IMAGES: usize = SLOTS * 2
+
+struct HostImage { owner: [u8; ..64], data: [u8; ..managed.REGISTRY_MAX] }
+const EMPTY_HOST: HostImage = HostImage { owner: [], data: [] }
+static var HOST_STATE: [HostImage; HOST_IMAGES] = [EMPTY_HOST; HOST_IMAGES]
+static var REGISTRY_COUNT: usize = 0
+static var OWN_APPLIED: u64 = 0
+static var NEXT_OFFER: u64 = 0
+pub static var REGISTRY_EPOCH: u64 = 1
+
+fn host_image(owner: &[u8]) -> usize {
+    for i in 0..REGISTRY_COUNT { if equal_bytes(&HOST_STATE[i].owner, owner) { return i } }
+    REGISTRY_COUNT
+}
+
+pub fn local_registry() -> &[u8] {
+    let i = host_image(&LIVE.name)
+    if i == REGISTRY_COUNT { return &HOST_STATE[0].data[0..0] }
+    &HOST_STATE[i].data
+}
+
+// A committed stop, replacement or removal can arrive even if the owner
+// vanished before its final service reply. Check the actual owner image.
+pub fn registered_login(peer: usize, i: usize) -> bool {
+    let host = host_image(&LIVE.members[peer].name)
+    host < REGISTRY_COUNT && managed.registered_login(i, &HOST_STATE[host].data)
+}
+
+// An ingress or standby can restart while the owner is offline. Recover
+// the last known instance names for fenced restore and move operations.
+pub fn recover_instance_names() {
+    for i in 0..REGISTRY_COUNT {
+        let host = &HOST_STATE[i]
+        if !equal_bytes(&host.owner, &LIVE.name) { managed.observe_registry(&host.owner, &host.data) }
+    }
+}
+
+fn host_version(owner: &[u8]) -> u64 {
+    let i = host_image(owner)
+    if i == REGISTRY_COUNT { return 0 }
+    bytes.get_u64be(&HOST_STATE[i].data, 0)
+}
+
+fn store_registry(owner: &[u8], data: &[u8]) -> bool {
+    if !bus.valid_name(owner) || data.len() > managed.REGISTRY_MAX || managed.inspect_registry(data).is_err() { return false }
+    let i = host_image(owner)
+    let version = bytes.get_u64be(data, 0)
+    if i == REGISTRY_COUNT {
+        if i == HOST_IMAGES { return false }
+        HOST_STATE[i].owner.clear()
+        HOST_STATE[i].owner.extend(owner)
+        REGISTRY_COUNT += 1
+    } else if version <= bytes.get_u64be(&HOST_STATE[i].data, 0) { return true }
+    HOST_STATE[i].data.clear()
+    HOST_STATE[i].data.extend(data)
+    REGISTRY_EPOCH += 1
+    if equal_bytes(owner, &LIVE.name) { OWN_APPLIED = version }
+    true
+}
+
+fn seed_registry() -> bool {
+    var image: [u8; >..] = []
+    managed.write_registry(&mut image, true)
+    if image.len() == 11 && image[8] == 0 { return true }
+    store_registry(&LIVE.name, &image)
+}
+
+fn registry_source(origin: usize, data: &[u8]) -> bool {
+    let owner = label(origin)
+    let start = 2 + owner.len()
+    owner.len() != 0 && data.len() >= start + 11 && data.len() <= start + managed.REGISTRY_MAX &&
+        bytes.get_u16be(data, 0) as usize == owner.len() && equal_bytes(&data[2..start], owner)
+}
+
+fn apply_registry(r: &mut bytes.Reader) -> Result<Outcome, bytes.Error> {
+    let owner = bus.read_string(r)?
+    let data = r.read_bytes(r.remaining())?
+    if store_registry(owner, data) { Ok(APPLIED_WRITE) } else { Ok(REFUSED_WRITE) }
+}
+
+fn registry_tick() {
+    let revision = managed.registry_version()
+    if revision <= OWN_APPLIED || is_witness() || !recent_quorum() { return }
+    let now = clock.monotonic_us()
+    if now < NEXT_OFFER { return }
+    // A replacement snapshot or election can lose a queued offer. The
+    // per-host revision makes retries safe even if a receipt aged out.
+    NEXT_OFFER = now + 100000
+    var image: [u8; >..] = []
+    image.push(REGISTRY)
+    bus.put_string(&mut image, &LIVE.name)
+    managed.write_registry(&mut image, false)
+    var token: [u8; 16] = [0; 16]
+    sys.random(&mut token)
+    let _ = offer_shared(&token, &image)
+}
+
+fn registry_image(out: &mut [u8; >..]) {
+    put_port(out, REGISTRY_COUNT as u16)
+    for i in 0..REGISTRY_COUNT {
+        let host = &HOST_STATE[i]
+        bus.put_string(out, &host.owner)
+        put_number(out, host.data.len() as u64)
+        out.extend(&host.data)
+    }
+}
+
+fn restore_registry(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    REGISTRY_EPOCH += 1
+    REGISTRY_COUNT = 0
+    OWN_APPLIED = 0
+    let count = r.read_u16be()? as usize
+    if count > HOST_IMAGES { return Err(bytes.Error.Length) }
+    for _ in 0..count {
+        let owner = bus.read_string(r)?
+        let n = r.read_u64be()?
+        if n > managed.REGISTRY_MAX as u64 || !bus.valid_name(owner) || host_image(owner) != REGISTRY_COUNT { return Err(bytes.Error.Tag) }
+        let data = r.read_bytes(n as usize)?
+        // A one-host, unplaced pool may also be recovered under a new
+        // seed name. Explicitly placed hosts always retain their keys.
+        let rename = portable && count == 1 && LIVE.members.len() == 0 && managed.inspect_registry(data)?
+        if !store_registry(if rename { &LIVE.name } else { owner }, data) { return Err(bytes.Error.Tag) }
+    }
+    Ok(())
+}
+
+// The export barrier must cover commands accepted just before backup,
+// including ones issued on other hosts whose next offer is still queued.
+// Offline hosts retain their last majority-committed image.
+static var REGISTRY_POLL: [u8; 16] = [0; 16]
+static var WAITING_HOST: [bool; bus.PEERS] = [false; bus.PEERS]
+static var REQUIRED_HOST: [u64; bus.PEERS] = [0; bus.PEERS]
+
+fn poll_registry(peer: usize, key: &[u8]) -> bool {
+    if key.len() != 16 || !allocated(LIVE.members[peer].id) { return false }
+    // Transport opens before the managed controller recovers its store.
+    // Let the exporter retry instead of acknowledging a transient zero.
+    if !control.READY { return true }
+    var reply: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut reply, 0, managed.registry_version())
+    bus.send_action(peer, "registry.ack", key, &reply)
+}
+
+fn ack_registry(peer: usize, key: &[u8], data: &[u8]) -> bool {
+    if !EXPORTING || data.len() != 8 || !WAITING_HOST[peer] || !equal_bytes(key, &REGISTRY_POLL) { return false }
+    REQUIRED_HOST[peer] = bytes.get_u64be(data, 0)
+    WAITING_HOST[peer] = false
+    true
+}
+
+async fn registry_barrier() -> bool {
+    if !control.READY || !recent_quorum() { return false }
+    let local = managed.registry_version()
+    let until = clock.monotonic_us() + 8000000
+    sys.random(&mut REGISTRY_POLL)
+    for i in 0..LIVE.members.len() {
+        let id = LIVE.members[i].id
+        WAITING_HOST[i] = allocated(id) && !witness(id) && LINKS[i].inbound && LINKS[i].outbound
+        REQUIRED_HOST[i] = 0
+    }
+    var retry: u64 = 0
+    while !control.DRAINING && clock.monotonic_us() < until {
+        let now = clock.monotonic_us()
+        var complete = local <= OWN_APPLIED
+        for i in 0..LIVE.members.len() {
+            if WAITING_HOST[i] {
+                complete = false
+                if now >= retry { let _ = bus.send_action(i, "registry.poll", &REGISTRY_POLL, "") }
+            } else if REQUIRED_HOST[i] != 0 && host_version(&LIVE.members[i].name) < REQUIRED_HOST[i] {
+                complete = false
+            }
+        }
+        if complete { return true }
+        if now >= retry { retry = now + 250000 }
+        await timer.after(5.ms())
+    }
+    false
+}

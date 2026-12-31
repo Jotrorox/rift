@@ -1,0 +1,79 @@
+// 1.14 sends 256 column biomes inside the section buffer. 1.15 sends
+// 1024 four-block cells between the heightmaps and that buffer.
+use str
+
+fn honey_chunk(r: &mut Reader) {
+    skip(r, 8)
+    let full = flag(r)
+    let mask = vint(r)
+    nbt(r, true)
+    let up = r.source < 573
+    let header = r.at
+    if full && !up { skip(r, 4096) }
+    let size = count(r)
+    let data = r.at
+    let tail: usize = if full && up { 1024 } else { 0 }
+    if r.bad || mask < 0 || mask > 65535 || size < tail {
+        r.bad = true
+        return
+    }
+    let end = r.end
+    r.end = data + size - tail
+    flush_to(r, header)
+    if full && up {
+        // Each cell samples its central column, repeated at every height.
+        var layer: [u8; ..64] = []
+        for i in 0..16 {
+            let column = ((i / 4) * 4 + 2) * 16 + (i % 4) * 4 + 2
+            let pos = r.end + 4 * column
+            layer.extend(&r.bytes[pos..pos + 4])
+        }
+        for _i in 0..64 { r.out.extend(&layer) }
+    }
+    r.mark = data
+    let prefix = reserve(r, data)
+    for i in 0..16 {
+        if mask & (1 << i) == 0 { continue }
+        if int16(r) > 4096 { r.bad = true }
+        flat_section(r)
+        if r.bad { return }
+    }
+    if !done(r) {
+        r.bad = true
+        return
+    }
+    flush_to(r, r.at)
+    if full && !up {
+        // Sample the cell at sea level for every output column.
+        for i in 0..256 {
+            let cell = 256 + (i / 64) * 4 + (i % 16) / 4
+            let pos = header + 4 * cell
+            r.out.extend(&r.bytes[pos..pos + 4])
+        }
+    }
+    finish_size(r, prefix)
+    r.end = end
+    r.at = data + size
+    r.mark = r.at
+    let start = r.at
+    let n = count(r)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    for _i in 0..n {
+        let p = r.at
+        if up { nbt(r, true) } else {
+            if byte(r) != 10 { r.bad = true }
+            let _ = nbt_string(r)
+            var list: Fields = []
+            fields(r, &mut list)
+            let id = field_text(r, field(r, &list, "id"))
+            if str.eq(id, "minecraft:beehive") || str.eq(id, "beehive") {
+                replace(r, p, &[])
+                continue
+            }
+        }
+        if r.bad { return }
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+}

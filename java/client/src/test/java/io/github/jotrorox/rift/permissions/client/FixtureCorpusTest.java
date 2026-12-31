@@ -1,5 +1,8 @@
 package io.github.jotrorox.rift.permissions.client;
 
+import io.github.jotrorox.rift.messaging.Json;
+import io.github.jotrorox.rift.permissions.Resolver;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,10 +13,10 @@ import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.MetaView;
 import io.github.jotrorox.rift.permissions.Tristate;
 import io.github.jotrorox.rift.permissions.Uuids;
-import io.github.jotrorox.rift.permissions.client.Json.Arr;
-import io.github.jotrorox.rift.permissions.client.Json.Num;
-import io.github.jotrorox.rift.permissions.client.Json.Obj;
-import io.github.jotrorox.rift.permissions.client.Json.Str;
+import io.github.jotrorox.rift.messaging.Json.Arr;
+import io.github.jotrorox.rift.messaging.Json.Num;
+import io.github.jotrorox.rift.messaging.Json.Obj;
+import io.github.jotrorox.rift.messaging.Json.Str;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -55,6 +58,8 @@ class FixtureCorpusTest {
             Map.entry("apply_request", j -> Codec.toJson(Codec.readApplyRequest(j))),
             Map.entry("register_request", j -> Codec.toRegisterJson(Codec.readRegisterRequest(j))),
             Map.entry("command_request", j -> Codec.toJson(Codec.readCommandRequest(j))),
+            Map.entry("command_args_request", j -> Codec.toJson(Codec.readCommandArgsRequest(j))),
+            Map.entry("command_args_reply", j -> Codec.toJson(Codec.readCommandReply(j))),
             Map.entry("command_reply", j -> Codec.toJson(Codec.readCommandReply(j))),
             Map.entry("context_report", j -> Codec.toJson(Codec.readContextReport(j))),
             Map.entry("resync_request", j -> Codec.toJson(Codec.readResyncRequest(j))),

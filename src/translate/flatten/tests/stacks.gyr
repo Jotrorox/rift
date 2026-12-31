@@ -1,0 +1,79 @@
+use translate
+use str
+
+fn slot_pair(old: &[u8], new: &[u8]) -> bool {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    a.extend(&[22, 1, 0, 3])
+    a.extend(old)
+    b.extend(&[23, 1, 0, 3])
+    b.extend(new)
+    bridge(&mut up, true, &a, &b) && bridge(&mut down, true, &b, &a)
+}
+
+#[test]
+fn legacy_stacks_data_values_and_tags() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    assert(slot_pair(&[255, 255], &[255, 255]))
+    assert(slot_pair(&[0, 1, 12, 0, 1, 0], &[0, 2, 12, 0]))
+    assert(slot_pair(&[0, 35, 3, 0, 14, 0], &[0, 96, 3, 0]))
+    assert(slot_pair(&[1, 20, 1, 1, 4, 0], b"\x01\xe8\x01\x0a\0\0\x03\0\x06Damage\0\0\x01\x04\0"))
+    assert(slot_pair(&[1, 102, 1, 0, 42, 0], b"\x02\x60\x01\x0a\0\0\x03\0\x03map\0\0\0\x2a\0"))
+    assert(slot_pair(b"\x01\x7f\x02\0\0\x0a\0\0\x0a\0\x09EntityTag\x08\0\x02id\0\x10minecraft:zombie\0\0", &[2, 169, 2, 0]))
+    assert(slot_pair(b"\0\x01\x01\0\0\x0a\0\0\x0a\0\x07display\x08\0\x04Name\0\x05Blade\0\0",
+        b"\0\x01\x01\x0a\0\0\x0a\0\x07display\x08\0\x04Name\0\x10{\"text\":\"Blade\"}\0\0"))
+    assert(slot_pair(b"\0\x01\x01\0\0\x0a\0\0\x09\0\x04ench\x0a\0\0\0\x01\x02\0\x02id\0\x10\x02\0\x03lvl\0\x03\0\0",
+        b"\0\x01\x01\x0a\0\0\x09\0\x0cEnchantments\x0a\0\0\0\x01\x08\0\x02id\0\x13minecraft:sharpness\x02\0\x03lvl\0\x03\0\0"))
+    assert(bridge(&mut up, false, &[36, 0, 1, 0, 96, 3, 0], &[27, 0, 1, 0, 35, 3, 0, 14, 0]))
+    assert(bridge(&mut down, false, &[27, 0, 1, 0, 35, 3, 0, 14, 0], &[36, 0, 1, 0, 96, 3, 0]))
+    assert(bridge(&mut up, true, &[20, 1, 0, 2, 255, 255, 0, 35, 3, 0, 14, 0], &[21, 1, 0, 2, 255, 255, 0, 96, 3, 0]))
+    invalid(&mut up, true, &[20, 1, 0, 1, 0, 35, 3, 0, 14, 10, 0])
+    invalid(&mut down, true, &[23, 1, 0, 3, 0, 96, 3, 8, 0, 0, 0, 0])
+}
+
+#[test]
+fn legacy_nested_stacks_and_banner_colors() {
+    let banner = b"\x01\xa9\x01\0\x0f\x0a\0\0\x0a\0\x0eBlockEntityTag\x03\0\x04Base\0\0\0\x0f\x09\0\x08Patterns\x0a\0\0\0\x01\x03\0\x05Color\0\0\0\x04\0\0\0"
+    let white = b"\x02\xda\x01\x0a\0\0\x0a\0\x0eBlockEntityTag\x03\0\x04Base\0\0\0\0\x09\0\x08Patterns\x0a\0\0\0\x01\x03\0\x05Color\0\0\0\x0b\0\0\0"
+    assert(slot_pair(banner, white))
+    let container = b"\0\x01\x01\0\0\x0a\0\0\x0a\0\x0eBlockEntityTag\x09\0\x05Items\x0a\0\0\0\x01\x08\0\x02id\0\x0eminecraft:wool\x02\0\x06Damage\0\x0e\x01\0\x04Slot\x04\0\0\0"
+    let modern = b"\0\x01\x01\x0a\0\0\x0a\0\x0eBlockEntityTag\x09\0\x05Items\x0a\0\0\0\x01\x08\0\x02id\0\x12minecraft:red_wool\x01\0\x04Slot\x04\0\0\0"
+    assert(slot_pair(container, modern))
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let blocks = b"\x16\x01\0\x03\0\x01\x01\0\0\x0a\0\0\x09\0\x0aCanPlaceOn\x08\0\0\0\x01\0\x0eminecraft:wool\0"
+    var all: [u8; >..] = []
+    translate.rewrite(&mut up, blocks, true, translate.PLAY, &mut all).unwrap()
+    assert(str.contains(&all, b"CanPlaceOn\x08\0\0\0\x10"))
+    assert(str.contains(&all, "minecraft:red_wool") && str.contains(&all, "minecraft:blue_wool"))
+    assert(bridge(&mut down, true, &all, blocks))
+}
+
+#[test]
+fn village_lore_components() {
+    var up = translate.new(477, 404)
+    var down = translate.new(404, 477)
+    let legacy = b"\x17\x01\0\x03\x01\x01\x01\x0a\0\0\x0a\0\x07display\x09\0\x04Lore\x08\0\0\0\x01\0\x02Hi\0\0"
+    let modern = b"\x16\x01\0\x03\x01\x01\x01\x0a\0\0\x0a\0\x07display\x09\0\x04Lore\x08\0\0\0\x01\0\x0d{\"text\":\"Hi\"}\0\0"
+    assert(bridge(&mut up, true, legacy, modern))
+    assert(bridge(&mut down, true, modern, legacy))
+}
+
+#[test]
+fn legacy_objectives_and_teams() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    let old = b"\x42\x03obj\x02\x04Test\x06hearts"
+    let new = b"\x45\x03obj\x02\x0f{\"text\":\"Test\"}\x01"
+    assert(bridge(&mut up, true, old, new))
+    assert(bridge(&mut down, true, new, old))
+    let legacy = b"\x44\x04team\x00\x02Hi\x02Hi\x04Test\x03\x06always\x05never\xff\x01\x05Steve"
+    let modern = b"\x47\x04team\x00\x0d{\"text\":\"Hi\"}\x03\x06always\x05never\x15\x0d{\"text\":\"Hi\"}\x0f{\"text\":\"Test\"}\x01\x05Steve"
+    assert(bridge(&mut up, true, legacy, modern))
+    assert(bridge(&mut down, true, modern, legacy))
+    assert(bridge(&mut down, true, b"\x45\x01x\0\x1c{\"text\":\"red\",\"color\":\"red\"}\0", b"\x42\x01x\0\x06\xc2\xa7cred\x07integer"))
+    assert(bridge(&mut down, true, b"\x47\x01x\x04\x00", b"\x44\x01x\x04\x00"))
+}

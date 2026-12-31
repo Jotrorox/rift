@@ -1,0 +1,42 @@
+// Service state is transient. A new link sends a full report for each local
+// export, including empty reports that invalidate an old run on the peer.
+// Thereafter send only changed versions and retain dirty state on overload.
+use bus
+use bytes
+use config
+use control
+use encoding.json
+use managed
+
+fn send_reports(peer: usize, sent: &mut Sent) {
+    var batch: usize = 0
+    for i in &EXPORTED {
+        if service_role(i) != EXPORT { continue }
+        let version = control.REPORT_VERSIONS[i] + 1
+        if sent.reports[i] == version { continue }
+        var body: [u8; >..] = []
+        control.report_body(i, true, false, &mut body)
+        var target: [u8; ..40] = []
+        target.extend(&config.BACKENDS[i].name)
+        var serial: [u8; 8] = [0; 8]
+        bytes.set_u64be(&mut serial, 0, managed.instance_id(i))
+        target.extend(&serial)
+        if !bus.send_action(peer, "server.state", &target, &body) { return }
+        sent.reports[i] = version
+        batch += 1
+        if batch == 8 { return }
+    }
+}
+
+fn accept_report(peer: usize, key: &[u8], body: &[u8]) -> bool {
+    // Each peer may have a different set of delegated services. Discard
+    // unrelated exports, including stale updates from a former owner.
+    if key.len() <= 8 { return false }
+    let end = key.len() - 8
+    let i = match config.backend_slot(&key[0..end]) { Some(j) => j, None => return true }
+    if !managed.on_peer(i, peer) || !managed.observe_instance(i, bytes.get_u64be(key, end)) { return true }
+    if body.len() > 24576 { return false }
+    var tape: [json.Node; 160] = [json.NODE; 160]
+    let req = match json.parse(body, &mut tape) { Ok(v) => v, Err(_) => return false }
+    req.get("server").eq(managed.instance_name(i)) && control.update_report(i, req, true)
+}

@@ -1,0 +1,369 @@
+// Typed requests use the same staged bank, resolver and publication path
+// as commands. The principal is supplied by the transport. Every operation
+// in a batch is authorized against the committed bank, never earlier edits.
+use auth
+use cluster
+use encoding.json
+use fmt
+use history
+use players
+use str
+
+struct Writer { actor: &[u8], server: &[u8], trusted: bool }
+
+fn may(w: &Writer, prefix: &[u8], verb: &[u8]) -> bool {
+    if w.actor.len() == 0 { return true }
+    var key: [u8; ..96] = []
+    key.extend("rift.perms.")
+    key.extend(prefix)
+    key.extend(verb)
+    has(w.actor, &key, w.server)
+}
+
+// Resolve a visible login on this proxy or its authenticated peer. Pin the
+// UUID in the staged bank. Replication strips these ephemeral name aliases.
+fn valid_target(s: &mut State, target: &[u8]) -> bool {
+    let by_id = uuid(target).is_some()
+    if !by_id && !valid_username(target) { return false }
+    if players.find(target).is_some() { return true }
+    if !s.replicated {
+        // Older standalone stores omitted identities without grants.
+        // Resolve either spelling, but never let a stale directory name
+        // displace its newer owner in the directory or permission store.
+        let existing = user(s, target)
+        if existing != NO {
+            let u = &s.users[existing - GROUPS]
+            if u.name.len() != 0 && u.uuid.len() != 0 { return true }
+        }
+        let index = match history.lookup(target) { Some(i) => i, None => return true }
+        let record = history.record_at(index)
+        if by_id && history.lookup(&record.name) != Some(index) { return true }
+        let id = uuid(&auth.dashed(&record.uuid)).unwrap()
+        let owner = user(s, &id)
+        let alias = user(s, &record.name)
+        if alias != NO && s.users[alias - GROUPS].uuid.len() != 0 { return by_id }
+        if owner != NO && s.users[owner - GROUPS].name.len() != 0 { return false }
+        if !bind_identity(s, &record.name, id, owner, alias) { return false }
+        s.rebound = true
+        return true
+    }
+    if by_id { return true }
+    let row = match cluster.find_remote(target) { Some(p) => p, None => return false }
+    if !cluster.serving_peer(row.peer) { return false }
+    let id = uuid(&auth.dashed(&row.uuid)).unwrap()
+    bind_identity(s, &row.name, id, user(s, &id), user(s, &row.name))
+}
+
+fn subject_owner(s: &mut State, subject: json.Value, create: bool) -> Result<usize, Issue> {
+    if !json_fields(subject, "user group") || json.len(subject) != 1 { return Err(Issue.Syntax) }
+    if json.has(subject, "user") {
+        let target = subject.get("user").as_str().unwrap_or("")
+        if !valid_target(s, target) { return Err(Issue.Syntax) }
+        let owner = if create { ensure_user(s, target) } else { user(s, target) }
+        if create && owner == NO { return Err(Issue.Limit) }
+        return Ok(owner)
+    }
+    let name = subject.get("group").as_str().unwrap_or("")
+    if !valid_name(name) { return Err(Issue.Syntax) }
+    let owner = group(s, name)
+    if owner == NO { return Err(Issue.Missing) }
+    Ok(owner)
+}
+
+fn node_verb(kind: u8, remove: bool, temp: bool) -> &flash [u8] {
+    if remove {
+        if kind == PERM { return "permission.unset" }
+        if kind == PARENT { return "parent.remove" }
+        if kind == PREFIX { return "meta.removeprefix" }
+        if kind == SUFFIX { return "meta.removesuffix" }
+        return "meta.unset"
+    }
+    if kind == PERM { return if temp { "permission.settemp" } else { "permission.set" } }
+    if kind == PARENT { return if temp { "parent.addtemp" } else { "parent.add" } }
+    // The typed protocol uses one setter per affix, including expiring
+    // values. Its permission, parent and metadata setters have time variants.
+    if kind == PREFIX { return "meta.setprefix" }
+    if kind == SUFFIX { return "meta.setsuffix" }
+    if temp { "meta.settemp" } else { "meta.set" }
+}
+
+fn group_attribute(s: &mut State, owner: usize, w: &Writer, weight: bool, value: json.Value, unset: bool) -> Edit {
+    if owner >= GROUPS { return Err(Issue.Syntax) }
+    if !may(w, "group.", if weight { "setweight" } else { "setdisplayname" }) { return Err(Issue.Denied) }
+    let g = &mut s.groups[owner]
+    if g.source == CONFIG { return Err(Issue.Configured) }
+    if weight {
+        let n = if unset { 0 } else { match value.as_i32() { Some(v) => v, None => return Err(Issue.Syntax) } }
+        if n == g.weight { return Ok(false) }
+        g.weight = n
+    } else {
+        var name: Text = []
+        if !unset && !json.is_null(value) {
+            name = match json_text(value) { Some(t) => t, None => return Err(Issue.Syntax) }
+        }
+        if equal(&name, &blob_text(g.display)) { return Ok(false) }
+        if !set_display(s, owner, &name) { return Err(Issue.Limit) }
+    }
+    g.source = STORE
+    Ok(true)
+}
+
+fn set_typed_node(s: &mut State, owner: usize, w: &Writer, raw: json.Value) -> Edit {
+    let kind = raw.get("kind").as_str().unwrap_or("")
+    if equal(kind, "weight") || equal(kind, "display_name") {
+        if !json_fields(raw, "kind weight name source contexts") || (json.has(raw, "contexts") &&
+            (!json.is_object(raw.get("contexts")) || json.len(raw.get("contexts")) != 0)) { return Err(Issue.Syntax) }
+        if json.has(raw, "source") && !json.eq(raw.get("source"), "store") { return Err(Issue.Syntax) }
+        let weight = equal(kind, "weight")
+        return group_attribute(s, owner, w, weight, raw.get(if weight { "weight" } else { "name" }), false)
+    }
+    let fields = if equal(kind, "prefix") || equal(kind, "suffix") { "kind priority text source contexts expires_at" } else if equal(kind, "inherit") { "kind group value source contexts expires_at" } else { "kind key value source contexts expires_at" }
+    if !json_fields(raw, fields) { return Err(Issue.Syntax) }
+    let n = match parse_node(raw, owner, false, true) { Some(n) => n, None => return Err(Issue.Syntax) }
+    if n.exp != 0 && n.exp <= now() { return Err(Issue.Syntax) }
+    if n.kind == PARENT && group(s, &blob_text(n.key)) == NO { return Err(Issue.Group) }
+    if !may(w, if owner >= GROUPS { "user." } else { "group." }, node_verb(n.kind, false, n.exp > 0)) { return Err(Issue.Denied) }
+    if !w.trusted && (n.source != STORE || !allowed_grant(w.actor, &n)) { return Err(Issue.Denied) }
+    save_node(s, n)
+}
+
+fn slot_node(owner: usize, kind: &[u8], key: &[u8], ctx: Context) -> Option<Node> {
+    let code = match kind_of(kind) { Some(k) => k, None => return None }
+    var n = node(owner, code, STORE)
+    n.ctx = ctx
+    if code == PREFIX || code == SUFFIX {
+        n.priority = match str.parse_i32(key) { Some(p) => p, None => return None }
+    } else {
+        if !key_valid(code, key) { return None }
+        if !set_key(&mut n, key) { return None }
+    }
+    Some(n)
+}
+
+fn unset_typed_node(s: &mut State, owner: usize, w: &Writer, kind: &[u8], key: &[u8], ctx: Context, change: json.Value) -> Edit {
+    if equal(kind, "weight") || equal(kind, "display_name") {
+        if ctx.count > 0 || !equal(kind, key) { return Err(Issue.Syntax) }
+        return group_attribute(s, owner, w, equal(kind, "weight"), change, true)
+    }
+    let n = match slot_node(owner, kind, key, ctx) { Some(n) => n, None => return Err(Issue.Syntax) }
+    if !may(w, if owner >= GROUPS { "user." } else { "group." }, node_verb(n.kind, true, false)) { return Err(Issue.Denied) }
+    unset_slot(s, &n)
+}
+
+fn unset_slot(s: &mut State, n: &Node) -> Edit {
+    if n.owner == NO { return Ok(false) }
+    let i = node_index(s, n)
+    if i == NO { return Ok(false) }
+    if s.nodes[i].source == CONFIG { return Err(Issue.Configured) }
+    remove_node(s, i)
+    Ok(true)
+}
+
+fn change_subject(s: &mut State, w: &Writer, change: json.Value, op: &[u8]) -> Edit {
+    let setting = equal(op, "set_node")
+    let owner = subject_owner(s, change.get("subject"), setting)?
+    if setting {
+        if !json_fields(change, "op subject node") { return Err(Issue.Syntax) }
+        return set_typed_node(s, owner, w, change.get("node"))
+    }
+    var ctx = GLOBAL
+    if !read_contexts(change.get("contexts"), &mut ctx) { return Err(Issue.Syntax) }
+    if equal(op, "clear_subject") {
+        if !json_fields(change, "op subject contexts") { return Err(Issue.Syntax) }
+        if !may(w, if owner >= GROUPS { "user." } else { "group." }, "clear") { return Err(Issue.Denied) }
+        return clear_nodes(s, owner, &ctx, !json.has(change, "contexts"), 255)
+    }
+    if !json_fields(change, "op subject kind key contexts") { return Err(Issue.Syntax) }
+    let key = match json_text(change.get("key")) { Some(v) => v, None => return Err(Issue.Syntax) }
+    unset_typed_node(s, owner, w, change.get("kind").as_str().unwrap_or(""), &key, ctx, change)
+}
+
+fn change_group(s: &mut State, w: &Writer, change: json.Value, op: &[u8]) -> Edit {
+    let create = equal(op, "create_group")
+    let del = equal(op, "delete_group")
+    let name = change.get(if create || del { "name" } else { "group" }).as_str().unwrap_or("")
+    if !valid_name(name) { return Err(Issue.Syntax) }
+    let i = group(s, name)
+    if create {
+        if !json_fields(change, "op name weight display_name") { return Err(Issue.Syntax) }
+        if !may(w, "group.", "create") { return Err(Issue.Denied) }
+        if i != NO { return Err(Issue.Exists) }
+        let idx = ensure_group(s, name, STORE)
+        if idx == NO { return Err(Issue.Limit) }
+        if json.has(change, "weight") {
+            s.groups[idx].weight = match change.get("weight").as_i32() { Some(n) => n, None => return Err(Issue.Syntax) }
+        }
+        let display = change.get("display_name")
+        if json.exists(display) && !json.is_null(display) {
+            let label = match json_text(display) { Some(v) => v, None => return Err(Issue.Syntax) }
+            if !set_display(s, idx, &label) { return Err(Issue.Limit) }
+        }
+        return Ok(true)
+    }
+    if i == NO { return Err(Issue.Missing) }
+    if del {
+        if !json_fields(change, "op name") { return Err(Issue.Syntax) }
+        if !may(w, "group.", "delete") { return Err(Issue.Denied) }
+        if i == 0 { return Err(Issue.Default) }
+        if s.groups[i].source == CONFIG { return Err(Issue.Configured) }
+        remove_group(s, i)
+        return Ok(true)
+    }
+    let weight = equal(op, "set_weight")
+    if !json_fields(change, if weight { "op group weight" } else { "op group display_name" }) { return Err(Issue.Syntax) }
+    group_attribute(s, i, w, weight, change.get(if weight { "weight" } else { "display_name" }), false)
+}
+
+fn change_track(s: &mut State, w: &Writer, change: json.Value, delete: bool) -> Edit {
+    if !json_fields(change, if delete { "op name" } else { "op name groups" }) { return Err(Issue.Syntax) }
+    let name = change.get("name").as_str().unwrap_or("")
+    if !valid_name(name) { return Err(Issue.Syntax) }
+    if !may(w, "track.", if delete { "delete" } else { "edit" }) { return Err(Issue.Denied) }
+    let pos = track(s, name)
+    if pos != NO && s.tracks[pos].source == CONFIG { return Err(Issue.Configured) }
+    if delete {
+        if pos == NO { return Err(Issue.Missing) }
+        remove_track(s, pos)
+        return Ok(true)
+    }
+    let groups = change.get("groups")
+    if !json.is_array(groups) || json.len(groups) > 64 { return Err(Issue.Syntax) }
+    var t = Track { name: normalized(name), groups: [], source: STORE }
+    var it = json.iter(groups)
+    while let Some(item) = it.next() {
+        let g = item.as_str().unwrap_or("")
+        if !unique_group(&t, g) || group(s, g) == NO { return Err(Issue.Group) }
+        t.groups.push(normalized(g))
+    }
+    if pos == NO {
+        if s.tracks.len() == TRACKS { return Err(Issue.Limit) }
+        append_track(s, t)
+    } else {
+        if same_track(&s.tracks[pos], &t) { return Ok(false) }
+        s.tracks[pos] = t
+    }
+    Ok(true)
+}
+
+fn change_user(s: &mut State, w: &Writer, change: json.Value, op: &[u8]) -> Edit {
+    let name = change.get("user").as_str().unwrap_or("")
+    if !valid_target(s, name) { return Err(Issue.Syntax) }
+    let owner = ensure_user(s, name)
+    if owner == NO { return Err(Issue.Limit) }
+    if equal(op, "set_primary_group") {
+        if !json_fields(change, "op user group") { return Err(Issue.Syntax) }
+        if !may(w, "user.parent.", "switchprimarygroup") { return Err(Issue.Denied) }
+        let u = &mut s.users[owner - GROUPS]
+        if u.source == CONFIG { return Err(Issue.Configured) }
+        let raw = change.get("group")
+        var label: Name = []
+        if !json.is_null(raw) {
+            let g = raw.as_str().unwrap_or("")
+            if group(s, g) == NO { return Err(Issue.Group) }
+            label = normalized(g)
+        }
+        if equal(&u.primary, &label) { return Ok(false) }
+        u.primary = label
+        u.source = STORE
+        return Ok(true)
+    }
+    if !json_fields(change, "op user track contexts") { return Err(Issue.Syntax) }
+    if !may(w, "user.", op) { return Err(Issue.Denied) }
+    var ctx = GLOBAL
+    if !read_contexts(change.get("contexts"), &mut ctx) { return Err(Issue.Syntax) }
+    let track = change.get("track").as_str().unwrap_or("")
+    move_on_track(s, owner, if w.trusted { "" } else { w.actor }, track, ctx, equal(op, "promote"))
+}
+
+fn typed_edit(s: &mut State, w: &Writer, change: json.Value, bulk: bool) -> Edit {
+    let op: &[u8] = if bulk { "bulk" } else { change.get("op").as_str().unwrap_or("") }
+    match op {
+        "set_node" | "unset_node" | "clear_subject" => change_subject(s, w, change, op),
+        "create_group" | "delete_group" | "set_weight" | "set_display_name" => change_group(s, w, change, op),
+        "set_track" | "delete_track" => change_track(s, w, change, equal(op, "delete_track")),
+        "set_primary_group" | "promote" | "demote" => change_user(s, w, change, op),
+        "bulk" => {
+            if !bulk && !json_fields(change, "op filter patch") { return Err(Issue.Syntax) }
+            if !may(w, "", "bulk") { return Err(Issue.Denied) }
+            var f = ANY_NODE
+            var p = UNCHANGED
+            if !select_json(s, change.get("filter"), &mut f) || !patch_json(change.get("patch"), &mut p) { return Err(Issue.Syntax) }
+            if !w.trusted && p.source.len() > 0 { return Err(Issue.Denied) }
+            bulk_edit(s, if w.trusted { "" } else { w.actor }, &f, &p)
+        }
+        _ => Err(Issue.Syntax),
+    }
+}
+
+fn apply_edits(s: &mut State, w: &Writer, change: json.Value, bulk: bool) -> Edit {
+    if bulk || !json.eq(change.get("op"), "batch") { return typed_edit(s, w, change, bulk) }
+    let entries = change.get("changes")
+    if !json_fields(change, "op changes") || !json.is_array(entries) || json.len(entries) == 0 || json.len(entries) > 256 {
+        return Err(Issue.Syntax)
+    }
+    var it = json.iter(entries)
+    var touched = false
+    while let Some(item) = it.next() {
+        if typed_edit(s, w, item, false)? { touched = true }
+    }
+    Ok(touched)
+}
+
+fn issue_status(e: Issue) -> u16 {
+    match e {
+        Issue.Syntax => 400,
+        Issue.Denied => 403,
+        Issue.Missing | Issue.Group => 404,
+        _ => 409,
+    }
+}
+
+fn apply_result(old: &State, next: &State, bulk: bool, limit: usize, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"ops\":{},\"queued\":{},\"changed\":{}", next.revision, EFFECTS.len(), next.replicated && !cluster.confirming_permissions() && EFFECTS.len() > 0, EFFECTS.len() > 0)
+    if bulk { out.extend(",\"dry_run\":false") }
+    affected_ids(old, next, false, limit - limit.min(192), out)
+    out.push(b'}')
+}
+
+fn typed_commit(s: &mut State, audit: &[u8], label: &[u8], why: &[u8], bulk: bool, dry: bool, limit: usize, out: &mut [u8; >..]) -> u16 {
+    if dry && !within_limits(s) { out.extend(reason(Issue.Limit)); return 409 }
+    let previous = LIVE
+    collect_effects(&STATES[previous], s)
+    if dry { preview(&STATES[previous], s, out); return 200 }
+    if EFFECTS.len() != 0 {
+        var msg: [u8; >..] = []
+        if !publish_change(s, audit, label, why, &mut msg) { out.extend(&msg); return 409 }
+    } else if s.rebound && !publish_identities(s) {
+        out.extend("Cannot save the player identity. Nothing was changed.")
+        return 409
+    }
+    apply_result(&STATES[previous], s, bulk, limit, out)
+    200
+}
+
+pub fn apply(req: json.Value, actor: &[u8], server: &[u8], audit: &[u8], bulk: bool, limit: usize, out: &mut [u8; >..]) -> u16 {
+    if !ready() { out.extend("Permission store is unavailable."); return 503 }
+    let keys = if bulk { "filter patch reason dry_run if_revision" } else { "change actor actor_uuid reason dry_run if_revision" }
+    if !json_fields(req, keys) { out.extend(reason(Issue.Syntax)); return 400 }
+    if req.has("if_revision") {
+        let expected = match req.get("if_revision").as_u64() { Some(n) => n, None => return 400 }
+        if expected != revision() {
+            out.extend("Permissions changed. Preview the edit again before applying it.")
+            return 409
+        }
+    }
+    let dry = req.get("dry_run")
+    if json.exists(dry) && !json.is_bool(dry) { out.extend(reason(Issue.Syntax)); return 400 }
+    var why: Text = []
+    if !filter_text(req.get("reason"), &mut why, true) { out.extend("Expected a reason up to 256 bytes."); return 400 }
+    let change = if bulk { req } else { req.get("change") }
+    let w = Writer { actor: actor, server: server, trusted: actor.len() == 0 || has(actor, "rift.perms.escalate", server) }
+    let s = &mut STATES[1 - LIVE]
+    if !copy_state(s, current()) { return 507 }
+    if let Err(e) = apply_edits(s, &w, change, bulk) {
+        out.extend(reason(e))
+        return issue_status(e)
+    }
+    let label: &[u8] = if bulk { "bulk" } else { change.get("op").as_str().unwrap_or("") }
+    typed_commit(s, audit, label, &why, bulk, dry.as_bool().unwrap_or(false), limit, out)
+}

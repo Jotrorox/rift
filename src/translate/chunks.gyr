@@ -1,0 +1,238 @@
+// 1.21.6 inserts 32 states for the dried ghast. Both releases use fifteen
+// bits for global IDs, and four values fit in each network-order long.
+fn global_palette(r: &mut Reader) {
+    for _i in 0..1024 {
+        let start = r.at
+        let hi = int32(r) as u32
+        let lo = int32(r) as u32
+        if r.bad { return }
+        let bits = ((hi as u64) << 32) | lo as u64
+        var mapped: u64 = 0
+        for j in 0..4 {
+            let at = (j * 15) as u64
+            let id = ((bits >> at) & 32767) as i32
+            let state = remap(r, Registry.BlockState, id)
+            if state < 0 {
+                r.bad = true
+                return
+            }
+            mapped |= (state as u64) << at
+        }
+        if bits != mapped {
+            for j in 0..8 { r.bytes[start + j] = (mapped >> ((7 - j) * 8) as u64) as u8 }
+        }
+    }
+}
+
+// Return the number of bytes vanilla 1.21.5 overallocates for the length
+// of the packed data, even though neither version writes that field.
+fn palette(r: &mut Reader, blocks: bool) -> usize {
+    let kind = if blocks { Registry.BlockState } else { Registry.Plain }
+    let sent = byte(r) as usize
+    if sent == 0 {
+        let _ = registry_id(r, kind)
+        return 1
+    }
+    if sent > 32 {
+        r.bad = true
+        return 0
+    }
+    let width: usize = if blocks && sent < 4 { 4 } else { sent }
+    if sent <= (if blocks { 8 } else { 3 }) {
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true }
+        for _i in 0..n {
+            let _ = registry_id(r, kind)
+            if r.bad { return 0 }
+        }
+    } else if blocks {
+        if width != 15 { r.bad = true } else { global_palette(r) }
+        return 2
+    }
+    // Local palette indices and biome IDs are independent of block state.
+    let per_long = 64 / width
+    let entries: usize = if blocks { 4096 } else { 64 }
+    let n = (entries + per_long - 1) / per_long
+    skip(r, n * 8)
+    if n < 128 { 1 } else { 2 }
+}
+
+fn all_zero(s: &[u8]) -> bool {
+    for i in 0..s.len() { if s[i] != 0 { return false } }
+    true
+}
+
+fn chunk(r: &mut Reader) {
+    skip(r, 8)
+    for _i in 0..count(r) {
+        let heightmap = vint(r)
+        if heightmap < 0 || heightmap >= 6 { r.bad = true }
+        skip(r, count(r) * 8)
+        if r.bad { return }
+    }
+    let start = r.at
+    let size = count(r)
+    let pos = reserve(r, start)
+    let packet = r.end
+    r.end = r.at + size
+    var padding: usize = 0
+    var sections: usize = 0
+    while !r.bad && r.at < r.end {
+        if r.source == 770 && r.end - r.at == padding && all_zero(&r.bytes[r.at..r.end]) {
+            flush_to(r, r.at)
+            r.mark = r.end
+            r.at = r.end
+            break
+        }
+        sections += 1
+        if sections > 4096 || int16(r) > 4096 {
+            r.bad = true
+            return
+        }
+        if clocks_pair(r.source, r.target) { clocks_section(r) } else { padding += palette(r, true) }
+        padding += palette(r, false)
+    }
+    if r.bad { return }
+    finish_size(r, pos, if r.target == 770 { padding } else { 0 })
+    r.end = packet
+    if (r.source < 773) != (r.target < 773) {
+        let p = r.at
+        let n = count(r)
+        let prefix = reserve(r, p)
+        var kept: usize = 0
+        for _i in 0..n {
+            let entry = r.at
+            skip(r, 3)
+            let mapped = block_entity(r)
+            nbt(r)
+            if r.bad { return }
+            if mapped { kept += 1 } else { replace(r, entry, &[]) }
+        }
+        finish_count(r, prefix, kept)
+    }
+    // Light masks and arrays are unchanged.
+    r.at = packet
+}
+
+fn section_changes(r: &mut Reader) {
+    skip(r, 8)
+    for _i in 0..count(r, 4096) {
+        let start = r.at
+        // A state ID and 12-bit in-section position always fit in 27 bits.
+        let packed = vint(r)
+        let state = remap(r, Registry.BlockState, packed >> 12)
+        if state < 0 || r.bad {
+            r.bad = true
+            return
+        }
+        replace_id(r, start, (state << 12) | (packed & 4095))
+    }
+}
+
+fn level_event(r: &mut Reader) {
+    let event = int32(r)
+    skip(r, 8)
+    let p = r.at
+    let value = int32(r)
+    if event == 2001 && !r.bad {
+        let state = remap(r, Registry.BlockState, value)
+        if state < 0 { r.bad = true } else {
+            for i in 0..4 { r.bytes[p + i] = (state >> ((3 - i) * 8) as i32) as u8 }
+        }
+    }
+    let _ = flag(r)
+}
+
+// Before 1.16 values could straddle long boundaries. At fourteen bits,
+// each run of 32 consecutive block IDs fills exactly seven longs.
+fn flat_global(r: &mut Reader) {
+    for _i in 0..128 {
+        var words: [u64; 7] = [0; 7]
+        var encoded: [u64; 7] = [0; 7]
+        let start = r.at
+        for j in 0..7 {
+            let hi = int32(r) as u32
+            let lo = int32(r) as u32
+            words[j] = ((hi as u64) << 32) | lo as u64
+        }
+        if r.bad { return }
+        for j in 0..32 {
+            let word = (j * 14) / 64
+            let shift = ((j * 14) % 64) as u64
+            var bits = words[word] >> shift
+            if shift > 50 { bits |= words[word + 1] << (64 - shift) }
+            let state = remap(r, Registry.BlockState, (bits & 16383) as i32)
+            if state < 0 {
+                r.bad = true
+                return
+            }
+            encoded[word] |= (state as u64) << shift
+            if shift > 50 { encoded[word + 1] |= (state as u64) >> (64 - shift) }
+        }
+        for j in 0..7 {
+            if words[j] == encoded[j] { continue }
+            for k in 0..8 {
+                r.bytes[start + j * 8 + k] = (encoded[j] >> ((7 - k) * 8) as u64) as u8
+            }
+        }
+    }
+}
+
+fn flat_chunk(r: &mut Reader, sky: bool) {
+    skip(r, 8)
+    let full = flag(r)
+    let mask = vint(r)
+    let length = count(r)
+    if mask < 0 || mask > 65535 || r.bad {
+        r.bad = true
+        return
+    }
+    let packet = r.end
+    r.end = r.at + length
+    // State IDs in the changed ranges never change VarInt width.
+    for i in 0..16 {
+        if mask & (1 << i) == 0 { continue }
+        flat_section(r)
+        skip(r, if sky { 4096 } else { 2048 })
+        if r.bad { return }
+    }
+    if full { skip(r, 1024) }
+    if !done(r) {
+        r.bad = true
+        return
+    }
+    r.end = packet
+    for _i in 0..count(r) {
+        nbt(r, true)
+        if r.bad { return }
+    }
+}
+
+fn flat_section(r: &mut Reader) {
+    let bits = byte(r) as usize
+    if bits <= 8 {
+        let width: usize = if bits < 4 { 4 } else { bits }
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true }
+        for _j in 0..n {
+            let _ = registry_id(r, Registry.BlockState)
+            if r.bad { return }
+        }
+        if count(r) != width * 64 { r.bad = true }
+        skip(r, width * 512)
+    } else if bits == 14 && count(r) == 896 { flat_global(r) } else { r.bad = true }
+}
+
+// The shelf was inserted before the brushable block, and statues
+// appended at the end. Their fallback blocks have no block entities.
+fn block_entity(r: &mut Reader) -> bool {
+    let pos = r.at
+    let id = vint(r)
+    if r.bad || id < 0 || id >= (if r.source < 773 { 47 } else { 49 }) {
+        r.bad = true
+        return false
+    }
+    if r.source >= 773 && (id == 40 || id == 48) { return false }
+    if id >= 40 { replace_id(r, pos, if r.source < 773 { id + 1 } else { id - 1 }) }
+    true
+}

@@ -1,0 +1,134 @@
+// The 1.16 text format introduced RGB colours, fonts and typed hover
+// contents. Raw server components never enter the script shorthand parser.
+use str
+use wire
+
+fn caves_json_needed(raw: &[u8], target: i32) -> bool {
+    str.contains(raw, "hoverEvent") || target == 578 &&
+        (str.contains(raw, "color") || str.contains(raw, "font") || str.contains(raw, "chat.square_brackets"))
+}
+
+fn caves_text(r: &mut Reader) {
+    let pos = r.at
+    let raw = string(r, 262144)
+    if r.bad || r.suppress || !caves_json_needed(raw, r.target) { return }
+    let size = reserve(r, pos)
+    if !caves_json(raw, r.target, r.out) { r.out.extend(raw) }
+    finish_size(r, size)
+}
+
+fn caves_maybe_text(r: &mut Reader) {
+    if flag(r) { caves_text(r) }
+}
+
+fn caves_chat(r: &mut Reader) {
+    caves_text(r)
+    skip(r, 1)
+    let pos = r.at
+    if r.target == 578 { skip(r, 16); replace(r, pos, &[]) } else { replace(r, pos, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+}
+
+fn caves_boss(r: &mut Reader) {
+    skip(r, 16)
+    let action = vint(r)
+    if action == 0 || action == 3 { caves_text(r) }
+    if action == 0 || action == 2 { skip(r, 4) }
+    if action == 0 || action == 4 { let _ = vint(r); let _ = vint(r) }
+    if action == 0 || action == 5 { skip(r, 1) }
+    if action < 0 || action > 5 { r.bad = true }
+}
+
+fn caves_player_info(r: &mut Reader) {
+    let action = vint(r)
+    if action < 0 || action > 4 { r.bad = true; return }
+    for _i in 0..count(r) {
+        skip(r, 16)
+        if action == 0 {
+            let _ = string(r, 16)
+            for _j in 0..count(r) {
+                let _ = string(r)
+                let _ = string(r)
+                if flag(r) { let _ = string(r) }
+                if r.bad { return }
+            }
+        }
+        if action == 0 || action == 1 { let _ = vint(r) }
+        if action == 0 || action == 2 { let _ = vint(r) }
+        if action == 0 || action == 3 { caves_maybe_text(r) }
+        if r.bad { return }
+    }
+}
+
+fn caves_score_text(r: &mut Reader, team: bool) {
+    let _ = string(r, 16)
+    let action = byte(r)
+    if action == 0 || action == 2 {
+        caves_text(r)
+        if team {
+            skip(r, 1)
+            let _ = string(r, 40)
+            let _ = string(r, 40)
+        }
+        let _ = vint(r)
+        if team { caves_text(r); caves_text(r) }
+    }
+    if team && (action == 0 || action == 3 || action == 4) {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+    } else if action > 2 { r.bad = true }
+}
+
+fn caves_suggestions(r: &mut Reader) {
+    for _i in 0..3 { let _ = vint(r) }
+    for _i in 0..count(r) {
+        let _ = string(r)
+        caves_maybe_text(r)
+        if r.bad { return }
+    }
+}
+
+// Registry arguments have no equivalent before 1.18, and 1.15 has no
+// UUID parser. Consume each unsupported parser's own properties before
+// replacing it and any suggestion provider. Keep all graph indices.
+fn caves_commands(r: &mut Reader) {
+    let uuid = r.target == 578 && str.contains(r.bytes, "minecraft:uuid")
+    let resources = r.target < 757 && str.contains(r.bytes, "minecraft:resource")
+    if !uuid && !resources { r.at = r.end; return }
+    let n = count(r, 65536)
+    for _i in 0..n {
+        let header = r.at
+        let flags = byte(r)
+        let kind = flags & 3
+        if kind == 3 || flags > 31 { r.bad = true; return }
+        for _j in 0..count(r) {
+            node(r, n)
+            if r.bad { return }
+        }
+        if flags & 8 != 0 { node(r, n) }
+        if kind != 0 { let _ = string(r) }
+        if kind == 2 {
+            let start = r.at
+            let key = string(r)
+            let registry = wire.equal(key, "minecraft:resource") || wire.equal(key, "minecraft:resource_or_tag") ||
+                wire.equal(key, "minecraft:resource_key") || wire.equal(key, "minecraft:resource_or_tag_key")
+            if registry || uuid && wire.equal(key, "minecraft:uuid") {
+                if registry { let _ = string(r) }
+                if flags & 16 != 0 { let _ = string(r) }
+                if r.bad { return }
+                r.bytes[header] = flags | 16
+                flush_to(r, start)
+                wire.put_string(r.out, "brigadier:string")
+                r.out.push(2)
+                wire.put_string(r.out, "minecraft:ask_server")
+                r.mark = r.at
+                continue
+            }
+            if str.eq(key, "brigadier:float") { properties(r, 1, 0) } else if str.eq(key, "brigadier:double") { properties(r, 2, 0) } else if str.eq(key, "brigadier:integer") { properties(r, 3, 0) } else if str.eq(key, "brigadier:long") { properties(r, 4, 0) } else if str.eq(key, "brigadier:string") { properties(r, 5, 0) } else if str.eq(key, "minecraft:entity") { properties(r, 6, 0) } else if str.eq(key, "minecraft:score_holder") { properties(r, 30, 0) }
+        }
+        if flags & 16 != 0 { let _ = string(r) }
+        if r.bad { return }
+    }
+    node(r, n)
+}

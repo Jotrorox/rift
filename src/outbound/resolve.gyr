@@ -1,0 +1,16 @@
+use dns
+use net
+use os.socket
+
+pub async fn connect_host(name: &[u8], port: u16) -> Result<net.TcpStream, net.Error> {
+    if name.len() == 0 || name.len() > 253 { return Err(net.Error.NoRoute) }
+    let a = await dns.resolve(name, false)
+    var last = net.Error.NoRoute
+    for i in 0..a.count {
+        match await net.connect_addr(socket.SocketAddr { ip: a.ips[i], port: port }) {
+            Ok(s) => return Ok(s),
+            Err(e) => { last = e }
+        }
+    }
+    Err(last)
+}

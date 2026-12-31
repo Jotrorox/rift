@@ -1,0 +1,81 @@
+// The Gyr WASI host suspends on a granted HTTP request. The proxy checks
+// the exact target again and owns the network connection and TLS policy.
+use component_io as ipc
+use str
+use wasm
+use wasm.rift
+use wasm.wasi
+
+fn route(id: u32) -> Option<(&[u8], &[u8])> {
+    let start = id as usize
+    if start >= NETWORK.len() { return None }
+    let rest = &NETWORK[start..NETWORK.len()]
+    let end = str.find(rest, b'\n').unwrap_or(rest.len())
+    str.split_once(&rest[0..end], b' ')
+}
+
+fn grant_route(instance: &mut wasi.Instance, id: u32) -> Result<(), wasm.Error> {
+    let (method, url) = match route(id) { Some(pair) => pair, None => return Err(wasm.Error.Signature) }
+    let secure = str.starts_with(url, "https://")
+    let at: usize = if secure { 8 } else { 7 }
+    if at >= url.len() { return Err(wasm.Error.Signature) }
+    var end = at
+    while end < url.len() && url[end] != b'/' && url[end] != b'?' { end += 1 }
+    var path: [u8; >..] = []
+    if end == url.len() || url[end] == b'?' { path.push(b'/') }
+    path.extend(&url[end..url.len()])
+    wasi.http_grant(instance, method, if secure { "https" } else { "http" }, &url[at..end], &path, id)
+}
+
+fn setup_network(instance: &mut wasi.Instance) -> Result<(), wasm.Error> {
+    for k in 0..NETWORK.len() {
+        if k == 0 || NETWORK[k - 1] == b'\n' { grant_route(instance, k as u32)? }
+    }
+    Ok(())
+}
+
+fn outbound(p: &mut rift.Plugin, app: &wasi.App, id: u32) -> Result<wasi.Step, wasm.Error> {
+    let req = wasi.http_exchange(&p.instance)?
+    var url: [u8; >..] = []
+    url.extend(req.scheme)
+    url.extend("://")
+    url.extend(req.authority)
+    url.extend(req.path)
+    ipc.start(&mut OUT, ipc.SERVICE)
+    ipc.put(&mut OUT, ipc.OUTBOUND_HTTP)
+    if UNRESTRICTED {
+        ipc.bytes(&mut OUT, req.method)
+        ipc.bytes(&mut OUT, &url)
+    } else {
+        let (verb, exact_url) = match route(id) { Some(pair) => pair, None => return Err(wasm.Error.Signature) }
+        ipc.bytes(&mut OUT, verb)
+        ipc.bytes(&mut OUT, exact_url)
+    }
+    var index: usize = 0
+    while let Some(header) = wasi.request_field(&req, false, index) {
+        ipc.bytes(&mut OUT, header.name)
+        ipc.bytes(&mut OUT, header.value)
+        index += 1
+        if index > 32 { return Err(wasm.Error.Limit) }
+    }
+    ipc.bytes(&mut OUT, "")
+    ipc.bytes(&mut OUT, req.body)
+    if !send() || !receive() { return Err(wasm.Error.Host) }
+    var r = ipc.reader()
+    if ipc.byte(&IN, &mut r) != ipc.REPLY { return Err(wasm.Error.Signature) }
+    let ok = ipc.byte(&IN, &mut r) == 1
+    let code = ipc.read_number(&IN, &mut r)
+    let body = ipc.read(&IN, &mut r)
+    var fields: [wasi.HttpField; ..32] = []
+    let trailers: [wasi.HttpField; ..1] = []
+    if ok {
+        loop {
+            let name = ipc.read(&IN, &mut r)
+            if name.len() == 0 { break }
+            if fields.len() == 32 { return Err(wasm.Error.Limit) }
+            fields.push(wasi.HttpField { name: name, value: ipc.read(&IN, &mut r) })
+        }
+    }
+    if !ipc.done(&IN, &r) { return Err(wasm.Error.Signature) }
+    rift.http_resume(p, app, if ok { code as u16 } else { 502 }, &fields, &trailers, body)
+}

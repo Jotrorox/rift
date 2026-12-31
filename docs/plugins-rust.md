@@ -1,434 +1,255 @@
-# Rust plugins
+# Write a Rift component in Rust
 
-A Rust plugin is an ordinary `cdylib` crate built for `wasm32-wasip2` with the
-SDK in [`sdk/rust`](../sdk/rust) (crate `rift-plugin`). This guide shows how
-the plugin contract looks in Rust. [Plugins](plugins.md) covers enabling and
-trust; [Plugin events and commands](plugin-events.md) says what each event and
-answer means.
+The [Rust SDK](../sdk/rust/README.md) provides the `Plugin` trait,
+a registration builder and typed host calls for the Gyr component
+runner. Rust's `wasm32-wasip2` target links a complete WebAssembly
+component. Your plugin can keep state in struct fields between calls.
 
-## Build
+## Run the welcome plugin
+
+Use Rust 1.88 or newer with Cargo and the `wasm32-wasip2` target.
+Install `wasm-tools` on the build machine to validate the result.
+The tested build used Rust 1.100.0 and `wasm-tools` 1.263.0.
+From the repository root, run the following commands.
 
 ```sh
 rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2
-cp target/wasm32-wasip2/release/my_plugin.wasm plugins/my-plugin/
+make OUT=build build
+make -C examples/plugins/rust
+cp examples/plugins/rust/rift.lua build/sdk/rust/
+build/rift check build/sdk/rust/rift.lua
+build/rift --config build/sdk/rust/rift.lua
 ```
 
-The SDK ships the contract's WIT and generates the bindings, and Rust's linker
-for `wasm32-wasip2` emits a WebAssembly component directly: no
-`cargo component` and no `wasm-tools component new`.
+The [sample configuration](../examples/plugins/rust/rift.lua) expects a
+backend on `127.0.0.1:25566`. Join the proxy on `127.0.0.1:25565`.
+The [guest](../examples/plugins/rust/src/lib.rs) refuses the test name
+`Blocked` during login. Choose a different name to try its commands.
 
-`Cargo.toml`:
+| Player command | Result |
+| --- | --- |
+| `/welcome` or `/salute` | Read a gold greeting from the proxy [catalogue](text.md#messages) |
+| `/welcome menu` | Open a five-slot mailbox. Click the paper in the middle to read its private payload |
+| `/welcome language` | Show the client's reported locale and the language used for messages |
+| `/welcome language de` | Remember German for this player, including after reconnect |
+| `/welcome language en` | Use English, the fallback in this catalogue |
+| `/welcome language auto` | Resume using the client locale |
+
+The guest requests separate grants for player messages, menus, online
+profiles, history lookup, history search and language changes. It also
+uses `permissions.groups`, `text.to-mini` and `meta.version` for operator
+queries. The example only changes the calling player's preference. With the
+[operator service](plugins.md#operator-commands-and-http) enabled, callers
+with the `execute` grant can inspect the guest and the remembered directory.
+
+```sh
+rift admin plugins run welcome
+rift admin plugins run welcome player Alex
+rift admin plugins run welcome search al
+rift admin plugins run welcome groups Alex
+rift admin plugins run welcome preview Alex
+rift admin plugins run welcome version
+```
+
+The first command reports how many menus this instance has opened.
+`player` looks up a remembered player by name or UUID and `search` lists
+up to five recent matches by prefix. `groups` includes inherited
+memberships. `preview` prints the greeting as Rift markup using the live
+language, saved preference or default catalogue. `version` reports the
+running Rift release. The guest checks `ctx.console` before exposing this
+information. Restarting the instance resets its menu count. The proxy
+owns the player records, so preferences survive component restarts.
+
+## Create a guest
+
+Create a crate with `cargo new --lib greeting`. In its `Cargo.toml`, set
+the library type and add a local SDK dependency. Replace the sample path
+with the path to your checkout.
 
 ```toml
-[package]
-name = "my-plugin"
-version = "0.1.0"
-edition = "2024"
-
-# Keep the plugin out of any surrounding workspace.
-[workspace]
-
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-rift-plugin = "0.3.0"
-serde = { version = "1", features = ["derive"] }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
+rift-plugin = { path = "/path/to/rift/sdk/rust" }
 ```
 
-- [`rift-plugin`](https://crates.io/crates/rift-plugin) is versioned after the
-  plugin contract (`rift:plugin@0.3.0`), not the proxy. Each published version
-  has a `sdk/rust/v…` git tag. In a Rift checkout `{ path = "…/sdk/rust" }`
-  works as well.
-- The release profile keeps the component small.
-- Check the result with `wasm-tools component wit my_plugin.wasm`: it exports
-  `rift:plugin/handler@0.3.0` and imports the `rift:plugin/*` interfaces it
-  uses.
-
-## A minimal plugin
+Write the handler in `src/lib.rs`. This guest registers a command that
+greets the player. Rift checks the permission before delivering the call.
 
 ```rust
-use rift_plugin::{Action, CommandSpec, Context, Hook, Plugin, Registration, SuggestKind};
-use serde::Deserialize;
-
-#[derive(Default, Deserialize)]
-struct Config {
-    #[serde(default)]
-    deny: Option<String>,
-}
+use rift_plugin::{Action, CommandSpec, Context, Hook, Plugin, Registration, text};
 
 #[derive(Default)]
-struct Hello {
-    deny: Option<String>,
-}
+struct Greeting;
 
-impl Plugin for Hello {
-    fn init(&mut self, config: &str) -> Result<Registration, String> {
-        let config: Config = rift_plugin::config(config)?;
-        self.deny = config.deny;
+impl Plugin for Greeting {
+    fn init(&mut self, _: &str) -> Result<Registration, String> {
         Ok(Registration::new()
-            .command(CommandSpec::new("hello").permission("hello.use").suggest(SuggestKind::Players))
-            .hooks([Hook::Login, Hook::Command]))
-    }
-
-    fn login(&mut self, ctx: Context) -> Action {
-        match &self.deny {
-            Some(name) if *name == ctx.name => Action::deny("You are not welcome here."),
-            _ => Action::Continue,
-        }
+            .command(CommandSpec::new("greet").permission("greetings.use"))
+            .hook(Hook::Command))
     }
 
     fn command(&mut self, ctx: Context) -> Action {
-        Action::message(format!("Hello, {}!", ctx.name))
+        Action::message(text::mini("<gold>Hello, <who>!").arg("who", ctx.name))
     }
 }
 
-rift_plugin::export!(Hello);
+rift_plugin::export!(Greeting);
 ```
 
-```toml
-# plugins/my-plugin/plugin.toml
-name = "my-plugin"
-version = "0.1.0"
-api = "0.3"
-engine = "wasm"
-entry = "my_plugin.wasm"
+Build inside the crate directory.
 
-[capabilities]
-filesystem = ["data"]
-network = false
-env = []
+```sh
+cargo build --release --target wasm32-wasip2
+wasm-tools validate target/wasm32-wasip2/release/greeting.wasm
+wasm-tools component wit target/wasm32-wasip2/release/greeting.wasm
 ```
 
-Then `rift.plugin("my-plugin", { deny = "Mallory" })` in `rift.lua`.
-[`examples/plugins/hello-rs`](../examples/plugins/hello-rs) is the complete
-example and the host's conformance fixture.
+Copy `greeting.wasm` next to your `rift.lua`. This guest builds its reply
+locally, so its import allowlist can be empty. Enable [online mode](plugins.md#player-identity)
+for its player command. Add these fields to the configuration and run
+`rift check` before starting.
 
-## Mapping the contract
+```lua
+components = { greeting = { path = "greeting.wasm", allow = {} } },
+permissions = { users = { Alex = { permissions = { ["greetings.use"] = true } } } },
+```
 
-| Contract | Rust |
+## Lifecycle and host calls
+
+Rift constructs a fresh `Default` instance and calls `init` with
+`components.NAME.config_json`, or `{}` when omitted. For structured
+configuration, add `serde` with the `derive` feature and use
+`rift_plugin::config` on a type implementing `Deserialize`. Returning
+`Err` from `init` rejects the component. Each hook receives `&mut self`.
+The SDK drops the instance after `shutdown`.
+
+With `hot_reload = true`, a change to `config_json` alone calls
+`Plugin::reload(&mut self, config: &str) -> Result<(), String>` on the
+running instance with the full new JSON. Returning `Err` rejects the edit,
+as does the default implementation. Validate settings before changing
+state. The [welcome guest](../examples/plugins/rust/src/lib.rs) uses
+`self.settings = rift_plugin::config(config)?` in `reload` and calls it
+from `init`. Try changing `blocked_name` in the sample configuration and
+reloading `rift.lua`. The login rule changes and the menu count stays
+intact. Rebuild and deploy the Wasm file after adding the handler.
+A hot reload updates the primary. Each running background instance keeps
+the settings it received at `work_init`. New instances read the updated
+settings after the reload commits.
+
+Register only the hooks you need with `hook` or `hooks`. An empty list
+enables ordinary hooks. Chat, kick, HTTP and generic events require explicit
+registration. Menu clicks, dialog responses and job completions return
+directly to their owner.
+
+| Task | SDK entry points |
 | --- | --- |
-| `handler` exports | Methods of the `Plugin` trait; each has a default. `rift_plugin::export!(T)` exports a `T: Plugin + Default`. |
-| plugin state | Fields of your type. The SDK creates one value with `Default` right before `init` and passes it to every hook as `&mut self`; `shutdown` runs last. |
-| `registration` | `Registration::new().command(...).hooks([...])`. An empty hook list delivers every hook except `Hook::Chat` and `Hook::Kick`. |
-| `command-spec` | `CommandSpec::new(name).alias(..).aliases([..]).permission(node).suggest(kind).console()`; see [commands](#commands). |
-| `text` | `Text::Plain(String)` or `Text::Json(String)`; everything that shows text takes `impl Into<Text>`; see [text](#text). |
-| `decision` | `Action`: `Action::Continue`, `Action::deny(text)`, `Action::message(text)`, `Action::server(name)`, `Action::queue(name)`, `Action::LeaveQueue`. |
-| `suggestion`, `status-override` | `Suggestion::new(text).tooltip(text)`; `StatusOverride { motd: Some(..), ..Default::default() }`. |
-| `title-spec`, `boss-bar-spec` | `TitleSpec::new(title).subtitle(sub).times(10, 70, 20)`, `TitleSpec::subtitle_only(sub)`; `BossBarSpec` is the plain record, its `text` a `Text`. |
-| configuration JSON | `rift_plugin::config::<T>(json)` decodes with serde. |
-| `players`, `store`, `permissions`, `bus`, `servers`, `timers`, `background`, `meta`, `text` | Modules of the same names. `store::get_json`/`set_json` and `bus::reply(&message, payload)` are helpers; `meta::api()` is the host's `rift:plugin` version. |
-| `log` | `log::info!` and friends: the SDK installs a logger before `init` (and before `work_init` on a worker). Also re-exported as `rift_plugin::log::info!`. |
-| `result<T, string>` | `Result<T, String>` with the host's message. |
-| WASI | `std::fs` on the granted directories (`/data`, `/host`), clocks and random through the standard library. |
-| `players.dialog`, `dialog` hook | [Dialogs](dialogs.md): `players::show_dialog(target, &serde_json::Value)` (or `players::dialog` with JSON text) and `players::clear_dialog`; clicks reach `Plugin::dialog(DialogResponse)`, whose `values::<T>()` and `payload::<T>()` decode the JSON. No hook entry needed. |
-| `players.menu`, `menu` hook | [Menus](menus.md#from-rust-go-and-c): `players::show_menu(target, &Menu)` (or `players::menu` with JSON text), `players::update_menu(target, id, &MenuPatch)` (or `update_menu_json`) and `players::close_menu(target, Some(id))`, where `None` closes whatever menu is open. The `menu` module builds menus, buttons and patches. Events reach `Plugin::menu(MenuEvent)`: `kind()` is a `MenuKind` (`Click { action, slot, click, key }`, `Text { text }`, `Close { reason }` or `Other`), and `payload::<T>()` and `state::<T>()` decode the JSON. No hook entry needed. |
-| anything else | `rift_plugin::bindings` holds the generated bindings. |
+| Route or admit a player | `route`, `login`, `initial_server`, `before_transfer`, `kick` |
+| Filter chat or complete commands | `chat`, `CommandSpec::suggest`, `suggest` |
+| Send text or open a screen | `players::message`, `players::show_menu`, `players::show_dialog` |
+| Read or set a player's language | `players::get`, `players::lookup`, `players::set_language` |
+| Read authenticated profile properties | `players::get` or `players::list`, then `PlayerInfo.properties` |
+| Render localized text | `text::render`, `text::plain`, `text::to_legacy`, `text::to_mini` |
+| Identify the component, Rift release and WIT version | `meta::name`, `meta::version`, `meta::api` |
+| Save private state | `store::set_json`, `store::get_json`, `store::increment` |
+| Register a subscription or timer during initialization | `bus::subscribe`, `timers::after`, `timers::every` |
+| Forward Rust log macros to the host | Call `rift_plugin::log::install()` in `init` and grant `log.log` |
+| Run a background job | `background::run`, `work_init`, `work`, `job_done` |
+| Defer a player decision | `background::defer`, `background::resolve` |
+| Serve an operator endpoint | Register `Hook::Http`, implement `http` and set `components.NAME.http = true` |
 
-## Text
+The [named API and web extensions](plugins.md#operator-commands-and-http)
+call the same `http` method. Only web extension calls include an `operator`
+field in `context_json`. Return `None` for unrecognized paths so another
+plugin can handle `/ext`.
 
-Everything a player reads is a [`Text`](plugin-events.md#text): `Text::Plain`,
-shown exactly as written, or `Text::Json`, a JSON text component. Functions,
-constructors and builders take `impl Into<Text>`:
+For dynamic completion, use `SuggestKind::Dynamic`, register `Hook::Suggest`
+and return up to 1,024 entries from `suggest`. Use 1 to 256 UTF-8 bytes
+per entry, without control characters. Add an optional tooltip with
+`Suggestion::new("menu").tooltip("Open your mailbox")`.
+Use up to 256 bytes of literal text or 32 KiB of JSON per tooltip.
+Rift sends the first 100 distinct prefix matches.
 
-| Value | Becomes |
+See [component lifecycle and services](plugins.md#component-lifecycle-and-services)
+for grants and limits. Host calls return a `Result` when the WIT operation
+can fail. Test the returned boolean for actions that require an online
+player or an available screen. File access requires explicit
+[preopen grants](plugins.md#filesystem-environment-and-network).
+Use the private store for small durable values. Enable
+[background jobs](plugins.md#background-jobs) for work that can finish
+after the current callback returns.
+
+## Permission, bus and server grants
+
+Use `permissions::has`, `permissions::meta` and `permissions::groups` with
+a player UUID. `permissions::list_groups()` returns all definitions as JSON.
+[Permission edits](permissions.md) require the grant for that operation.
+
+| Rust call | Explicit grant |
 | --- | --- |
-| `&str`, `String` | plain text |
-| `text::mini(..)`, `text::legacy(..)`, `text::message(..)`, `text::Component` | JSON text |
-| `serde_json::Value` | JSON text |
-| `Text::json(string)` | JSON text you already hold as a string |
+| `permissions::set(uuid, "chat.read", Some(true))` | `permissions.set` |
+| `permissions::add_group(uuid, "guide", Some(expiry))` | `permissions.add-group` |
+| `permissions::remove_group(uuid, "guide")` | `permissions.remove-group` |
+| `permissions::set_meta(uuid, "color", Some("blue"), None, None)` | `permissions.set-meta` |
 
-```rust
-use rift_plugin::{Action, Suggestion, TitleSpec, players, text};
+Use `None` for a permanent entry, or provide absolute Unix seconds.
+Passing `None` as the value removes a direct node or metadata entry.
+The fourth argument of `set_meta` accepts a JSON context object as
+`Option<&str>`. Omitting it selects global metadata.
 
-players::message(&ctx.uuid, "Shown <exactly> as written")?;
+Grant `bus.request` to call `bus::request("game.echo", payload, 100)` on
+the primary or a worker. Choose a separate responder and a positive timeout
+in milliseconds. `bus::stream_publish(subject, payload)` requires
+`bus.stream-publish` and returns the sequence number when exactly one
+[stream](messaging.md) matches. Both calls share the remaining hook budget.
+Rift accepts 1 through 60000 ms and reserves at least 100 ms to finish
+guest work. A call may time out earlier or fail immediately when little
+time remains.
 
-// Rift markup, written as {"mini": "...", "args": {...}}; see docs/text.md.
-let welcome = text::mini("<gold>Welcome, <player>!</gold> <gray><click:run_command:/spawn>[Spawn]")
-    .arg("player", &ctx.name)                                // shown as written, never parsed
-    .arg_component("rank", text::legacy("&c[Admin]"));       // a component argument
-players::message(&ctx.uuid, welcome)?;
+Use `servers::control("servers", "{}")` with `servers.control` for a JSON
+inventory. `"groups"` and `"templates"` accept the same empty object.
+`servers::control("nodes", "{}")` uses the same plugin grant. A console
+or HTTP operator also needs the `servers` permission to list nodes.
+Call `servers::create` with a group, `servers::start`, `servers::stop` and
+`servers::remove` with an instance name, and `servers::download` with
+a template. Each returns the operator receipt and requires the matching
+grant, such as `servers.start`. Calling `servers::control` for an action
+requires the action's grants as well. Limit the JSON object to 8 KiB
+and make the call from an active primary callback. See the
+[operation list](plugins.md#server-controls) for status, nodes, drain
+and the other control grants.
 
-// A style argument wraps what the template puts inside <team>...</team>.
-let tag = text::mini("<team>[<tag>]</team> <name>")
-    .arg_style("team", "<#55ffff><bold>")
-    .arg("tag", "RED")
-    .arg("name", &ctx.name);
+## Defer a player decision
 
-// A message from the plugin's messages.toml, written as {"message": "...", "args": {...}}.
-players::message(&ctx.uuid, text::message("invited").arg("from", "Alex"))?;
+The primary can defer a login, initial server choice, transfer check,
+command, chat or kick. To let a worker compute the answer, enable
+`background = true` and grant `background.run`, `background.defer` and
+`background.resolve`. Store a `HashMap<u64, u64>` on your plugin.
 
-// Text you splice into markup yourself: `<` becomes `\<` and `\` becomes `\\`.
-let safe = text::mini(format!("<gray>{}", text::escape(&motd_line)));
+1. In the hook, call `background::run(payload)`. On submission failure,
+   return a normal decision immediately.
+2. Call `background::defer()`. Store the returned ticket under the job
+   handle and return `Action::Continue`. After a successful deferral the
+   host ignores the hook's return value.
+3. Implement `work` in the worker. In the primary's `job_done`, remove
+   the ticket by handle and call `background::resolve(ticket, action)`
+   for either success or failure. Ignore completions without a ticket.
 
-// Legacy codes, written as {"legacy": "...", "marker": "&"}; `.marker('§')` for another marker.
-players::title(
-    &ctx.uuid,
-    &TitleSpec::new(text::mini("<green>Lobby")).subtitle(text::legacy("&7Have fun")),
-)?;
-players::tab_list(&ctx.uuid, Some(text::mini("<gold>Rift").into()), Some("Have fun".into()))?;
+Resolve within one second of admission, including queue time. An expired,
+unknown or answered ticket returns `Ok(false)`. A job does not extend
+this deadline.
 
-// A component field by field (1.21.5 spellings; Rift converts for older clients).
-let accept = text::Component::text("[Accept]")
-    .color("green")
-    .bold()
-    .run_command("/party accept Alex")
-    .hover_text("Join Alex's party")
-    .extra(" or ignore it");
-let reply = Action::message(accept);
+## Verify the example
 
-let tip = Suggestion::new("lobby").tooltip(text::mini("<gray>The <aqua>main</aqua> lobby"));
+The [integration test](../tests/sdk_rust.py) runs the compiled guest on
+the paired executables. It checks acknowledgments on a live Minecraft
+connection, operator commands, permission to import each history function,
+localization across reconnects, inherited groups, markup previews,
+the running version and menu state across settings reloads and restarts.
 
-// Other contents, styles and events.
-let joined = text::Component::translate("multiplayer.player.joined")
-    .with(text::Component::text("Alex").color("yellow"))
-    .fallback("Alex joined");
-let head = text::Component::head("Alex").hat(false).hover_entity("minecraft:player", &uuid);
-let diamond = text::Component::sprite("item/diamond")
-    .shadow("#000000", 0.5)
-    .hover_item("minecraft:diamond", 3);
+```sh
+make -C sdk/rust test docs
+make -C examples/plugins/rust
+python3 tests/sdk_rust.py --binary build/rift --guest build/sdk/rust/welcome.wasm
 ```
-
-- `players::message`, `action_bar`, `kick` and `broadcast` take the text
-  directly. `players::tab_list` takes `Option<Text>` for header and footer
-  (both `None` restores the configured tab list). `players::title` and
-  `players::boss_bar` take the records.
-- `text::mini` takes `arg` (shown as written), `arg_component` and
-  `arg_style` (a [style argument](text.md#style-arguments): markup made only of formatting
-  tags). `text::message(key)` takes the same three. A message comes from the
-  plugin's `messages.toml`; see [plugin messages](text.md#plugin-messages).
-- `text::escape(&str)` escapes text for splicing into markup. An argument
-  needs no escaping.
-- `text::render(text, language)`, `text::plain`, `text::to_legacy` and
-  `text::to_mini` (the contract's `text` interface) ask Rift to convert text, with
-  markup, legacy codes and the plugin's messages resolved in `language`
-  (`Some("de")`) or the default. They take `impl Into<Text>` and return
-  `Result<String, String>`: compact JSON, the words, `§` codes or markup.
-  Use them for text that leaves through a bus payload, an HTTP response or
-  a log line, and in `init` to check a template from the configuration:
-
-  ```rust
-  // In init: a bad template in the configuration fails the start.
-  text::render(text::mini(&config.greeting), None)?;
-  // The plugin's own message `created` without formatting, in German.
-  let line = text::plain(text::message("created"), Some("de"))?;
-  ```
-- `text::Component` builds a component:
-
-  | Kind | Methods |
-  | --- | --- |
-  | Content | `text(s)`, `translate(key)` with `with(arg)` and `fallback(s)`, `keybind(key)`, `sprite(sprite)` with `atlas(atlas)`, `head(name)` with `hat(false)` |
-  | Style | `color`, `bold`, `italic`, `underlined`, `strikethrough`, `obfuscated`, `decoration(name, on)` (`decoration("italic", false)` turns it off), `font(id)`, `shadow("#rrggbb", opacity)`, `insertion` |
-  | Click | `run_command`, `suggest_command`, `open_url`, `copy_to_clipboard`, `change_page(page)` |
-  | Hover | `hover_text` (plain), `hover` (a component), `hover_item(id, count)`, `hover_entity(type, uuid)`, `hover_entity_named(type, uuid, name)` |
-  | Other | `extra` (a child), `field(key, value)` (any other key) |
-
-  Sprites and heads need 1.21.9 or newer; older clients drop them.
-- Every builder implements `Display` (its JSON) and converts into
-  `serde_json::Value`, so builders nest.
-
-Rift reads markup only from an explicit `mini` object. A string is always
-shown as written, also as JSON text
-(`Action::message(serde_json::json!("<red>hi"))`). Pass player input as plain
-text or as `arg`, never by formatting it into the markup. The tags are listed
-in [Styled text](text.md).
-
-## Commands
-
-```rust
-Registration::new()
-    .command(
-        CommandSpec::new("whois")
-            .aliases(["who", "seen"])
-            .permission("staff.whois")
-            .suggest(SuggestKind::Players)
-            .console(),
-    )
-    .hooks([Hook::Command])
-```
-
-[Commands](plugin-events.md#commands) has the rules for names, aliases and
-console runs. In Rust:
-
-- `aliases` takes at most 16 names. `ctx.command` is always the command's own
-  name, whichever was typed.
-- Without `permission`, or with an empty node, every player may see and run
-  the command.
-- `console()` lets operators run the command with `rift admin plugins run`.
-  `ctx.console` is then true, `ctx.connection_id` is 0, `ctx.uuid` is empty
-  and `ctx.name` is `CONSOLE`; a `message` answer goes to the operator.
-- `ctx.language` is the language Rift's own messages use for the player.
-
-## Chat and kick
-
-`Plugin::chat` handles the [`chat`](plugin-events.md#chat) event and
-`Plugin::kick` the `kick` event. Rift delivers both only to a registration that
-lists them; an empty hook list does not include them. With signed chat, the
-first deny costs that player their
-[chat signing](plugin-events.md#denying-costs-the-player-chat-signing).
-
-```rust
-use rift_plugin::{Action, ChatAttempt, ChatKind, Context, Hook, Plugin, Registration};
-
-#[derive(Default)]
-struct Mute {
-    muted: Vec<String>,
-}
-
-impl Plugin for Mute {
-    fn init(&mut self, _config: &str) -> Result<Registration, String> {
-        Ok(Registration::new().hooks([Hook::Chat, Hook::Kick]))
-    }
-
-    fn chat(&mut self, attempt: ChatAttempt) -> Action {
-        if attempt.kind == ChatKind::Message && self.muted.contains(&attempt.ctx.uuid) {
-            return Action::deny("You are muted.");
-        }
-        Action::Continue
-    }
-
-    fn kick(&mut self, ctx: Context) -> Action {
-        match ctx.reason.as_deref() {
-            Some(reason) if reason.contains("restarting") => Action::server("lobby"),
-            _ => Action::Continue,
-        }
-    }
-}
-
-rift_plugin::export!(Mute);
-```
-
-| Hook | Input | Answers |
-| --- | --- | --- |
-| `chat` | `attempt.text` is the message, or the command line without its slash. For a command, `attempt.ctx.command` is the root name and `attempt.ctx.args` the rest | `Action::Continue` or `Action::deny` |
-| `kick` | `ctx.server` is the backend and `ctx.reason` its reason without formatting | `Action::Continue` leaves the kick to `network.on_kick`, `Action::deny` disconnects the player with the text, `Action::server` moves them there |
-
-## Background work
-
-[Background work](plugin-events.md#background-work) explains the model and
-its rules. Workers need `[background]` in the manifest.
-
-In Rust a worker is another instance of the component whose state is its own
-`Default` value. It runs `Plugin::work_init` once, with the plugin
-configuration, and then `Plugin::work` once per job. The result returns to the
-main instance through `Plugin::job_done`.
-
-```rust
-use rift_plugin::{Action, Context, Hook, Plugin, Registration, background};
-use std::collections::HashMap;
-
-#[derive(Default)]
-struct Bans {
-    /// Main instance: job handle to the ticket of the login waiting for it.
-    waiting: HashMap<u64, u64>,
-}
-
-impl Plugin for Bans {
-    fn init(&mut self, _config: &str) -> Result<Registration, String> {
-        Ok(Registration::new().hooks([Hook::Login]))
-    }
-
-    fn login(&mut self, ctx: Context) -> Action {
-        let Ok(ticket) = background::defer() else {
-            return Action::deny("Try again in a moment.");
-        };
-        match background::run(ctx.uuid.as_bytes()) {
-            Ok(job) => {
-                self.waiting.insert(job, ticket);
-            }
-            Err(_) => {
-                let _ = background::resolve(ticket, Action::deny("Try again in a moment."));
-            }
-        }
-        Action::Continue // ignored: the answer is the one given to `resolve`
-    }
-
-    fn job_done(&mut self, job: u64, outcome: Result<Vec<u8>, String>) {
-        let Some(ticket) = self.waiting.remove(&job) else { return };
-        let action = match outcome {
-            Ok(reason) if reason.is_empty() => Action::Continue,
-            Ok(reason) => Action::deny(String::from_utf8_lossy(&reason).into_owned()),
-            Err(_) => Action::deny("Try again in a moment."),
-        };
-        let _ = background::resolve(ticket, action);
-    }
-
-    // On a worker: the slow lookup. An empty answer means "not banned".
-    fn work(&mut self, uuid: Vec<u8>) -> Result<Vec<u8>, String> {
-        let uuid = String::from_utf8(uuid).map_err(|error| error.to_string())?;
-        Ok(std::fs::read(format!("/data/bans/{uuid}")).unwrap_or_default())
-    }
-}
-
-rift_plugin::export!(Bans);
-```
-
-- `background::resolve` returns `Ok(false)` when the answer came after the
-  hook's deadline.
-- `Plugin::job_done` gets `Err` with the error `work` returned, or the host's
-  reason. Without a `work` implementation every job fails with
-  `this plugin has no background work`.
-- `background::is_worker()` tells the two kinds of instance apart in code they
-  share.
-
-## Players, languages and groups
-
-[The player directory and languages](plugin-events.md#the-player-directory-and-languages)
-describes the records and the language rules. In Rust:
-
-- `players::get` and `players::list` return `PlayerInfo` with the player's
-  `ip`, profile `properties`, `visible_to`, `locale` and `language`. `locale`
-  is `None` while Rift does not know it: always in `login`, and in `join` for
-  clients before 1.20.2.
-- `players::lookup` and `players::search` return `PlayerRecord` with `uuid`,
-  `name`, `first_seen`, `last_seen`, `last_ip`, `last_server`, `online` and
-  `language`.
-- `players::set_language(target, Some("de_de"))` returns whether the player
-  is known; `None` goes back to the client's locale.
-
-```rust
-// A UUID, or the last name, case-insensitive.
-if let Some(record) = players::lookup("Alex")? {
-    if !record.online {
-        log::info!("{} was last seen on {}", record.name, record.last_server);
-    }
-}
-let recent = players::search("al", 10)?; // by name prefix, most recently seen first, 1..=100
-```
-
-`permissions::add_group` takes an optional expiry in Unix seconds; a new
-expiry replaces an earlier one:
-
-```rust
-let month = meta::time() as u64 + 30 * 24 * 3600;
-permissions::add_group(&ctx.uuid, "vip", Some(month))?; // for 30 days
-permissions::add_group(&ctx.uuid, "builder", None)?;    // until removed
-```
-
-## Gotchas
-
-- **Rust's standard library imports WASI `@0.2.9`.** The component imports a
-  few WASI 0.2 interfaces (stdio, environment, exit, clocks) at the patch
-  version Rust records. Rift links them semver-compatibly, so this needs no
-  action. A host that matched WASI versions exactly would refuse the
-  component.
-- **Panics trap.** A panic ends the call and marks the instance failed; Rift
-  applies `on_failure` to that call and restarts the instance according to
-  `failure.restart`. Return errors from `init` and `reload` instead.
-- **Deadlines interrupt.** Guest code still running at its deadline is
-  interrupted and the instance is restarted, because it may have left its
-  state half-changed. Move slow work to
-  [background workers](#background-work).
-- **Single-threaded.** Do not spawn threads; the host never calls one instance
-  concurrently, so `&mut self` needs no locking.
-- **List your hooks.** `Registration::hooks` should name exactly the hooks you
-  implement. An empty list costs a call per event.
-- **No `wasi:http` helper.** Use `rift.servers`/`bus` for Rift work; outbound
-  HTTP needs `network = true` and a `wasi:http` client crate.

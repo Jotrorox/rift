@@ -1,0 +1,69 @@
+// Two exact collision chains refer to stable seat numbers. An owner
+// retiring or replacing its slot never moves another player's identity.
+// At saturation each bucket holds eight entries on average. The head
+// tables occupy 16 MiB together, and links live only in mapped seat pages.
+use players
+use str
+use wire
+
+const SEATS: usize = SLOTS * players.MAX
+const BUCKETS: usize = 1 << 21
+static var NAMES: [u32; BUCKETS] = [0; BUCKETS]
+static var UUIDS: [u32; BUCKETS] = [0; BUCKETS]
+
+fn bucket(value: &[u8]) -> usize { str.hash(value) as usize % BUCKETS }
+
+fn duplicate(identity: &Identity) -> bool {
+    var link = NAMES[bucket(&identity.name)]
+    while link != 0 {
+        let s = seat_at(link as usize - 1)
+        if wire.equal(&identity.name, &s.identity.name) { return true }
+        link = s.name_next
+    }
+    link = UUIDS[bucket(&identity.uuid)]
+    while link != 0 {
+        let s = seat_at(link as usize - 1)
+        if wire.equal(&identity.uuid, &s.identity.uuid) { return true }
+        link = s.uuid_next
+    }
+    false
+}
+
+fn insert_claim(i: usize, s: &mut Seat) {
+    let name = bucket(&s.identity.name)
+    let uuid = bucket(&s.identity.uuid)
+    s.name_next = NAMES[name]
+    s.uuid_next = UUIDS[uuid]
+    NAMES[name] = (i + 1) as u32
+    UUIDS[uuid] = (i + 1) as u32
+}
+
+fn unlink_claim(head: u32, target: u32, next: u32, name: bool) -> u32 {
+    if head == target { return next }
+    var link = head
+    while link != 0 {
+        var s = seat_at(link as usize - 1)
+        let child = if name { s.name_next } else { s.uuid_next }
+        if child == target {
+            if name { s.name_next = next } else { s.uuid_next = next }
+            write_seat(link as usize - 1, s)
+            break
+        }
+        link = child
+    }
+    head
+}
+
+fn erase_claim(i: usize, s: &Seat) {
+    if !LIVE.claims { return }
+    let name = bucket(&s.identity.name)
+    let uuid = bucket(&s.identity.uuid)
+    NAMES[name] = unlink_claim(NAMES[name], (i + 1) as u32, s.name_next, true)
+    UUIDS[uuid] = unlink_claim(UUIDS[uuid], (i + 1) as u32, s.uuid_next, false)
+}
+
+fn reset_claims() {
+    if LIVE.claims && seat_count() > 0 {
+        for i in 0..BUCKETS { NAMES[i] = 0; UUIDS[i] = 0 }
+    }
+}

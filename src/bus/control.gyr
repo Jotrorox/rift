@@ -1,0 +1,97 @@
+// Expose the operator actions that do not export local files. Arguments
+// are individual tokens so no extra command can be appended to a name.
+use admin
+use cluster
+use config
+use control
+use encoding.json
+use fmt
+use plugins
+use str
+
+fn plugin_request(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> bool {
+    let action = req.get("action")
+    if !action.exists() || str.eq(action.as_str().unwrap_or(""), "list") { config.plugins(out); return true }
+    let name = req.get("name").as_str().unwrap_or("")
+    if name.len() == 0 { return false }
+    match action.as_str().unwrap_or("") {
+        "status" => config.plugin_status(name, out),
+        "logs" => config.plugin_logs(name, out),
+        "restart" => {
+            let accepted = !control.DRAINING && plugins.request_restart(name, &p.name)
+            boolean(out, accepted)
+            true
+        }
+        _ => false,
+    }
+}
+
+fn cluster_request(req: json.Value, out: &mut [u8; >..]) -> bool {
+    let command = req.get("command")
+    let op = if command.exists() { command.as_str().unwrap_or("") } else { "status" }
+    match op {
+        "status" | "members" | "players" | "add" | "promote" | "demote" | "remove" | "replace" | "leave" | "verify" | "transfer-leader" => {}
+        _ => return false,
+    }
+    var line: [u8; ..1024] = []
+    line.extend("cluster ")
+    line.extend(op)
+    let args = req.get("args")
+    if args.exists() {
+        if !args.is_array() || args.len() > 5 { return false }
+        var values = args.iter()
+        while let Some(value) = values.next() {
+            let word = value.as_str().unwrap_or("")
+            if word.len() == 0 || line.len() + word.len() >= 1024 { return false }
+            for c in word { if c <= 32 || c >= 127 { return false } }
+            line.push(b' ')
+            line.extend(word)
+        }
+    }
+    cluster.command(&line, out)
+}
+
+fn control_result(p: &Principal, subject: &[u8], req: json.Value, ok: bool, actor: &[u8] = "") {
+    if !str.starts_with(subject, "rift.control.") { return }
+    let op = &subject[13..subject.len()]
+    match op {
+        "status" | "nodes" | "templates" | "groups" | "servers" => return,
+        "plugins" => if !str.eq(req.get("action").as_str().unwrap_or(""), "restart") { return },
+        "cluster" => {
+            let command = req.get("command").as_str().unwrap_or("status")
+            if str.eq(command, "status") || str.eq(command, "members") || str.eq(command, "players") { return }
+        }
+        "maintenance" | "drain" | "transfer" | "reload" | "sync" | "download" | "start" | "stop" | "restart" | "create" | "remove" => {}
+        _ => return,
+    }
+    let field: &[u8] = match op {
+        "create" => "group",
+        "drain" | "transfer" => "backend",
+        "cluster" => "command",
+        "sync" => "source",
+        "download" => "template",
+        _ => "name",
+    }
+    let target = req.get(field).as_str().unwrap_or("")
+    if actor.len() > 0 {
+        record_control(actor, op, target, ok)
+    } else {
+        audit(p, subject, ok, target)
+        control_event(op, ok)
+    }
+}
+
+fn control_event(op: &[u8], ok: bool) {
+    let event = fmt.text(n = 96, "{{\"command\":\"{}\",\"ok\":{}}}", op, ok)
+    config.emit_event("control", event.bytes())
+}
+
+fn audit(p: &Principal, subject: &[u8], ok: bool, target: &[u8] = "") {
+    audit_as(&p.name, subject, ok, target)
+}
+
+fn audit_as(name: &[u8], subject: &[u8], ok: bool, target: &[u8]) {
+    if !str.starts_with(subject, "rift.") || !valid_name(subject) || !valid_name(name) { return }
+    let actor = fmt.text(n = 72, "bus:{}", name)
+    admin.record_service(actor.bytes(), &subject[5..subject.len()], target, if ok { 200 } else { 400 })
+}

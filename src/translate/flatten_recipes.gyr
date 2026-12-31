@@ -1,0 +1,190 @@
+// Recipe IDs were local integers in 1.12. The two orientations use
+// distinct indexes. An older backend declares its own recipes under
+// their 1.12 names. A newer backend may use renamed or custom recipes.
+use link.Fault
+use str
+use wire
+
+fn flatten_recipe_stack(r: &mut Reader) -> i32 {
+    let item = int16(r)
+    if item == 65535 { return -1 }
+    if item >= 785 { r.bad = true; return -1 }
+    skip(r, 1)
+    nbt(r, true)
+    item as i32
+}
+
+fn flatten_declarations(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    flatten_purge(t, r, FLATTEN_ALIAS)?
+    var used: [bool; 443] = [false; 443]
+    for _i in 0..count(r, 65536) {
+        let name = string(r)
+        let kind = flatten_bare(string(r))
+        if r.bad { return Err(Fault.Invalid) }
+        let smelt = flatten_equal(kind, "smelting")
+        var ingredients: usize = 0
+        if flatten_equal(kind, "crafting_shaped") {
+            let width = count(r, 1024)
+            let height = count(r, 1024)
+            ingredients = width * height
+            let _ = string(r)
+        } else if flatten_equal(kind, "crafting_shapeless") {
+            let _ = string(r)
+            ingredients = count(r, 1024)
+        } else if smelt {
+            let _ = string(r)
+            ingredients = 1
+        } else if str.starts_with(kind, "crafting_special_") { continue } else { return Err(Fault.Invalid) }
+        for _j in 0..ingredients {
+            for _k in 0..count(r) {
+                let _ = flatten_recipe_stack(r)
+                if r.bad { return Err(Fault.Invalid) }
+            }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        let result = flatten_recipe_stack(r)
+        if r.bad { return Err(Fault.Invalid) }
+        if smelt { skip(r, 4); let _ = vint(r); continue }
+        if result < 0 || name.len() > 1024 || flatten_lookup(FLATTEN_NEW_RECIPES, flatten_bare(name)) >= 0 { continue }
+        for j in 0..FLATTEN_RESULTS.n {
+            if used[j] || flatten_named_short(FLATTEN_RESULTS.base + 2 * j) != result as usize { continue }
+            if t.cached < 983040 { flatten_record(t, FLATTEN_ALIAS, j, name)? }
+            used[j] = true
+        }
+    }
+    r.mark = r.at
+    Ok(())
+}
+
+fn flatten_recipe_key(r: &Reader, id: i32) -> &[u8] {
+    if r.target == 393 && r.source == 340 {
+        var p = r.end
+        while p < r.bytes.len() {
+            if r.bytes[p] == FLATTEN_ALIAS && flatten_record_key(r, p) as i32 == id {
+                return &r.bytes[p + 6..flatten_record_end(r, p)]
+            }
+            p = flatten_record_end(r, p)
+        }
+    }
+    ""
+}
+
+fn flatten_write_key(out: &mut [u8; >..], name: &[u8]) {
+    wire.put_varint(out, name.len() as i32 + 10)
+    out.extend("minecraft:")
+    out.extend(name)
+}
+
+fn flatten_legacy_list(r: &mut Reader) {
+    let at = r.at
+    let size = count(r, 65536)
+    let pos = reserve(r, at)
+    var kept: usize = 0
+    var emitted: [bool; 443] = [false; 443]
+    // A server can unlock thousands of recipes in a single packet.
+    // Scan the shared tab/recipe cache once, keeping only alias offsets.
+    var aliases: [usize; ..443] = []
+    var p = r.end
+    while p < r.bytes.len() {
+        if r.bytes[p] == FLATTEN_ALIAS {
+            if aliases.len() >= 443 { r.bad = true; return }
+            aliases.push(p)
+        }
+        p = flatten_record_end(r, p)
+    }
+    for _i in 0..size {
+        if r.source == 340 {
+            let id = vint(r)
+            let name = flatten_name(FLATTEN_OLD_RECIPES, id)
+            if name.len() != 0 { flatten_write_key(r.out, name); kept += 1 }
+        } else {
+            let name = string(r)
+            let id = flatten_lookup(FLATTEN_NEW_RECIPES, flatten_bare(name))
+            if id >= 0 {
+                if !emitted[id as usize] {
+                    wire.put_varint(r.out, id)
+                    emitted[id as usize] = true
+                    kept += 1
+                }
+            } else {
+                for offset in aliases {
+                    let end = flatten_record_end(r, offset)
+                    if flatten_equal(&r.bytes[offset + 6..end], name) {
+                        let found = flatten_record_key(r, offset)
+                        if !emitted[found] {
+                            wire.put_varint(r.out, found as i32)
+                            emitted[found] = true
+                            kept += 1
+                        }
+                    }
+                }
+            }
+        }
+        if r.bad { return }
+    }
+    r.mark = r.at
+    finish_count(r, pos, kept)
+}
+
+fn flatten_legacy_recipes(t: &mut State, r: &mut Reader, id: u8, down: bool) -> Result<(), Fault> {
+    if id == 84 { return flatten_declarations(t, r) }
+    let old = r.source == 340
+    if id == 52 {
+        let action = vint(r)
+        if action < 0 || action > 2 { return Err(Fault.Invalid) }
+        r.out.push(if old { 52 } else { 49 })
+        r.out.push(action as u8)
+        let open = flag(r)
+        let filter = flag(r)
+        r.out.extend(&[open as u8, filter as u8])
+        if old { r.out.extend(&[0, 0]) } else { let _ = flag(r); let _ = flag(r) }
+        r.mark = r.at
+        flatten_legacy_list(r)
+        if action == 0 { flatten_legacy_list(r) }
+        return Ok(())
+    }
+    var window: u8 = 0
+    if id == 27 {
+        let kind = vint(r)
+        if kind == 1 {
+            let open = flag(r)
+            let filter = flag(r)
+            r.out.extend(&[if old { 27 } else { 23 }, 1, open as u8, filter as u8])
+            if old { r.out.extend(&[0, 0]) } else { let _ = flag(r); let _ = flag(r) }
+            r.mark = r.at
+            return Ok(())
+        }
+        if kind != 0 { return Err(Fault.Invalid) }
+    } else { window = byte(r) }
+    let table = if old == down { FLATTEN_OLD_RECIPES } else { FLATTEN_NEW_RECIPES }
+    var recipe: i32 = -1
+    if old {
+        recipe = if id == 27 { int32(r) } else { vint(r) }
+    } else {
+        let name = string(r)
+        recipe = flatten_lookup(table, flatten_bare(name))
+        if recipe < 0 && down {
+            var p = r.end
+            while p < r.bytes.len() {
+                let end = flatten_record_end(r, p)
+                if r.bytes[p] == FLATTEN_ALIAS && flatten_equal(&r.bytes[p + 6..end], name) {
+                    recipe = flatten_record_key(r, p) as i32
+                    break
+                }
+                p = end
+            }
+        }
+    }
+    let all = id == 22 && flag(r)
+    r.mark = r.at
+    let key = flatten_name(table, recipe)
+    if key.len() == 0 || r.bad { return Ok(()) }
+    let code: u8 = if id == 45 { if old { 45 } else { 43 } } else if id == 22 { if old { 22 } else { 18 } } else if old { 27 } else { 23 }
+    r.out.extend(&[code, window])
+    if old {
+        let alias = flatten_recipe_key(r, recipe)
+        if alias.len() > 0 { wire.put_string(r.out, alias) } else { flatten_write_key(r.out, key) }
+    } else if id == 27 { put_bits(r.out, recipe as u32) } else { wire.put_varint(r.out, recipe) }
+    if id == 22 { r.out.push(all as u8) }
+    Ok(())
+}

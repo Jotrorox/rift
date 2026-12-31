@@ -1,186 +1,243 @@
 #!/usr/bin/env python3
-"""Stage, archive and smoke-test a native release executable.
-
-Each platform produces two release assets: the standalone executable, and an
-archive holding that executable with the README, licenses, docs/ and examples/.
-"""
+"""Build a deterministic, self-contained Rift source or binary distribution."""
 
 import argparse
-from pathlib import Path, PurePosixPath
+import gzip
+import hashlib
+import io
+import mmap
+from pathlib import Path
 import platform
 import re
-import shutil
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
 import zipfile
 
+
 ROOT = Path(__file__).resolve().parents[1]
-PLATFORMS = {
-    "linux-x86_64": ("Linux", "x86_64"),
-    "linux-aarch64": ("Linux", "aarch64"),
-    # Statically linked; built in Alpine and staged from the same path.
-    "linux-x86_64-musl": ("Linux", "x86_64"),
-    "linux-aarch64-musl": ("Linux", "aarch64"),
-    "macos-aarch64": ("Darwin", "arm64"),
-    "windows-x86_64": ("Windows", "AMD64"),
-}
-# Tracked files under these paths go into every archive, beside the executable.
-PACKAGED = ("README.md", "LICENSE", "THIRD_PARTY_NOTICES", "docs", "examples")
-LINK = re.compile(r"\]\(([^)\s]+)\)")
+VERSION = (ROOT / "VERSION").read_text().strip()
+TARGETS = ("linux-x86_64", "linux-aarch64", "linux-x86_64-musl", "linux-aarch64-musl",
+           "macos-aarch64", "windows-x86_64")
+# The source is small enough to ship with the binaries. The archive can be
+# rebuilt and all relative links to the operator guides and examples work.
+FILES = (
+    "README.md", "LICENSE", "THIRD_PARTY_NOTICES", "CHANGELOG.md", "SECURITY.md", "VERSION",
+    "gyr.toml", "gyr.lock", "gyr.version", "Makefile",
+    "scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/gyr-tls-ip.patch",
+    "scripts/java-maven.py", "scripts/build-musl", "scripts/link-musl.py",
+    "scripts/build-luajit.py", "scripts/luajit-COPYRIGHT",
+    "scripts/musl-COPYRIGHT", "scripts/musl-ZIG-LICENSE",
+    "scripts/gyr-compiler.patch", "scripts/gyr-io-capacity.patch", "scripts/gyr-sighup.patch", "scripts/gyr-raft-members.patch",
+    "scripts/gyr-raft-windows.patch", "scripts/gyr-quic-poll.patch", "scripts/gyr-wasi-host.patch", "scripts/gyr-wasm-memory.patch",
+    "scripts/check-docs.py", "scripts/package.py", "scripts/test.py", "scripts/build-test-proxy.py", "scripts/verify-package.py",
+    "scripts/nightly.py", "scripts/release.py",
+    "site/README.md", "site/package.json", "site/package-lock.json",
+    "process_guard/gyr.toml",
+    "database/gyr.toml", "database/gyr.lock", "database/protocol/gyr.toml",
+    "components/gyr.toml", "components/gyr.lock", "components/protocol/gyr.toml",
+    "components/tests/guard.wat", "components/tests/guard.wasm",
+    "components/tests/host.wat", "components/tests/host.wasm",
+    "components/tests/jobs.wat", "components/tests/jobs.wasm", "components/tests/http.wit", "wit/rift-plugin.wit",
+    "java/gradlew", "java/gradlew.bat", "java/gradle/wrapper/gradle-wrapper.jar",
+    "java/gradle/wrapper/gradle-wrapper.properties", "java/settings.gradle.kts", "java/build.gradle.kts",
+    "adapters/pumpkin/Cargo.toml", "adapters/pumpkin/Cargo.lock",
+    "sdk/c/rift.h", "sdk/c/rift_plugin_defaults.c", "sdk/c/build.sh",
+    "sdk/go/go.mod", "sdk/go/go.sum", "sdk/go/regenerate.sh", "sdk/go/Makefile",
+    "sdk/backend/Cargo.toml", "sdk/backend/Cargo.lock",
+    "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock",
+    "examples/plugins/go/go.mod", "examples/plugins/go/go.sum",
+    "examples/plugins/rust/Cargo.toml", "examples/plugins/rust/Cargo.lock",
+    "examples/compose.yaml", "examples/cluster/rift-cluster.service", "examples/cluster/rift-witness.service",
+    "examples/Dockerfile", "examples/Dockerfile.dockerignore", "examples/rift.service", "examples/rift-node.service",
+    "examples/rift.lua", "examples/admin.lua",
+    "examples/online.lua", "examples/network.lua", "examples/permissions.lua", "examples/services.lua",
+    "examples/managed.lua", "examples/messaging.lua", "examples/cluster/alpha.lua",
+    "examples/cluster/bravo.lua", "examples/cluster/charlie.lua", "examples/cluster/lua/local_cluster.lua",
+    "examples/cluster/lua/game_hosts.lua",
+    "tests/dashboard/package.json", "tests/dashboard/package-lock.json", "tests/dashboard/check.cjs",
+    "tests/minecraft_data.json", "tests/fixtures/protocols.xz", "tests/fixtures/luckperms-export.json",
+    "tests/servers.json", "tests/requirements-quic.txt", "tests/fixtures/permissions/README.md",
+    "tests/fixtures/README.md", "tests/fixtures/translate_registries.xz",
+    "scripts/fetch_velocity.py", "tests/velocity.json", "tests/online_plugins.json",
+    "tests/real_client_tools.json", "tests/REAL_CLIENT.md", "tests/fixtures/real-client/GameplayProbe.java",
+    "tests/fixtures/online-plugin/plugin.yml", "tests/fixtures/online-plugin/RiftOnlineProbe.java",
+)
+PATTERNS = (
+    "site/*.mjs", "site/assets/*",
+    "components/src/*.lua", "components/support/*.gyr",
+    "docs/*.md", "src/**/*.gyr", "components/src/*.gyr", "components/protocol/src/*.gyr",
+    "process_guard/src/**/*.gyr",
+    "database/src/**/*.gyr", "database/protocol/src/**/*.gyr",
+    "java/*/build.gradle.kts", "java/*/src/**/*.java", "java/*/src/*/resources/*.yml",
+    "java/*.md", "adapters/pumpkin/*.md", "adapters/pumpkin/src/**/*.rs", "adapters/pumpkin/examples/*.rs",
+    "sdk/backend/*/*.toml", "sdk/backend/*/src/**/*.rs", "sdk/backend/*/tests/**/*.rs",
+    "sdk/backend/*/examples/*.rs", "sdk/backend/ffi/include/*.h", "sdk/backend/ffi/tests/c/*.c",
+    "sdk/*/*.md", "sdk/*/Makefile", "sdk/go/**/*.go", "sdk/go/**/*.s", "sdk/rust/src/**/*.rs", "sdk/rust/tests/*.rs",
+    "examples/plugins/*/Makefile", "examples/plugins/**/*.lua", "examples/plugins/**/*.md",
+    "examples/plugins/c/*.c", "examples/plugins/go/**/*.go", "examples/plugins/rust/src/**/*.rs",
+    "src/web/*.js", "src/web/*.html", "src/web/*.css", "src/web/*.svg",
+    "data/translation/*.nbt", "data/translation/*.bin", "data/translation/*.md", "tests/*.py", "tests/*.gyr",
+    "tests/fixtures/permissions/*.json", "tests/fixtures/guests/*.c", "tests/fixtures/*.gyr",
+    "tests/fixtures/paper/*.java", "tests/fixtures/paper/plugin.yml", "wit/deps/**/*.wit",
+)
 
 
-def omitted(name):
-    """Tracked files that stay online only."""
-    path = PurePosixPath(name)
-    # Cargo benchmark harnesses, not operator examples.
-    if path.parent == PurePosixPath("examples") and path.suffix == ".rs":
-        return True
-    # Raw benchmark samples (about 24 MB); docs/performance.md summarises them.
-    return path.parent == PurePosixPath("docs/performance") and name.endswith(".json.gz")
+EXECUTABLES = {"scripts/bootstrap-gyr", "scripts/prepare-std", "scripts/build-musl", "java/gradlew",
+               "sdk/c/build.sh", "sdk/go/regenerate.sh"}
 
 
-def contents(root):
-    """Return the archive member names for the documentation and examples."""
-    listed = subprocess.run(["git", "ls-files", "-z", "--", *PACKAGED], cwd=root,
-                            check=True, capture_output=True).stdout.decode()
-    names = sorted(name for name in listed.split("\0") if name and not omitted(name))
-    missing = [name for name in PACKAGED if not any(
-        entry == name or entry.startswith(name + "/") for entry in names)]
-    if missing:
-        raise RuntimeError(f"release archive inputs are not tracked: {missing}")
-    return names
+def native():
+    arch = platform.machine().lower()
+    cpu = {"arm64": "aarch64", "amd64": "x86_64"}.get(arch, arch)
+    system = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(platform.system())
+    return f"{system}-{cpu}"
 
 
-def archive_name(label):
-    return f"rift-{label}{'.zip' if label.startswith('windows') else '.tar.gz'}"
+def executable_target(path):
+    with path.open("rb") as f:
+        header = f.read(64)
+        if header.startswith(b"\x7fELF\x02\x01"):
+            machine = struct.unpack_from("<H", header, 18)[0]
+            return {62: "linux-x86_64", 183: "linux-aarch64"}.get(machine)
+        if header.startswith(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"):
+            return "macos-aarch64"
+        if header.startswith(b"MZ") and len(header) == 64:
+            f.seek(struct.unpack_from("<I", header, 60)[0])
+            if f.read(6) == b"PE\0\0\x64\x86":
+                return "windows-x86_64"
+    return None
 
 
-def create_archive(archive, root, executable, binary_name, names):
-    members = [(executable, binary_name)] + [(root / name, name) for name in names]
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
-            for path, name in members:
-                package.write(path, name)
-        return
+def check_executable(path, target, program):
+    host = target.removesuffix("-musl")
+    if not path or executable_target(path) != host:
+        raise ValueError(f"{program} must be a {target} executable")
+    # The pinned release compiler keeps only the selected branch of
+    # auth.configure. Check the image even for renamed or cross-built files.
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if image.find(b"A local test server will verify logins") >= 0:
+            raise ValueError("the session-test build cannot be distributed")
+        if program == "rift" and image.find(b"RIFT_TEST_SESSION_URL requires the session-test build") < 0:
+            raise ValueError("missing production session verifier in rift")
+    if target.endswith("-musl") and program == "rift-luajit":
+        # The interpreter is built by its own toolchain. Require an ELF
+        # executable without an interpreter or a dynamic section.
+        data = path.read_bytes()
+        offset = struct.unpack_from("<Q", data, 32)[0]
+        stride, count = struct.unpack_from("<HH", data, 54)
+        if stride != 56 or not count or any(
+                struct.unpack_from("<I", data, offset + i * stride)[0] in (2, 3) for i in range(count)):
+            raise ValueError("rift-luajit is not statically linked")
+    elif target.endswith("-musl"):
+        # Inspect the program headers, Gyr image, linked imports and TLS
+        # before packing and again after extracting the final archive.
+        subprocess.run([sys.executable, ROOT / "scripts/link-musl.py", host,
+                        "--verify", path, "--program", program], check=True)
 
-    def normalise(info):
-        info.uid = info.gid = 0
-        info.uname = info.gname = ""
-        info.mode = 0o755 if info.name == binary_name else 0o644
-        return info
 
-    with tarfile.open(archive, "w:gz") as package:
-        for path, name in members:
-            package.add(path, arcname=name, recursive=False, filter=normalise)
+def check_plugin(path):
+    """The Paper plugin that permissions = true installs must match this release."""
+    with zipfile.ZipFile(path) as jar:
+        manifest = jar.read("plugin.yml").decode()
+        if "io/github/jotrorox/rift/permissions/paper/RiftPermsPlugin.class" not in jar.namelist():
+            raise ValueError(f"{path} is not the shaded RiftPerms jar")
+    if not re.search(rf"^version: '?{re.escape(VERSION)}'?$", manifest, re.MULTILINE):
+        raise ValueError(f"{path} belongs to another version")
 
 
-def extract(archive, directory):
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as package:
-            package.extractall(directory)
+def locked_inputs(paths):
+    """Keep the source archive rebuildable with all shipped lock files."""
+    for root in (ROOT, ROOT / "components", ROOT / "database"):
+        with (root / "gyr.lock").open("rb") as stream:
+            lock = tomllib.load(stream)
+        if lock.get("version") != 1:
+            raise ValueError(f"unrecognized Gyr lock format in {root}")
+        for item in lock.get("read", []):
+            path = (root / item["path"]).resolve()
+            if path not in paths:
+                raise ValueError(f"compile-time input missing from package: {path}")
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if path.stat().st_size != item["size"] or digest != item["sha256"]:
+                raise ValueError(f"compile-time input changed since the last Gyr build: {path}")
+
+
+def entries(target, binary, component, database=None, luajit=None, plugin=None):
+    if target != "source":
+        suffix = ".exe" if target.startswith("windows") else ""
+        for name, path in (("rift", binary), ("rift-component", component), ("rift-database", database),
+                           ("rift-luajit", luajit)):
+            check_executable(path, target, name)
+            yield name + suffix, path, 0o755
+        if plugin:
+            check_plugin(plugin)
+            yield f"RiftPerms-{VERSION}.jar", plugin, 0o644
+    paths = {ROOT / file for file in FILES}
+    for pattern in PATTERNS:
+        paths.update(ROOT.glob(pattern))
+    locked_inputs(paths)
+    for path in sorted(paths):
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(ROOT):
+            raise ValueError(f"invalid distribution input {path}")
+        key = path.relative_to(ROOT).as_posix()
+        yield key, path, 0o755 if key in EXECUTABLES else 0o644
+
+
+def pack(stream, label, entries, windows):
+    if windows:
+        with zipfile.ZipFile(stream, "w") as archive:
+            for name, path, mode in entries:
+                member = zipfile.ZipInfo(f"{label}/{name}", date_time=(1980, 1, 1, 0, 0, 0))
+                member.create_system = 3
+                member.external_attr = (0o100000 | mode) << 16
+                archive.writestr(member, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     else:
-        with tarfile.open(archive) as package:
-            package.extractall(directory, filter="data")
-
-
-def broken_links(directory):
-    """Relative Markdown links into packaged paths that the archive lacks.
-
-    Links to other repository paths (SDKs, tests, workflows) are left to the
-    online documentation; anything under PACKAGED must work offline.
-    """
-    broken = []
-    for document in sorted(directory.rglob("*.md")):
-        text = document.read_text(encoding="utf-8")
-        for target in LINK.findall(text):
-            target = target.split("#", 1)[0]
-            if not target or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
-                continue
-            resolved = (document.parent / target).resolve()
-            try:
-                name = resolved.relative_to(directory.resolve()).as_posix()
-            except ValueError:
-                broken.append(f"{document.relative_to(directory)} -> {target}")
-                continue
-            if name.split("/", 1)[0] not in PACKAGED or omitted(name):
-                continue
-            if not resolved.exists():
-                broken.append(f"{document.relative_to(directory)} -> {target}")
-    return broken
-
-
-def smoke_test(executable, archive, version):
-    with tempfile.TemporaryDirectory(prefix="rift-package-") as temporary:
-        # Run with only the executable present, as downloaded from a release.
-        directory = Path(temporary) / "standalone"
-        directory.mkdir()
-        binary = directory / executable.name
-        shutil.copy2(executable, binary)
-        # Informational flags must not evaluate an implicit configuration.
-        (directory / "rift.lua").write_text("this is invalid Lua", encoding="utf-8")
-        result = subprocess.run([str(binary), "--version"], cwd=directory,
-                                check=True, capture_output=True, text=True, timeout=10)
-        if result.stdout.strip() != f"rift {version}" or result.stderr:
-            raise RuntimeError(f"unexpected packaged version output: {result}")
-        subprocess.run([str(binary), "--help"], cwd=directory, check=True, timeout=10)
-        license_files = [ROOT / "LICENSE", ROOT / "THIRD_PARTY_NOTICES"]
-        expected_license = "\n".join(path.read_text(encoding="utf-8") for path in license_files)
-        # The standalone binary must carry its notices without external files.
-        result = subprocess.run([str(binary), "--license"], cwd=directory,
-                                check=True, capture_output=True, text=True,
-                                encoding="utf-8", timeout=10)
-        if result.stdout != expected_license or result.stderr:
-            raise RuntimeError("unexpected packaged license output")
-        generated = directory / "generated.lua"
-        subprocess.run([str(binary), "init", str(generated)],
-                       cwd=directory, check=True, timeout=10)
-        subprocess.run([str(binary), "check", str(generated)],
-                       cwd=directory, check=True, timeout=10)
-        before = generated.read_bytes()
-        result = subprocess.run([str(binary), "init", str(generated)],
-                                cwd=directory, capture_output=True, timeout=10)
-        if result.returncode == 0 or generated.read_bytes() != before:
-            raise RuntimeError("rift init must refuse to overwrite an existing configuration")
-
-        # The archive must hold the same executable and working offline docs.
-        extracted = Path(temporary) / "archive"
-        extract(archive, extracted)
-        packaged = extracted / ("rift.exe" if executable.suffix == ".exe" else "rift")
-        if packaged.read_bytes() != executable.read_bytes():
-            raise RuntimeError("archived executable differs from the standalone executable")
-        broken = broken_links(extracted)
-        if broken:
-            raise RuntimeError("archived documentation links to missing files:\n"
-                               + "\n".join(broken))
-        configs = [*sorted((extracted / "examples").glob("*.lua")),
-                   extracted / "examples/modular/rift.lua"]
-        for config in configs:
-            subprocess.run([str(packaged), "--check", str(config)],
-                           cwd=extracted, check=True, timeout=10)
+        with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as compressed, \
+                tarfile.open(fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+            for name, path, mode in entries:
+                member = tarfile.TarInfo(f"{label}/{name}")
+                data = path.read_bytes()
+                member.size = len(data)
+                member.mode = mode
+                member.mtime = 0
+                archive.addfile(member, io.BytesIO(data))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--platform", choices=PLATFORMS, required=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--component", type=Path)
+    parser.add_argument("--database", type=Path)
+    parser.add_argument("--luajit", type=Path)
+    parser.add_argument("--plugin", type=Path, help="shaded RiftPerms jar, required for a release archive")
+    parser.add_argument("--host", choices=("native", "source", *TARGETS), default="native")
+    parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
-    if (platform.system(), platform.machine()) != PLATFORMS[args.platform]:
-        parser.error("runner architecture does not match the release label")
-    windows = args.platform.startswith("windows")
-    binary_name = "rift.exe" if windows else "rift"
-    binary = ROOT / "target" / "release" / binary_name
-    output = ROOT / "dist"
-    output.mkdir(exist_ok=True)
-    executable = output / f"rift-{args.platform}{'.exe' if windows else ''}"
-    shutil.copy2(binary, executable)
-    archive = output / archive_name(args.platform)
-    create_archive(archive, ROOT, executable, binary_name, contents(ROOT))
-    with (ROOT / "Cargo.toml").open("rb") as manifest:
-        version = tomllib.load(manifest)["package"]["version"]
-    smoke_test(executable, archive, version)
-    print(executable)
-    print(archive)
+    target = native() if args.host == "native" else args.host
+    if target not in (*TARGETS, "source"):
+        parser.error(f"unsupported target {target}")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", VERSION):
+        parser.error("invalid VERSION")
+    windows = target.startswith("windows")
+    label = f"rift-{VERSION}-{target}"
+    name = label + (".zip" if windows else ".tar.gz")
+    args.dist.mkdir(parents=True, exist_ok=True)
+    artifact = args.dist / name
+    with tempfile.TemporaryDirectory(dir=args.dist) as folder:
+        tmp = Path(folder) / name
+        with tmp.open("wb") as stream:
+            pack(stream, label, entries(target, args.binary, args.component, args.database, args.luajit, args.plugin), windows)
+        with tmp.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        manifest = tmp.with_name(name + ".sha256")
+        manifest.write_text(f"{digest}  {name}\n", encoding="ascii", newline="\n")
+        tmp.replace(artifact)
+        manifest.replace(args.dist / manifest.name)
+    print(artifact)
 
 
 if __name__ == "__main__":

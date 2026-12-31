@@ -14,8 +14,11 @@
       "contexts": 32,
       "tracks": 64,
       "compiled_entries": 4096,
-      "batch": 256
+      "batch": 16
     },
-    "external_contexts": ["region"]
+    "external_contexts": [
+      "region"
+    ],
+    "resync": 0
   }
 }

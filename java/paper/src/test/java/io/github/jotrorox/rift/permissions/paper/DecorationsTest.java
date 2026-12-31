@@ -110,13 +110,13 @@ class DecorationsTest {
     @Test
     void heavierPrimaryGroupsComeFirstInTheTabList() {
         List<GroupInfo> groups = List.of(
-                new GroupInfo("default", 0, null, List.of()),
-                new GroupInfo("muted", -5, null, List.of()),
-                new GroupInfo("vip", 10, null, List.of()),
-                new GroupInfo("mod", 50, null, List.of()),
-                new GroupInfo("helper", 50, null, List.of()),
-                new GroupInfo("admin", Integer.MAX_VALUE, null, List.of()),
-                new GroupInfo("jail", Integer.MIN_VALUE, null, List.of()));
+                new GroupInfo("default", 0, ""),
+                new GroupInfo("muted", -5, ""),
+                new GroupInfo("vip", 10, ""),
+                new GroupInfo("mod", 50, ""),
+                new GroupInfo("helper", 50, ""),
+                new GroupInfo("admin", Integer.MAX_VALUE, ""),
+                new GroupInfo("jail", Integer.MIN_VALUE, ""));
         // The client sorts by order, highest first, and then by name.
         record Entry(String name, String group) {}
         List<Entry> tab = new ArrayList<>(List.of(

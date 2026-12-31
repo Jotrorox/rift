@@ -1,16 +1,16 @@
-plugins {
-    id("rift.library")
-}
+plugins { `java-library` }
 
-description = "In-memory Rift permissions for plugin unit tests, with a MockBukkit helper"
+description = "In-memory Rift permissions, network and messaging services for plugin tests"
 
 dependencies {
-    api(project(":rift-permissions-api"))
-    implementation(project(":rift-permissions-client"))
-    // Only MockBukkitPermissions touches these; plugins' tests bring their own.
-    compileOnly(libs.paper.api)
-    compileOnly(libs.mockbukkit)
-
-    testImplementation(libs.paper.api)
-    testImplementation(libs.mockbukkit)
+    api(project(":api"))
+    implementation(project(":client"))
+    // Only the optional MockBukkitPermissions helper needs these APIs.
+    for (dep in listOf(
+        "io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT",
+        "org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.116.3",
+    )) {
+        compileOnly(dep)
+        testImplementation(dep)
+    }
 }

@@ -1,0 +1,164 @@
+use component_io as ipc
+use str
+use wasm
+use wasm.wasi
+
+fn ping(w: &mut wasi.Writer, input: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    wasi.set_text(w, wasi.at_field(w, input, "listener")?, ipc.read(&IN, r))?
+    wasi.set_signed(w, wasi.at_field(w, input, "protocol")?, ipc.read_number(&IN, r) as i32 as i64)?
+    wasi.set_text(w, wasi.at_field(w, input, "hostname")?, ipc.read(&IN, r))?
+    wasi.set_text(w, wasi.at_field(w, input, "peer-ip")?, ipc.read(&IN, r))?
+    option(w, wasi.at_field(w, input, "backend")?, ipc.read(&IN, r))?
+    wasi.set_bool(w, wasi.at_field(w, input, "maintenance")?, ipc.byte(&IN, r) != 0)?
+    wasi.set_unsigned(w, wasi.at_field(w, input, "online")?, ipc.read_wide(&IN, r))?
+    wasi.set_unsigned(w, wasi.at_field(w, input, "max-players")?, ipc.read_wide(&IN, r))
+}
+
+fn status(value: wasi.Value) -> Result<(), wasm.Error> {
+    let patch = match wasi.payload(value)? {
+        Some(patch) => patch,
+        None => { ipc.put(&mut OUT, ipc.CONTINUE); return Ok(()) }
+    }
+    ipc.put(&mut OUT, ipc.OVERRIDE)
+    optional_text(wasi.field(patch, "motd")?)?
+    optional_text(wasi.field(patch, "version")?)?
+    let fields: [&[u8]; 3] = ["protocol", "online", "max-players"]
+    for i, name in &fields {
+        let v = wasi.field(patch, name)?
+        if let Some(n) = wasi.payload(v)? {
+            ipc.put(&mut OUT, 1)
+            ipc.number(&mut OUT, if i == 0 { wasi.signed(n)? as u32 } else { wasi.unsigned(n)? as u32 })
+        } else { ipc.put(&mut OUT, 0) }
+    }
+    if let Some(sample) = wasi.payload(wasi.field(patch, "sample")?)? {
+        let n = wasi.count(sample)?
+        if n > 32 { return Err(wasm.Error.Limit) }
+        ipc.put(&mut OUT, 1)
+        ipc.put(&mut OUT, n as u8)
+        for i in 0..n { text_field(wasi.item(sample, i)?)? }
+    } else { ipc.put(&mut OUT, 0) }
+    ipc.bytes(&mut OUT, optional(wasi.field(patch, "favicon")?)?)
+    Ok(())
+}
+
+// A component worker runs one call at a time. The guest may make further
+// host calls that overwrite the incoming frame before returning the list.
+static var PREFIX: [u8; ..1024] = []
+
+fn choice_field(at: usize, value: &[u8]) -> usize {
+    JOB_BYTES[at] = (value.len() >> 8) as u8
+    JOB_BYTES[at + 1] = value.len() as u8
+    for i, c in value { JOB_BYTES[at + 2 + i] = c }
+    at + 2 + value.len()
+}
+
+fn choices(list: wasi.Value) -> Result<(), wasm.Error> {
+    let n = wasi.count(list)?
+    let start = OUT.end
+    ipc.put(&mut OUT, ipc.CHOICES)
+    ipc.put(&mut OUT, 0)
+    if n > ipc.SUGGESTIONS { return Ok(()) }
+    var seen: [[u8; ..ipc.WORD_BYTES]; >..] = []
+    var at: usize = 1
+    for i in 0..n {
+        let item = wasi.item(list, i)?
+        let word = wasi.text(wasi.field(item, "text")?)?
+        if !ipc.valid_word(word) { return Ok(()) }
+        var tip: [u8; >..] = []
+        if let Some(value) = wasi.payload(wasi.field(item, "tooltip")?)? {
+            let text = wasi.text(payload(value)?)?
+            if !str.eq(wasi.case(value)?, "json") && !ipc.valid_word(text) || text.len() > 32768 {
+                return Ok(())
+            }
+            encode_text(value, &mut tip)?
+        }
+        if !ipc.matches_word(&seen, word, &PREFIX) { continue }
+        var name: [u8; ..ipc.WORD_BYTES] = []
+        name.extend(word)
+        seen.push(name)
+        if tip.len() > ipc.TIP_BYTES || at + 4 + word.len() + tip.len() > JOB_BYTES.len() { return Ok(()) }
+        at = choice_field(at, word)
+        at = choice_field(at, &tip)
+    }
+    JOB_BYTES[0] = seen.len() as u8
+    OUT.end = start
+    if start + 1 + at <= OUT.data.len() {
+        ipc.put(&mut OUT, ipc.CHOICES)
+        for i in 0..at { ipc.put(&mut OUT, JOB_BYTES[i]) }
+    } else {
+        ipc.put(&mut OUT, ipc.STREAMED_CHOICES)
+        ipc.number(&mut OUT, at as u32)
+        WEB_REPLY = at
+    }
+    Ok(())
+}
+
+// Only one call runs at a time. Job messages, web bodies and large
+// completion batches can share the same scratch area and output path.
+static var WEB_HTTP: bool = false
+static var WEB_REPLY: usize = 0
+
+fn http_request(w: &mut wasi.Writer, input: wasi.Slot, r: &mut ipc.Reader) -> Result<(), wasm.Error> {
+    let _ = ipc.read(&IN, r)
+    let _ = ipc.read(&IN, r)
+    let fields: [&[u8]; 3] = ["method", "path", "query"]
+    for field in &fields { wasi.set_text(w, wasi.at_field(w, input, field)?, ipc.read(&IN, r))? }
+    let mode = ipc.byte(&IN, r)
+    WEB_HTTP = mode == ipc.HTTP_WEB
+    if mode == ipc.HTTP_NAMED {
+        wasi.set_text(w, wasi.at_field(w, input, "body")?, ipc.read(&IN, r))?
+        return wasi.set_text(w, wasi.at_field(w, input, "context-json")?, ipc.read(&IN, r))
+    }
+    let count = ipc.read_number(&IN, r) as usize
+    if !WEB_HTTP || r.bad || count > 4096 { return Err(wasm.Error.Signature) }
+    let headers = wasi.at_field(w, input, "headers")?
+    wasi.set_list(w, headers, count)?
+    for i in 0..count {
+        let pair = wasi.at_item(w, headers, i)?
+        wasi.set_text(w, wasi.at_item(w, pair, 0)?, ipc.read(&IN, r))?
+        wasi.set_text(w, wasi.at_item(w, pair, 1)?, ipc.read(&IN, r))?
+    }
+    let context = ipc.read_number(&IN, r) as usize
+    let body = ipc.read_number(&IN, r) as usize
+    if !ipc.done(&IN, r) || context > ipc.WEB_CONTEXT_LIMIT || body > ipc.WEB_LIMIT { return Err(wasm.Error.Limit) }
+    if !exact(&mut JOB_BYTES[0..context]) { return Err(wasm.Error.Host) }
+    wasi.set_text(w, wasi.at_field(w, input, "context-json")?, &JOB_BYTES[0..context])?
+    if !exact(&mut JOB_BYTES[0..body]) { return Err(wasm.Error.Host) }
+    wasi.set_text(w, wasi.at_field(w, input, "body")?, &JOB_BYTES[0..body])
+}
+
+fn http_response(value: wasi.Value) -> Result<(), wasm.Error> {
+    let response = match wasi.payload(value)? {
+        Some(v) => v,
+        None => { ipc.put(&mut OUT, ipc.CONTINUE); return Ok(()) }
+    }
+    let status = wasi.unsigned(wasi.field(response, "status")?)?
+    let mime = wasi.text(wasi.field(response, "content-type")?)?
+    let body = wasi.text(wasi.field(response, "body")?)?
+    ipc.put(&mut OUT, ipc.RESPONSE)
+    if WEB_HTTP {
+        if body.len() > ipc.WEB_LIMIT || mime.len() > 256 {
+            ipc.number(&mut OUT, 0)
+            ipc.bytes(&mut OUT, "")
+            ipc.number(&mut OUT, 0)
+            return Ok(())
+        }
+        ipc.number(&mut OUT, status as u32)
+        ipc.bytes(&mut OUT, mime)
+        ipc.number(&mut OUT, body.len() as u32)
+        for i, c in body { JOB_BYTES[i] = c }
+        WEB_REPLY = body.len()
+        return Ok(())
+    }
+    if body.len() > 32768 || mime.len() > 64 {
+        // Report the bad response without losing the guest instance.
+        ipc.number(&mut OUT, 0)
+        ipc.bytes(&mut OUT, "")
+        ipc.bytes(&mut OUT, "")
+        return Ok(())
+    }
+    ipc.number(&mut OUT, status as u32)
+    ipc.bytes(&mut OUT, mime)
+    ipc.bytes(&mut OUT, body)
+    Ok(())
+}

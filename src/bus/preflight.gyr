@@ -1,0 +1,17 @@
+use config
+use crypto.sha256
+use os.socket
+
+pub fn check_listener() -> Option<socket.SocketAddr> { config.address(&NEXT.listen) }
+pub fn check_storage() -> &[u8] { &NEXT.storage }
+pub fn check_stream_count() -> usize { NEXT.retained.len() }
+pub fn check_stream_path(index: usize) -> &[u8] { &NEXT.retained[index].file }
+pub fn check_changes() -> &[u8] { &NEXT.changes }
+
+// A new value in an unchanged token_env still changes the live ACL.
+pub fn grant_digest() -> [u8; 32] {
+    var state = sha256.new()
+    for i in 0..NEXT.principals.len() { sha256.update(&mut state, &NEXT.principals[i].token) }
+    sha256.finish(&mut state)
+}
+pub fn active_address() -> Option<socket.SocketAddr> { config.address(&LIVE.listen) }

@@ -17,20 +17,25 @@ import io.github.jotrorox.rift.permissions.Node;
 import io.github.jotrorox.rift.permissions.NodeKind;
 import io.github.jotrorox.rift.permissions.Patch;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent;
+import io.github.jotrorox.rift.permissions.Preview;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent.GroupAttributes;
 import io.github.jotrorox.rift.permissions.SubjectRef;
 import io.github.jotrorox.rift.permissions.Trace;
 import io.github.jotrorox.rift.permissions.Tristate;
 import io.github.jotrorox.rift.permissions.Uuids;
-import io.github.jotrorox.rift.permissions.client.Json.Arr;
-import io.github.jotrorox.rift.permissions.client.Json.Bool;
-import io.github.jotrorox.rift.permissions.client.Json.Null;
-import io.github.jotrorox.rift.permissions.client.Json.Num;
-import io.github.jotrorox.rift.permissions.client.Json.Obj;
-import io.github.jotrorox.rift.permissions.client.Json.Str;
+import io.github.jotrorox.rift.messaging.Json.Arr;
+import io.github.jotrorox.rift.messaging.Json.Bool;
+import io.github.jotrorox.rift.messaging.Json.Null;
+import io.github.jotrorox.rift.messaging.Json.Num;
+import io.github.jotrorox.rift.messaging.Json.Obj;
+import io.github.jotrorox.rift.messaging.Json.Str;
 import io.github.jotrorox.rift.permissions.client.Protocol.ApplyRequest;
-import io.github.jotrorox.rift.permissions.client.Protocol.CommandReply;
+import io.github.jotrorox.rift.permissions.CommandReply;
+import io.github.jotrorox.rift.permissions.CompiledGroup;
+import io.github.jotrorox.rift.permissions.PermissionException;
+import io.github.jotrorox.rift.messaging.Json;
 import io.github.jotrorox.rift.permissions.client.Protocol.CommandRequest;
+import io.github.jotrorox.rift.permissions.client.Protocol.CommandArgsRequest;
 import io.github.jotrorox.rift.permissions.client.Protocol.ContextReport;
 import io.github.jotrorox.rift.permissions.client.Protocol.Err;
 import io.github.jotrorox.rift.permissions.client.Protocol.GroupsGetRequest;
@@ -85,11 +90,16 @@ public final class Codec {
         for (Map.Entry<String, Json> member : object(json, "context set").members().entrySet()) {
             switch (member.getValue()) {
                 case Str value -> builder.add(member.getKey(), value.value());
-                case Arr values -> values.items().forEach(v -> builder.add(member.getKey(), string(v, "context value")));
+                case Arr values -> {
+                    if (values.items().isEmpty()) throw invalid("empty context list");
+                    values.items().forEach(v -> builder.add(member.getKey(), string(v, "context value")));
+                }
                 default -> throw invalid("context values are strings or arrays of strings");
             }
         }
-        return builder.build();
+        ContextSet set = builder.build();
+        if (!set.isSatisfiable()) throw invalid("conflicting contexts");
+        return set;
     }
 
     /**
@@ -219,14 +229,32 @@ public final class Codec {
      */
     public static CompiledSubject readCompiledSubject(Json json) {
         Fields f = new Fields(json, "compiled subject");
-        return new CompiledSubject(
-                f.u64("revision"),
-                readUuid(f.required("uuid")),
-                f.string("primary_group"),
+        CompiledGroup rules = compiledRules(json);
+        return new CompiledSubject(rules.revision(), readUuid(f.required("uuid")), rules.primaryGroup(),
+                rules.entries(), rules.prefix(), rules.suffix(), rules.meta());
+    }
+
+    // Reject partial snapshots. Missing contexts could turn a scoped allowance into a global grant.
+    static CompiledGroup compiledRules(Json json) {
+        Fields f = new Fields(json, "compiled rules");
+        return new CompiledGroup(f.u64("revision"), f.string("primary_group"),
                 list(f.required("entries"), Codec::readEntry),
-                f.defaultedList("prefix", Codec::readDecoration),
-                f.defaultedList("suffix", Codec::readDecoration),
-                f.defaultedList("meta", Codec::readMetaEntry));
+                list(f.required("prefix"), Codec::readDecoration),
+                list(f.required("suffix"), Codec::readDecoration),
+                list(f.required("meta"), Codec::readMetaEntry));
+    }
+
+    static Json response(String text) {
+        Obj response = Json.object(Json.parse(text));
+        if (!Json.bool(response.get("ok"))) {
+            ErrorCode code = ErrorCode.fromWireName(response.get("code") instanceof Str value ? value.value() : null);
+            throw new Refused(code, Json.text(response.get("error")));
+        }
+        return response.get("data");
+    }
+
+    static final class Refused extends PermissionException {
+        Refused(ErrorCode code, String message) { super(code, message); }
     }
 
     private static Json toJson(Entry entry) {
@@ -247,7 +275,7 @@ public final class Codec {
             case "group" -> EntryKind.GROUP;
             default -> throw invalid("unknown entry kind; the protocol version changes before new kinds appear");
         };
-        return new Entry(kind, f.string("key"), f.bool("v"), f.contextsOrEmpty("ctx"), f.u32("rank"),
+        return new Entry(kind, f.string("key"), f.bool("v"), readContextSet(f.required("ctx")), f.u32("rank"),
                 f.optionalU64("exp"));
     }
 
@@ -263,7 +291,7 @@ public final class Codec {
 
     private static Decoration readDecoration(Json json) {
         Fields f = new Fields(json, "decoration");
-        return new Decoration(f.i32("p"), f.string("t"), f.contextsOrEmpty("ctx"), f.u32("rank"), f.optionalU64("exp"));
+        return new Decoration(f.i32("p"), f.string("t"), readContextSet(f.required("ctx")), f.u32("rank"), f.optionalU64("exp"));
     }
 
     private static Json toJson(MetaEntry meta) {
@@ -278,7 +306,7 @@ public final class Codec {
 
     private static MetaEntry readMetaEntry(Json json) {
         Fields f = new Fields(json, "meta entry");
-        return new MetaEntry(f.string("key"), f.string("v"), f.contextsOrEmpty("ctx"), f.u32("rank"), f.optionalU64("exp"));
+        return new MetaEntry(f.string("key"), f.string("v"), readContextSet(f.required("ctx")), f.u32("rank"), f.optionalU64("exp"));
     }
 
     // ---- check results ----
@@ -601,6 +629,8 @@ public final class Codec {
         m.put("ops", Num.of(applied.ops()));
         m.put("changed_users", uuids(applied.changedUsers()));
         m.put("changed_groups", strings(applied.changedGroups()));
+        if (applied.queued()) m.put("queued", new Bool(true));
+        if (applied.subjectsTruncated()) m.put("subjects_truncated", new Bool(true));
         return new Obj(m);
     }
 
@@ -611,7 +641,15 @@ public final class Codec {
     public static Applied readApplied(Json json) {
         Fields f = new Fields(json, "applied");
         return new Applied(f.u64("revision"), f.size("ops"), list(f.required("changed_users"), Codec::readUuid),
-                list(f.required("changed_groups"), v -> string(v, "group")));
+                list(f.required("changed_groups"), v -> string(v, "group")),
+                f.flag("queued"), f.flag("subjects_truncated"));
+    }
+
+    public static Preview readPreview(Json json) {
+        Fields f = new Fields(json, "preview");
+        if (!f.flag("dry_run")) throw new IllegalArgumentException("Expected a dry run");
+        return new Preview(f.u64("revision"), f.size("count"), list(f.required("ops"), Codec::readOp),
+                f.flag("ops_truncated"));
     }
 
     /**
@@ -630,6 +668,7 @@ public final class Codec {
         }
         m.put("changed", uuids(event.changed()));
         m.put("groups", strings(event.groups()));
+        if (event.subjectsTruncated()) m.put("subjects_truncated", new Bool(true));
         return new Obj(m);
     }
 
@@ -641,7 +680,8 @@ public final class Codec {
         Fields f = new Fields(json, "change event");
         return new PermissionChangeEvent(f.u64("revision"), f.u64("at"), Actor.parse(f.string("actor")),
                 f.optionalString("reason"), list(f.required("ops"), Codec::readOp), f.flag("ops_truncated"),
-                f.defaultedList("changed", Codec::readUuid), f.defaultedList("groups", v -> string(v, "group")));
+                f.defaultedList("changed", Codec::readUuid), f.defaultedList("groups", v -> string(v, "group")),
+                f.flag("subjects_truncated"));
     }
 
     private static Json toJson(PermissionChangeEvent.Op op) {
@@ -782,6 +822,7 @@ public final class Codec {
         limits.put("batch", Num.of(l.batch()));
         m.put("limits", new Obj(limits));
         m.put("external_contexts", strings(reply.externalContexts()));
+        m.put("resync", Num.of(reply.resync()));
         return new Obj(m);
     }
 
@@ -798,7 +839,7 @@ public final class Codec {
                 l.sizeOr("contexts", d.contexts()), l.sizeOr("tracks", d.tracks()),
                 l.sizeOr("compiled_entries", d.compiledEntries()), l.sizeOr("batch", d.batch()));
         return new HelloReply(f.u64("revision"), f.u32("protocol"), f.u64("now"), limits,
-                list(f.required("external_contexts"), v -> string(v, "context key")));
+                list(f.required("external_contexts"), v -> string(v, "context key")), f.u64("resync"));
     }
 
     /**
@@ -863,6 +904,7 @@ public final class Codec {
      */
     public static Json toJson(GroupsGetRequest request) {
         Map<String, Json> m = new LinkedHashMap<>();
+        m.put("typed", new Bool(true));
         if (request.names() != null) {
             m.put("names", strings(request.names()));
         }
@@ -932,14 +974,14 @@ public final class Codec {
      * @return the {@code rift.perms.register} payload
      */
     public static Json toRegisterJson(List<RegisteredPermission> permissions) {
-        return new Arr(permissions.stream().map(p -> {
+        return new Obj(Map.of("permissions", new Arr(permissions.stream().map(p -> {
             Map<String, Json> m = new LinkedHashMap<>();
             m.put("node", new Str(p.node()));
             putIfPresent(m, "description", p.description());
             m.put("default", new Str(p.defaultValue().value()));
             putIfPresent(m, "plugin", p.plugin());
             return (Json) new Obj(m);
-        }).toList());
+        }).toList())));
     }
 
     /**
@@ -947,7 +989,7 @@ public final class Codec {
      * @return the permissions
      */
     public static List<RegisteredPermission> readRegisterRequest(Json json) {
-        return list(json, item -> {
+        return list(new Fields(json, "register request").required("permissions"), item -> {
             Fields f = new Fields(item, "registered permission");
             return new RegisteredPermission(f.string("node"), f.optionalString("description"),
                     new PermissionDefault(f.string("default")), f.optionalString("plugin"));
@@ -959,64 +1001,57 @@ public final class Codec {
      * @return its wire form
      */
     public static Json toJson(CommandRequest request) {
-        Map<String, Json> m = new LinkedHashMap<>();
-        if (request.actorUuid() != null) {
-            m.put("actor_uuid", uuid(request.actorUuid()));
-        }
-        m.put("args", strings(request.args()));
-        return new Obj(m);
+        Map<String, Json> fields = new LinkedHashMap<>();
+        if (request.actor() != null) fields.put("actor", uuid(request.actor()));
+        fields.put("line", new Str(request.line()));
+        return new Obj(fields);
     }
 
-    /**
-     * @param json a command request
-     * @return the request
-     */
     public static CommandRequest readCommandRequest(Json json) {
         Fields f = new Fields(json, "command request");
-        Json actor = f.optional("actor_uuid");
-        return new CommandRequest(actor == null ? null : readUuid(actor), list(f.required("args"), v -> string(v, "arg")));
+        Json actor = f.optional("actor");
+        return new CommandRequest(actor == null ? null : readUuid(actor), f.string("line"));
     }
 
-    /**
-     * @param reply a command reply
-     * @return its wire form
-     */
+    public static Json toJson(CommandArgsRequest request) {
+        Map<String, Json> fields = new LinkedHashMap<>();
+        if (request.actor() != null) fields.put("actor", uuid(request.actor()));
+        fields.put("args", strings(request.args()));
+        return new Obj(fields);
+    }
+
+    public static CommandArgsRequest readCommandArgsRequest(Json json) {
+        Fields f = new Fields(json, "command arguments");
+        Json actor = f.optional("actor");
+        return new CommandArgsRequest(actor == null ? null : readUuid(actor),
+                list(f.required("args"), value -> string(value, "argument")));
+    }
+
     public static Json toJson(CommandReply reply) {
-        Map<String, Json> m = new LinkedHashMap<>();
-        m.put("revision", Num.of(reply.revision()));
-        m.put("component", Json.parse(reply.component()));
-        return new Obj(m);
+        Map<String, Json> fields = new LinkedHashMap<>();
+        fields.put("revision", Num.of(reply.revision()));
+        fields.put("accepted", new Bool(reply.accepted()));
+        fields.put("text", new Str(reply.text()));
+        if (reply.component() != null) fields.put("component", Json.parse(reply.component()));
+        return new Obj(fields);
     }
 
-    /**
-     * @param json a command reply
-     * @return the reply, with the component as JSON text
-     */
     public static CommandReply readCommandReply(Json json) {
         Fields f = new Fields(json, "command reply");
-        return new CommandReply(f.u64("revision"), f.required("component").toString());
+        Json component = f.optional("component");
+        return new CommandReply(f.bool("accepted"), f.u64("revision"), f.string("text"),
+                component == null ? null : component.toString());
     }
 
-    /**
-     * @param request a resync request
-     * @return its wire form
-     */
     public static Json toJson(ResyncRequest request) {
-        return new Obj(Map.of("revision", Num.of(request.revision())));
+        return new Obj(Map.of("revision", Num.of(request.revision()), "resync", Num.of(request.resync())));
     }
 
-    /**
-     * @param json a resync request
-     * @return the request
-     */
     public static ResyncRequest readResyncRequest(Json json) {
-        return new ResyncRequest(new Fields(json, "resync request").u64("revision"));
+        Fields f = new Fields(json, "resync request");
+        return new ResyncRequest(f.u64("revision"), f.u64("resync"));
     }
 
-    /**
-     * @param report a context report
-     * @return its wire form
-     */
     public static Json toJson(ContextReport report) {
         Map<String, Json> m = new LinkedHashMap<>();
         m.put("uuid", uuid(report.uuid()));
@@ -1127,7 +1162,7 @@ public final class Codec {
         throw invalid(what + " must be a boolean");
     }
 
-    private static <T> List<T> list(Json json, Function<Json, T> item) {
+    static <T> List<T> list(Json json, Function<Json, T> item) {
         if (!(json instanceof Arr array)) {
             throw invalid("expected an array");
         }

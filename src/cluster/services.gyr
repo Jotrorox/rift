@@ -1,0 +1,584 @@
+// Service demand is local to the authenticated link. No shell, launch,
+// address or console parameters cross this boundary. Only an explicitly
+// exported server can acquire a reservation or change its wake request.
+use bus
+use bytes
+use config
+use control
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use managed
+use mem
+use os.clock
+use players
+use queue
+use raft
+
+const SERVICES: u8 = 5
+// A name is at most 32 bytes. Its high bit marks a two-byte count of
+// pending sibling transfers after the ordinary service contract.
+const HAS_MOVES: u8 = 128
+const EXPORT: u16 = 65535
+const GAMES: usize = config.MAX_BACKENDS
+const SERVICE_BASE: usize = 93
+const SERVICE_ROW: usize = SERVICE_BASE + 35
+const HOST_USAGE: usize = 79
+const SERVICE_REPLY: usize = SERVICE_ROW * GAMES + HOST_USAGE + managed.LABEL_BYTES
+
+// Only Raft clusters can extend a login after losing the owner. Never
+// revive an allocation that's been retired, replaced or made a witness.
+pub fn login_member(peer: usize) -> bool {
+    if !persistent() || peer >= LIVE.members.len() || !allocated(LIVE.id) || is_witness() { return false }
+    let id = LIVE.members[peer].id
+    allocated(id) && !witness(id) && !omitted(id)
+}
+
+pub fn login_quorum() -> bool { control.READY && recent_quorum() && configuration_ready() }
+
+fn service_width(peer: usize) -> usize { if persistent() && peer < bus.PEERS { SERVICE_ROW } else { SERVICE_BASE } }
+
+// A role is zero, EXPORT or a one-based index into the service routes.
+// Different proxies deliberately have different maps. They are static on
+// reload but are not part of replicated admission or the group identity.
+// Agent routes can own games but never receive peer controller grants.
+struct ServicePlan { roles: [u16; GAMES], controllers: [raft.Members; GAMES], wait_ms: u64 }
+const NO_SERVICES: ServicePlan = ServicePlan { roles: [0; GAMES], controllers: [raft.EMPTY_MEMBERS; GAMES], wait_ms: 120000 }
+
+fn read_services(m: &mut lua.VM, t: HostValue) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "services")?
+    if let HostValue.Nil = v { return Ok(true) }
+    let allowed: [&[u8]; 6] = ["exports", "owners", "groups", "wait_timeout_ms", "capacity", "labels"]
+    if !bus.fields(m, v, &allowed, "cluster.services")? { return Ok(false) }
+    match lua.get_field(m, v, "wait_timeout_ms")? {
+        HostValue.Nil => {}
+        HostValue.Integer(ms) => {
+            if ms < 1 || ms > 86400000 { return Ok(bad("service wait_timeout_ms must be 1..86400000")) }
+            NEXT.services.wait_ms = ms as u64
+        }
+        _ => return Ok(bad("service wait_timeout_ms must be an integer")),
+    }
+    for i in 0..config.NBACKENDS {
+        if managed.candidate_export(i) {
+            if service_witness(NEXT.id) { return Ok(bad("a witness cannot own a game service")) }
+            NEXT.services.roles[i] = EXPORT
+        }
+    }
+    if !read_group_exports(m, v)? { return Ok(false) }
+    let owners = lua.get_field(m, v, "owners")?
+    if let HostValue.Nil = owners { return Ok(true) }
+    var at = HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, owners, at)? {
+        at = key
+        let name = lua.value_bytes(m, key)?
+        let who = lua.value_bytes(m, value)?
+        let i = match config.backend(name) { Some(i) => i, None => return Ok(bad("unknown backend in services.owners")) }
+        if !managed.candidate_plain(i) { return Ok(bad("delegated services require plain backends")) }
+        if !config.pin_backend(i) { return Ok(bad("cannot resolve delegated game address")) }
+        let b = &config.BACKENDS[i]
+        for j in 0..b.more.len() + 1 {
+            let addr = config.endpoint(b, j)
+            if !config.loopback(addr.ip) && !managed.private_game(addr) {
+                return Ok(bad("a delegated destination must use private or loopback addresses"))
+            }
+        }
+        let owner = match service_peer(who) {
+            Some(p) => p,
+            None => return Ok(bad("service owner must name a configured remote game peer")),
+        }
+        if owner >= bus.PEERS && b.more.len() != 0 { return Ok(bad("a game host requires a single backend endpoint")) }
+        NEXT.services.roles[i] = (owner + 1) as u16
+    }
+    Ok(true)
+}
+
+struct Subscription {
+    targets: [usize; ..GAMES],
+    regular: usize,
+    probes: [usize; ..GAMES],
+    sending: u64,
+    acknowledged: u64,
+    next: u64,
+}
+
+struct Lease {
+    epoch: u64,
+    until: u64,
+    holds: [managed.Demand; GAMES],
+    waiting: [usize; GAMES],
+}
+
+const NO_SUB: Subscription = Subscription { targets: [], regular: 0, probes: [], sending: 0, acknowledged: 0, next: 0 }
+const NO_LEASE: Lease = Lease { epoch: 0, until: 0, holds: [managed.NO_DEMAND; GAMES], waiting: [0; GAMES] }
+static var REQUESTED: [Subscription; config.SERVICE_ROUTES] = [NO_SUB; config.SERVICE_ROUTES]
+static var LEASES: [Lease; bus.PEERS] = [NO_LEASE; bus.PEERS]
+static var EXPORTED: [usize; ..GAMES] = []
+static var SERVICE_CHECK: u64 = 0
+
+fn service_role(i: usize) -> u16 {
+    if !managed.distributed(i) { return LIVE.services.roles[i] }
+    if managed.owns(i) { return EXPORT }
+    let who = managed.service_owner(i)
+    if let Some(peer) = host_id(who) { if peer != HERE { return (peer + 1) as u16 } }
+    0
+}
+
+fn start_services() {
+    var hosts: [bool; config.SERVICE_ROUTES] = [false; config.SERVICE_ROUTES]
+    for i in 0..config.NBACKENDS {
+        let role = LIVE.services.roles[i]
+        if role == 0 { continue }
+        if role == EXPORT || managed.local_launch(i) { EXPORTED.push(i) }
+        if role != EXPORT {
+            let peer = role as usize - 1
+            managed.delegate(i, peer, LIVE.services.wait_ms)
+            managed.note_owner(peer, host_name(peer))
+        }
+        if NODES.agent { continue }
+        for k in 0..LIVE.members.len() + NODES.hosts.len() {
+            let peer = if k < LIVE.members.len() { k } else { bus.PEERS + k - LIVE.members.len() }
+            if managed.group_base(i) == i { hosts[peer] = managed.hosts_game(i, host_name(peer)) }
+            if role == (peer + 1) as u16 || hosts[peer] {
+                REQUESTED[peer].targets.push(i)
+                REQUESTED[peer].regular += 1
+            } else if peer < bus.PEERS && managed.local_launch(i) && managed.distributed(i) && managed.group_name(i).len() > 0 {
+                // Ingress-only proxies can arbitrate capacity between
+                // game hosts without taking any ownership or control.
+                REQUESTED[peer].probes.push(i)
+            }
+        }
+    }
+}
+
+// A learner may host a game, but adding learners must not silently
+// increase quorum size. Witnesses carry no services or launch settings.
+fn capacity_majority(electorate: raft.Members, until: &[u64; bus.PEERS], now: u64) -> bool {
+    var voters: usize = 0
+    var votes: usize = 0
+    for id in 1..ALLOCATED + 1 {
+        if !allocated(id) || witness(id) || !raft.has(electorate, id) { continue }
+        voters += 1
+        if id == LIVE.id || until[route_index(id)] > now { votes += 1 }
+    }
+    votes > voters / 2
+}
+
+pub fn capacity_approved(until: &[u64; bus.PEERS], now: u64) -> bool {
+    if NODES.agent {
+        var votes: usize = 0
+        for peer in 0..NODES.controllers.len() { if until[peer] > now { votes += 1 } }
+        return votes > NODES.controllers.len() / 2
+    }
+    if !allocated(LIVE.id) || is_witness() { return false }
+    if !persistent() { return capacity_majority(raft.prefix(ALLOCATED), until, now) }
+    recent_quorum() && capacity_majority(VOTERS, until, now) &&
+        (!raft.any(LEAVING) || capacity_majority(LEAVING, until, now))
+}
+
+fn services_due(peer: usize) -> bool {
+    let s = &mut REQUESTED[peer]
+    if peer < bus.PEERS && s.regular == 0 && s.probes.len() == 0 { return false }
+    if !control.READY || !service_connected(peer) || s.acknowledged == managed.demand_version(peer) && clock.monotonic_us() < s.next { return false }
+    if s.regular > 0 || peer >= bus.PEERS { return true }
+    for i in &s.probes { if managed.owns(i) && managed.elastic(i) { return true } }
+    s.next = clock.monotonic_us() + 500000
+    false
+}
+
+fn services_lost(peer: usize) {
+    REQUESTED[peer].next = 0
+    fleet_lost(peer)
+    for i in &REQUESTED[peer].targets {
+        if !managed.on_peer(i, peer) { continue }
+        managed.service_lost(i)
+        if peer >= bus.PEERS { NODE_VOTE[i] = 0; NODE_OFFER_TIME[i] = 0 }
+    }
+}
+
+// Named node games have no host list. Pin the controller's endpoint to
+// the address and port in the agent's trusted local launch settings.
+fn request_contract(i: usize, node: bool) -> [u8; 32] {
+    if node && !managed.distributed(i) {
+        let b = &config.BACKENDS[i]
+        let line = fmt.text(n = 160, "rift/node/game/1 {} {}", &b.name, b.addr)
+        return sha256.digest_of(line.bytes())
+    }
+    var out: [u8; 32] = [0; 32]
+    for k, byte in managed.service_contract(i) { out[k] = byte }
+    out
+}
+
+// Only local sessions contribute to these 16-bit counters. The owner
+// replies with 32-bit totals from all other proxies. Never feed an
+// aggregate back into another host's queue accounting.
+fn encode_services(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
+    let s = &mut REQUESTED[peer]
+    s.sending = managed.demand_version(peer)
+    // Keep an exact ordered snapshot through the reply. A reload or
+    // move can change which extra voters we need on the next heartbeat.
+    while s.targets.len() > s.regular { let _ = s.targets.pop() }
+    for i in &s.probes { if managed.owns(i) && managed.elastic(i) { s.targets.push(i) } }
+    var counts: [u8; 15] = [0; 15]
+    for i in &REQUESTED[peer].targets {
+        let name = &config.BACKENDS[i].name
+        let owner = managed.on_peer(i, peer)
+        let d = if owner { managed.demand(i) } else { managed.NO_DEMAND }
+        let moves = if owner && !LIVE.queues && (peer >= bus.PEERS || peer_supports(peer, QUEUE_FEATURE)) {
+            queue.internal_moves(i).min(d.reservations - d.players)
+        } else { 0 }
+        let size: [u8; 1] = [name.len() as u8 | (if moves != 0 { HAS_MOVES } else { 0 })]
+        bytes.set_u16be(&mut counts, 0, d.reservations as u16)
+        bytes.set_u16be(&mut counts, 2, d.players as u16)
+        bytes.set_u16be(&mut counts, 4, if owner { managed.service_waiting(i) as u16 } else { 0 })
+        counts[6] = fleet_send(peer, i)
+        if counts[6] == 0 && owner { counts[6] = managed.send_operation(i) }
+        let ballot = managed.owns(i) && managed.elastic(i) && counts[6] == 0
+        bytes.set_u64be(&mut counts, 7, if ballot { managed.capacity_offer(i) } else { managed.operation_identity(i) })
+        if mem.try_extend(out, &size).is_err() || mem.try_extend(out, name).is_err() ||
+            mem.try_extend(out, &counts).is_err() || mem.try_extend(out, &request_contract(i, peer >= bus.PEERS)).is_err() { return false }
+        if moves != 0 {
+            var extra: [u8; 2] = [0; 2]
+            bytes.set_u16be(&mut extra, 0, moves as u16)
+            if mem.try_extend(out, &extra).is_err() { return false }
+        }
+        if peer >= bus.PEERS && mem.try_extend(out, &node_view(i, owner)).is_err() { return false }
+    }
+    true
+}
+
+// One in-flight RPC per route. A response covers exactly the snapshot
+// encoded before that call and can never acknowledge a concurrent login.
+fn confirm_services(peer: usize, sent: u64, status: &[u8]) -> bool {
+    if !service_connected(peer) { services_lost(peer); return true }
+    let s = &mut REQUESTED[peer]
+    let width = service_width(peer)
+    let end = s.targets.len() * width
+    if status.len() < end + HOST_USAGE || status.len() > end + HOST_USAGE + managed.LABEL_BYTES { return false }
+    // Keep references created by the label parser local even when a node
+    // snapshot arrived in a mapped QUIC response buffer.
+    var labels: [u8; ..managed.LABEL_BYTES] = []
+    labels.extend(&status[end + HOST_USAGE..status.len()])
+    if !managed.valid_labels(&labels) { return false }
+    let r = managed.Resources {
+        memory_total_mb: bytes.get_u64be(status, end + 23) as usize, memory_available_mb: bytes.get_u64be(status, end + 31) as usize,
+        disk_total_mb: bytes.get_u64be(status, end + 39) as usize, disk_free_mb: bytes.get_u64be(status, end + 47) as usize,
+        cpus: bytes.get_u64be(status, end + 55) as usize, load_milli: bytes.get_u64be(status, end + 63) as usize,
+    }
+    if r.memory_total_mb > managed.MAX_MIB || r.disk_total_mb > managed.MAX_MIB ||
+        r.memory_available_mb != managed.UNKNOWN && r.memory_available_mb > r.memory_total_mb ||
+        r.disk_free_mb != managed.UNKNOWN && r.disk_free_mb > r.disk_total_mb || r.cpus > 0xffffffff ||
+        r.load_milli != managed.UNKNOWN && r.load_milli > 1000000000000 { return false }
+    let usage = managed.HostUsage {
+        resources: if r.cpus == 0 { managed.NO_RESOURCES } else { r }, min_free_disk_mb: bytes.get_u64be(status, end + 71) as usize,
+        instances: bytes.get_u16be(status, end) as usize, instance_limit: bytes.get_u16be(status, end + 2) as usize,
+        allocated_mb: bytes.get_u64be(status, end + 4) as usize, memory_limit_mb: bytes.get_u64be(status, end + 12) as usize,
+    }
+    if status[end + 20] > managed.EVACUATING || status[end + 21] > 1 || status[end + 22] > 1 || usage.instances > GAMES || usage.instance_limit > GAMES || usage.allocated_mb > managed.MAX_HOST_MB ||
+        usage.memory_limit_mb > managed.MAX_HOST_MB || usage.min_free_disk_mb > managed.MAX_MIB { return false }
+    for j in 0..s.targets.len() {
+        let pos = j * width
+        let total = bytes.get_u32be(status, pos + 3) as usize
+        let joined = bytes.get_u32be(status, pos + 7) as usize
+        if width > SERVICE_BASE && status[pos + SERVICE_BASE] > 1 { return false }
+        if status[pos] < managed.UNEXPORTED || status[pos] > managed.VACANT || status[pos + 19] > 32 || status[pos + 52] > managed.WARM_FAILED ||
+            status[pos + 2] > 2 || total > bus.PEERS * players.MAX || joined > total ||
+            bytes.get_u32be(status, pos + 11) as usize > bus.PEERS * players.MAX { return false }
+    }
+    if s.regular > 0 || peer >= bus.PEERS { fleet_usage(peer, usage, &labels, status[end + 20], status[end + 21] != 0, status[end + 22] != 0, sent) }
+    for j in 0..s.targets.len() {
+        let pos = j * width
+        let i = s.targets[j]
+        if managed.owns(i) && managed.elastic(i) && status[pos + 1] & STANDBY_SLOT != 0 {
+            managed.capacity_reply(i, peer, sent / 1000, bytes.get_u64be(status, pos + 85))
+        }
+        if j >= s.regular { continue }
+        if !fleet_reply(peer, i, &status[pos..pos + width]) { return false }
+        if !managed.on_peer(i, peer) { continue }
+        if status[pos + 1] & STANDBY_SLOT != 0 { bus.drop_remote_login(i); continue }
+        let others = managed.Demand {
+            reservations: bytes.get_u32be(status, pos + 3) as usize,
+            players: bytes.get_u32be(status, pos + 7) as usize,
+        }
+        let waiting = bytes.get_u32be(status, pos + 11) as usize
+        if status[pos] != managed.UNEXPORTED && !managed.observe_instance(i, bytes.get_u64be(status, pos + 85)) { return false }
+        if peer >= bus.PEERS {
+            if managed.elastic(i) && status[pos] > managed.UNEXPORTED {
+                NODE_VOTE[i] = managed.vote_capacity(i, peer, bytes.get_u64be(status, pos + 53))
+                NODE_OFFER_TIME[i] = bytes.get_u64be(status, pos + 61)
+            }
+        } else if width > SERVICE_BASE && status[pos + SERVICE_BASE] == 1 {
+            bus.owner_lost(i)
+        } else if status[pos] == managed.UNEXPORTED || status[pos + 1] & managed.ACTIVE_SLOT == 0 && !managed.elastic(i) {
+            bus.drop_remote_login(i)
+        } else if sent + managed.FRESH_MS * 1000 > clock.monotonic_us() {
+            // A parked keeper can still be serving existing players.
+            // Its owner revokes the login on retirement. An empty
+            // verifier always withdraws a previous grant in import_login.
+            bus.import_login(i, peer, &status[pos + 53..pos + 85])
+            if width > SERVICE_BASE { bus.import_keeper(i, &status[pos + SERVICE_BASE..pos + width], sent) }
+        }
+        managed.service_usage(i, usage, &labels, bytes.get_u32be(status, pos + 15) as usize)
+        managed.service_reply(s.targets[j], s.sending, sent / 1000, status[pos], status[pos + 1], others, waiting, status[pos + 2])
+    }
+    s.acknowledged = s.sending
+    s.next = sent + (if peer >= bus.PEERS { 250000 } else { 500000 })
+    true
+}
+
+fn replace_waiting(peer: usize, waiting: &[usize; GAMES]) {
+    let lease = &mut LEASES[peer]
+    for j in 0..config.NBACKENDS {
+        if lease.waiting[j] == waiting[j] { continue }
+        managed.replace_waiting(j, lease.waiting[j], waiting[j])
+        lease.waiting[j] = waiting[j]
+    }
+}
+
+// Validate the complete bounded snapshot before changing any hold.
+// A denied or unknown name has an explicit negative response, preserving
+// the authenticated peer link and unrelated services on that connection.
+fn receive_services(peer: usize, data: &[u8], reply: &mut [u8; ..SERVICE_REPLY]) -> bool {
+    if REMOTE_EPOCH[peer] == 0 || data.len() == 0 && !NODES.agent || data.len() > (82 + NODE_VIEW) * GAMES { return false }
+    // The route carries Raft and template traffic before the local registry
+    // has recovered. Never publish provisional IDs or controller grants.
+    let serving = control.READY && service_connected(peer)
+    var order: [usize; ..GAMES] = []
+    var next: [managed.Demand; GAMES] = [managed.NO_DEMAND; GAMES]
+    var moves: [u16; GAMES] = [0; GAMES]
+    var seen: [bool; GAMES] = [false; GAMES]
+    var ops: [u8; GAMES] = [0; GAMES]
+    var serials: [u64; GAMES] = [0; GAMES]
+    var views: [usize; GAMES] = [0; GAMES]
+    var waiting: [usize; GAMES] = [0; GAMES]
+    var at: usize = 0
+    var playing: usize = 0
+    var pending: usize = 0
+    var queued: usize = 0
+    while at < data.len() {
+        let extended = data[at] & HAS_MOVES != 0
+        let size = (data[at] & 127) as usize
+        at += 1
+        if size == 0 || size > 32 || order.len() == GAMES || at + size + 47 > data.len() { return false }
+        let name = &data[at..at + size]
+        if !bus.valid_name(name) { return false }
+        at += size
+        let total = bytes.get_u16be(data, at) as usize
+        let joined = bytes.get_u16be(data, at + 2) as usize
+        let depth = bytes.get_u16be(data, at + 4) as usize
+        let code = data[at + 6]
+        let serial = bytes.get_u64be(data, at + 7)
+        let contract = &data[at + 15..at + 47]
+        at += 47
+        if joined > total || total > players.MAX || depth > players.MAX || code > CACHE_WARM { return false }
+        var held: u16 = 0
+        if extended {
+            if LIVE.queues || !NODES.agent && INBOUND_CAPS[peer].supported & QUEUE_FEATURE == 0 || at + 2 > data.len() { return false }
+            held = bytes.get_u16be(data, at)
+            if held == 0 || held as usize > total - joined { return false }
+            at += 2
+        }
+        let view = at
+        if NODES.agent {
+            if at + NODE_VIEW > data.len() || !valid_node_view(&data[at..at + NODE_VIEW]) { return false }
+            at += NODE_VIEW
+        }
+        playing += joined
+        pending += total - joined
+        if playing > players.MAX || pending > players.MAX { return false }
+        let i = config.backend_slot(name).unwrap_or(config.NONE)
+        let ballot = i < GAMES && managed.elastic(i) && managed.on_peer(i, peer) && total == 0 && depth == 0 && code == 0
+        if !serving || i >= GAMES || !(ballot || service_role(i) == EXPORT || managed.distributed(i) && managed.local_launch(i)) || !equal_bytes(contract, &request_contract(i, NODES.agent)) {
+            order.push(config.NONE)
+            continue
+        }
+        if seen[i] { return false }
+        seen[i] = true
+        views[i] = view
+        if depth > 0 {
+            let base = managed.group_base(i)
+            if !managed.distributed(i) || managed.group_name(i).len() == 0 ||
+                waiting[base] != 0 && waiting[base] != depth { return false }
+            if waiting[base] == 0 { queued += depth }
+            if queued > players.MAX { return false }
+            waiting[base] = depth
+        }
+        ops[i] = code
+        serials[i] = serial
+        moves[i] = held
+        if managed.owns(i) { next[i] = managed.Demand { reservations: total, players: joined } }
+        order.push(i)
+    }
+    var summary: [u8; HOST_USAGE] = [0; HOST_USAGE]
+    let width = service_width(peer)
+    if !serving {
+        // A brief asymmetric reconnect must not revoke live holds.
+        var denied: [u8; SERVICE_ROW] = [0; SERVICE_ROW]
+        denied[0] = managed.UNEXPORTED
+        denied[SERVICE_BASE] = 1
+        for _ in 0..order.len() { reply.extend(&denied[0..width]) }
+        reply.extend(&summary)
+        return true
+    }
+    let lease = &mut LEASES[peer]
+    for i in &EXPORTED { lease.holds[i] = managed.renew_service(i, lease.holds[i], next[i], moves[i] as usize) }
+    replace_waiting(peer, &waiting)
+    lease.epoch = REMOTE_EPOCH[peer]
+    lease.until = clock.monotonic_us() + managed.SERVICE_LEASE_MS * 1000
+    if NODES.agent {
+        for i in &order {
+            if i != config.NONE { apply_node_view(peer, i, &data[views[i]..views[i] + NODE_VIEW]) }
+        }
+    }
+    // Complete all changes before reporting availability. Registering
+    // one slot may consume headroom needed by another row in this reply.
+    for i in &order {
+        if i != config.NONE && ops[i] != 0 {
+            ops[i] = if controlled_by(i, peer) && managed.operation_matches(i, ops[i], serials[i]) && fleet_apply(i, peer, ops[i]) { 1 } else { 2 }
+        }
+    }
+    var shared_group = NODES.agent
+    for i in &order {
+        var row: [u8; SERVICE_ROW] = [0; SERVICE_ROW]
+        if i == config.NONE { row[0] = managed.UNEXPORTED; reply.extend(&row[0..width]); continue }
+        if !managed.owns(i) && ops[i] == 0 && managed.elastic(i) && managed.on_peer(i, peer) {
+            // The serial of a standby row never names a live instance.
+            bytes.set_u64be(&mut row, 85, managed.vote_capacity(i, peer, serials[i]))
+            if !managed.local_launch(i) {
+                row[0] = managed.UNEXPORTED
+                row[1] = STANDBY_SLOT
+                reply.extend(&row[0..width])
+                continue
+            }
+        }
+        if managed.distributed(i) || controlled_by(i, peer) { shared_group = true }
+        row[2] = ops[i]
+        row[0] = managed.service_status(i)
+        if !managed.owns(i) { row[0] = STANDBY_STATUS; row[1] |= STANDBY_SLOT }
+        if managed.owns(i) && managed.slot_active(i) { row[1] |= managed.ACTIVE_SLOT }
+        if managed.persistent(i) && managed.mobile(i) { row[1] |= PERSISTENT_SLOT }
+        if managed.disposable(i) { row[1] |= DISPOSABLE_SLOT }
+        if controlled_by(i, peer) {
+            bytes.set_u32be(&mut row, 15, managed.reservation_mb(i) as u32)
+            let recipe = managed.template_name(i)
+            row[19] = recipe.len() as u8
+            for k, c in recipe { row[20 + k] = c }
+            row[52] = managed.warm_status(i)
+        }
+        if managed.owns(i) {
+            bytes.set_u64be(&mut row, 85, managed.instance_id(i))
+            if NODES.agent {
+                // Agents have no broker login. Return their capacity offer
+                // for this slot, echoed in the next controller snapshot.
+                bytes.set_u64be(&mut row, 53, managed.capacity_offer(i))
+                bytes.set_u64be(&mut row, 61, clock.monotonic_us() / 1000)
+            } else {
+                for j, b in bus.exported_login(i) { row[53 + j] = b }
+            }
+            if width > SERVICE_BASE { bus.export_keeper(i, &mut row[SERVICE_BASE..width]) }
+        }
+        if controlled_by(i, peer) { row[1] |= managed.MAY_CONTROL }
+        if lease.holds[i].reservations >= next[i].reservations { row[1] |= managed.GRANTED }
+        if managed.owns(i) && managed.slot_paused(i) { row[1] |= managed.PAUSED }
+        if managed.owner_dev(i) { row[1] |= managed.DEVELOPMENT }
+        let d = if managed.owns(i) { managed.demand(i) } else { managed.NO_DEMAND }
+        bytes.set_u32be(&mut row, 3, (d.reservations - lease.holds[i].reservations) as u32)
+        bytes.set_u32be(&mut row, 7, (d.players - lease.holds[i].players) as u32)
+        bytes.set_u32be(&mut row, 11, (managed.waiting_total(i) - lease.waiting[managed.group_base(i)]) as u32)
+        reply.extend(&row[0..width])
+    }
+    // Send one host-wide load report regardless of the number of slots.
+    // Only peers with a matching group need this scheduling information.
+    if shared_group {
+        let u = managed.host_usage()
+        bytes.set_u16be(&mut summary, 0, u.instances as u16)
+        bytes.set_u16be(&mut summary, 2, u.instance_limit as u16)
+        bytes.set_u64be(&mut summary, 4, u.allocated_mb as u64)
+        bytes.set_u64be(&mut summary, 12, u.memory_limit_mb as u64)
+        summary[20] = managed.schedule()
+        summary[21] = if managed.drained() { 1 } else { 0 }
+        summary[22] = if controls_host(peer) { 1 } else { 0 }
+        let r = u.resources
+        bytes.set_u64be(&mut summary, 23, r.memory_total_mb as u64)
+        bytes.set_u64be(&mut summary, 31, r.memory_available_mb as u64)
+        bytes.set_u64be(&mut summary, 39, r.disk_total_mb as u64)
+        bytes.set_u64be(&mut summary, 47, r.disk_free_mb as u64)
+        bytes.set_u64be(&mut summary, 55, r.cpus as u64)
+        bytes.set_u64be(&mut summary, 63, r.load_milli as u64)
+        bytes.set_u64be(&mut summary, 71, u.min_free_disk_mb as u64)
+    }
+    reply.extend(&summary)
+    if shared_group { reply.extend(managed.host_labels()) }
+    true
+}
+
+fn forget_services(peer: usize) {
+    let lease = &mut LEASES[peer]
+    if lease.until == 0 { return }
+    for i in &EXPORTED { lease.holds[i] = managed.renew_service(i, lease.holds[i], managed.NO_DEMAND) }
+    replace_waiting(peer, &[0; GAMES])
+    lease.until = 0
+    lease.epoch = 0
+}
+
+// Keep active TCP games through a brief QUIC reconnect. A replacement
+// process has no old sessions, so its first roster retires them immediately.
+fn service_epoch(peer: usize, epoch: u64) {
+    if LEASES[peer].epoch != epoch { forget_services(peer) }
+}
+
+fn expire_services() {
+    if EXPORTED.len() == 0 { return }
+    let now = clock.monotonic_us()
+    if now < SERVICE_CHECK { return }
+    SERVICE_CHECK = now + 50000
+    for peer in 0..LIVE.members.len() + NODES.controllers.len() {
+        if LEASES[peer].until != 0 && now >= LEASES[peer].until { forget_services(peer) }
+    }
+}
+
+// Agents have no cluster accept task. Expire reservations even when all
+// controller connections are down and suppress new automatic placements.
+pub fn agent_tick() -> bool {
+    expire_services()
+    for peer in 0..NODES.controllers.len() {
+        if service_connected(peer) && LEASES[peer].until != 0 { return true }
+    }
+    false
+}
+
+fn services_draining() -> bool {
+    for host in 0..NODES.hosts.len() {
+        let peer = bus.PEERS + host
+        if service_connected(peer) && REQUESTED[peer].acknowledged != managed.demand_version(peer) { return true }
+    }
+    for peer in 0..LIVE.members.len() + NODES.controllers.len() {
+        if service_connected(peer) && REQUESTED[peer].acknowledged != managed.demand_version(peer) { return true }
+        for i in &EXPORTED { if LEASES[peer].holds[i].reservations != 0 { return true } }
+    }
+    false
+}
+
+fn service_json(out: &mut [u8; >..]) {
+    out.extend(",\"services\":[")
+    var comma = false
+    for i in 0..config.NBACKENDS {
+        let role = service_role(i)
+        if role == 0 { continue }
+        if comma { out.push(b',') }
+        comma = true
+        let owner = if role == EXPORT { host_name(HERE) } else { host_name(role as usize - 1) }
+        let d = managed.demand(i)
+        fmt.push(out, "{{\"name\":\"{}\",\"owner\":\"{}\",\"status\":\"{}\",", &config.BACKENDS[i].name, owner, managed.service_label(i))
+        fmt.push(out, "\"instance_name\":\"{}\",\"instance_id\":{},", managed.instance_name(i), managed.instance_id(i))
+        if managed.distributed(i) || managed.can_control(i) {
+            let total = managed.total_demand(i)
+            fmt.push(out, "\"group\":\"{}\",\"active\":{},\"paused\":{},\"can_control\":{},", &managed.group_name(i),
+                managed.slot_active(i), managed.slot_paused(i), managed.can_control(i))
+            fmt.push(out, "\"owner_players\":{},\"owner_reservations\":{},\"operation\":\"{}\",\"result\":\"{}\",",
+                total.players, total.reservations, managed.operation_name(i), managed.operation_status(i))
+        }
+        fmt.push(out, "\"players\":{},\"reservations\":{}}}", d.players, d.reservations)
+    }
+    out.push(b']')
+}

@@ -1,286 +1,279 @@
-# Instance database: SQLite, PostgreSQL or MariaDB
+# Instance databases
 
-Rift keeps its durable state in one database, the **instance database**:
+Use an instance database to keep service registrations, permission edits and
+player history across restarts. SQLite works on a single host. PostgreSQL and
+MariaDB let a second host take over the same instance.
 
-- instance registrations, login generations, group states and node
-  schedules ([service groups](service-groups.md), [nodes](nodes.md));
-- the [permission store](permissions.md) and its audit log;
-- the [player directory](players-api.md): names, last seen, languages;
-- with `extensions.storage.database = true`, the
-  [extension store](extensions.md#storage).
+Install the matching `rift-database` executable beside `rift`. The two
+programs are written in Gyr. A source build with `make proxy database`
+builds both. Rift starts the database worker only when a configuration
+selects a database. Without this setting, the proxy can run on its own.
 
-By default this is the SQLite file `instance_database` (`rift.sqlite3` beside
-the configuration). It needs no setup and suits a single host. Rift can keep
-the same tables on a database server instead, PostgreSQL or MariaDB. Every
-backend behaves the same: the same features, the same limits, the same
-`rift check --strict` coverage.
+## SQLite
 
-| | SQLite (default) | PostgreSQL | MariaDB |
-| --- | --- | --- | --- |
-| Setup | None | A database and a role | A database and a user |
-| Where the data lives | A file on the controller's disk | A database server, reachable from any host | A database server, reachable from any host |
-| Backups | Copy the file while Rift is stopped | `pg_dump` while Rift runs, or the server's own backups and replicas | `mariadb-dump --single-transaction` while Rift runs, or the server's own backups and replicas |
-| A second controller | Not possible alone; a [cluster](clustering.md) replicates SQLite to several active proxies | A [standby](#standby-controllers) that takes over when the first stops | The same |
-| Inspect or report on the data | `sqlite3 rift.sqlite3` | Any PostgreSQL client or BI tool, from anywhere | Any MariaDB or MySQL client or BI tool, from anywhere |
+With the worker installed, `rift init` enables SQLite in the generated
+configuration. If the worker is absent during initialization, the new file
+contains a commented example. Installing or removing a worker later never
+changes the configuration. A configured database requires its worker at
+every startup.
 
-Choose a server when you run [several hosts](nodes.md) and want the
-controller's state off its own disk, want a standby controller, or already
-run one with backups and replication. Pick whichever of the two you already
-operate; Rift works the same on both.
-
-A [cluster](clustering.md) of several active proxies keeps SQLite instead: it
-replicates the instance database to every peer with Raft and needs no
-database server. It cannot use PostgreSQL or MariaDB.
-
-## Use PostgreSQL
-
-1. Create a role and a database for Rift (PostgreSQL 13 or newer):
-
-   ```sql
-   CREATE ROLE rift LOGIN PASSWORD 'change-me';
-   CREATE DATABASE rift OWNER rift;
-   ```
-
-   Rift creates its tables at the first start. It needs no superuser rights:
-   owning the database (or the [schema](#settings)) is enough.
-
-2. Put the connection URL in Rift's environment, never in `rift.lua`:
-
-   ```sh
-   RIFT_DATABASE_URL='postgres://rift:change-me@db.internal:5432/rift?sslmode=require'
-   ```
-
-3. Select the backend:
-
-   ```lua
-   rift.config.database = { backend = "postgres" }
-   ```
-
-4. Check it, then start Rift:
-
-   ```sh
-   rift check --strict rift.lua
-   ```
-
-   The strict check connects read-only and reports whether Rift's tables
-   exist yet, whether their schema version is supported, and whether the
-   registered instances fit the configuration. It changes nothing.
-
-To move data you already have, see [copy between backends](#copy-between-backends).
-
-## Use MariaDB
-
-1. Create a database and a user for Rift (MariaDB 10.5 or newer; MySQL is
-   not supported, it lacks `INSERT ... RETURNING`):
-
-   ```sql
-   CREATE DATABASE rift CHARACTER SET utf8mb4 COLLATE utf8mb4_nopad_bin;
-   CREATE USER 'rift'@'%' IDENTIFIED BY 'change-me';
-   GRANT ALL PRIVILEGES ON rift.* TO 'rift'@'%';
-   ```
-
-   Rift creates its tables at the first start, each with the bytewise
-   `utf8mb4_nopad_bin` collation whatever the database's default is. All
-   privileges on its own database are enough. To let Rift create the
-   database named by [`schema`](#settings) itself, grant `CREATE` on it too.
-
-2. Put the connection URL in Rift's environment, never in `rift.lua`:
-
-   ```sh
-   RIFT_DATABASE_URL='mariadb://rift:change-me@db.internal:3306/rift?require_ssl=true'
-   ```
-
-3. Select the backend:
-
-   ```lua
-   rift.config.database = { backend = "mariadb" }
-   ```
-
-4. Check it with `rift check --strict rift.lua`, then start Rift, as for
-   PostgreSQL.
-
-The [settings](#settings) are the same as for PostgreSQL. `schema` names a
-database on the server instead of the URL's, created when missing, so
-several Rift networks can share one server.
-
-### The MariaDB URL
-
-The URL takes the form `mariadb://user:password@host:port/database?options`
-(`mysql://` works too). Useful options:
-
-| Option | Effect |
-| --- | --- |
-| `require_ssl=true` | Use TLS, verifying the server's certificate and name against the public CAs and `database.ca`. Without it (and without `database.ca`), the connection is not encrypted |
-| `verify_identity=false` | With TLS, accept a certificate that does not name the host (only on a trusted network) |
-| `socket=/run/mysqld/mysqld.sock` | Connect through this Unix socket |
-| `compression=fast` | Compress the protocol |
-
-Setting `database.ca` turns TLS on by itself. Rift runs every session with
-`ANSI_QUOTES`, `PIPES_AS_CONCAT`, `NO_BACKSLASH_ESCAPES` and strict tables,
-whatever the server's `sql_mode` is.
-
-### Settings
+To select a different database path, set the following field in `rift.lua`.
 
 ```lua
-rift.config.database = {
-    backend = "postgres",
-    url_env = "RIFT_DATABASE_URL", -- the default
-    ca = "certs/postgres-ca.pem",  -- optional
-    schema = "rift",               -- optional
-    standby = false,               -- the default
-}
+database = { backend = "sqlite", file = "state/rift.sqlite3" },
 ```
 
-| Field | Default | Meaning |
+The default file is `rift.sqlite3` beside the configuration. Paths in the
+configuration are relative to its directory. On first start, Rift creates
+missing directories and a private database file. Keep its directory writable
+only by the controller account. The adjacent `.lock` file coordinates
+ownership and must stay in place while Rift is running. Use a local
+filesystem that supports file locking.
+
+## PostgreSQL and MariaDB
+
+Prepare a dedicated database and account. For PostgreSQL the default schema
+is `public`. If you choose a different schema, create it first and grant the
+account usage and table creation there. For MariaDB, grant access to the
+database in the connection URL or the one selected by `schema`. Rift creates
+`rift_state` and `rift_session` on first start. The account needs to read,
+insert, update and delete state rows, and read, insert and update the
+single session row. Grant table creation rights when upgrading an existing
+installation. Both MariaDB tables must use InnoDB.
+
+Pass the URL through a secret environment variable in your service manager.
+Use percent encoding for reserved characters in credentials. Example URL
+shapes are shown below.
+
+```text
+postgres://rift:PASSWORD@db.internal:5432/rift
+mariadb://rift:PASSWORD@db.internal:3306/rift
+```
+
+The schemes `postgresql` and `mysql` also work for their respective
+drivers. Choose the corresponding backend in the returned table.
+
+```lua
+database = {
+    backend = "postgres",          -- or "mariadb"
+    url_env = "RIFT_DATABASE_URL",
+    timeout_ms = 5000,
+    ca = "certs/database-ca.pem",  -- omit for system trust roots
+},
+```
+
+The worker verifies the TLS certificate chain and server name. A configured
+PEM bundle supplies the trust roots for this connection. The default ports
+are 5432 and 3306. PostgreSQL accepts `?sslmode=verify-full` or
+`?sslmode=require` with the same verification. MariaDB accepts
+`?require_ssl=true`. For isolated local test servers, the explicit options
+`?sslmode=disable` and `?require_ssl=false` disable TLS. They conflict with
+`ca`. Rift rejects unrecognized URL options.
+
+For PostgreSQL failover, list up to 64 endpoints in the authority. Each
+attempt uses the corresponding hostname for certificate verification.
+Set `target_session_attrs=read-write` to skip read-only sessions before
+taking the instance lock. The default `any` accepts either session type.
+
+```text
+postgresql://rift:PASSWORD@db1.internal:5432,db2.internal:5432/rift?target_session_attrs=read-write
+postgresql://rift:PASSWORD@/rift?host=db1.internal,db2.internal&port=5432,5433&target_session_attrs=read-write
+```
+
+All endpoints must belong to the same database installation. On reconnect
+Rift rechecks the owner and the last confirmed write before resuming.
+The driver never replays an unverified commit on a different database.
+
+On Unix, specify the PostgreSQL socket directory or the full MariaDB
+socket path. A percent-encoded directory also works in a PostgreSQL host
+position. Use an account with the appropriate local authentication policy.
+Omit the password for a passwordless PostgreSQL peer login.
+
+```text
+postgresql://rift@/rift?host=%2Fvar%2Frun%2Fpostgresql&port=5432
+mariadb://rift:PASSWORD@localhost/rift?socket=%2Fvar%2Frun%2Fmysqld%2Fmysqld.sock
+```
+
+Local sockets use filesystem access controls and database authentication.
+A local path combined with a CA file or a requirement for TLS is rejected.
+
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| `backend` | required | `"postgres"`, `"mariadb"`, or `"sqlite"` for the default file (then no other field is allowed; the file is `instance_database`) |
-| `url_env` | `RIFT_DATABASE_URL` | Environment variable holding the connection URL. Read once at startup; servers Rift starts never inherit it |
-| `url` | none | The URL itself, instead of `url_env`. Use it only for a URL without a password (a server that trusts Rift's Unix socket peer, for example), since `rift.lua` is not a secret |
-| `ca` | none | PEM file with certificates to trust for TLS, in addition to the public CAs. Relative to the configuration file |
-| `schema` | the role's `search_path`; the URL's database on MariaDB | Keep Rift's tables in this schema (on MariaDB: this database), created when missing. Lets several Rift networks share one database or server: give each its own schema |
-| `standby` | `false` | Wait for the controller that owns the database instead of failing; see [standby controllers](#standby-controllers) |
+| `backend` | Required | `sqlite`, `postgres` or `mariadb` |
+| `file` | `rift.sqlite3` | SQLite database path |
+| `url_env` | `RIFT_DATABASE_URL` | Server connection URL, read once at startup |
+| `schema` | `public` on PostgreSQL, URL database on MariaDB | PostgreSQL schema or MariaDB database |
+| `timeout_ms` | 5000 | Timeout for each server connect, authentication or SQL operation, from 100 to 30000 ms |
+| `ca` | System trust roots | PEM bundle for the database connection |
+| `permissions` | `true` | Persist permission changes and their audit records |
+| `players` | `true` | Retain a directory of recently seen players |
+| `standby` | `false` | Wait for the instance owner to exit |
 
-Changing any of these needs a restart; a reload that changes them is refused.
+The URL variable and schema names use up to 63 ASCII letters, digits and
+underscores, with a letter or underscore first. `file` is specific to
+SQLite. The URL, schema, CA and timeout settings apply to server databases.
+Changing database settings requires a restart.
 
-### The PostgreSQL URL
+Run `rift check rift.lua` with the same environment as the service. This
+checks connectivity and validates existing records against the configuration
+without claiming ownership or creating a missing table or file. A successful
+check of an empty database still requires creation rights at first start.
+An unreadable or incompatible record prevents startup.
 
-The URL takes the libpq form `postgres://user:password@host:port/database?options`.
-Useful options:
+## What persists
 
-| Option | Effect |
-| --- | --- |
-| `sslmode=disable`, `prefer` (default), `require` | Whether TLS is used. With TLS, Rift always verifies the server's certificate and name against the public CAs and `database.ca` |
-| `connect_timeout=10` | Seconds to wait for a connection (default 10) |
-| `target_session_attrs=read-write` | With several hosts (`postgres://rift@db1,db2/rift?...`), Rift connects to the writable primary, so it follows a PostgreSQL failover when it reconnects |
-| `options=-c%20statement_timeout%3D30s` | Server settings for Rift's session |
+* The [managed server](managed-servers.md) registration snapshot stores
+  group members, instance identifiers, group modes, disabled members,
+  node schedules and pending removals.
+  Omit `managed_state` when using a database.
+* By default [permissions](permissions.md) use the instance database,
+  including the permission audit archive and last-seen name bindings.
+  Set `database.permissions = false` to use `permissions.file` or
+  `cluster.permissions` instead.
+* The [player directory](#player-directory) retains account names, addresses
+  and language preferences. Set `database.players = false` to disable new
+  tracking and directory queries. This setting leaves existing rows intact.
+* Each standalone [persistent plugin](plugins.md) keeps its private store
+  in the instance database. An existing `.rift-NAME.store` file is imported
+  on the first successful activation if the plugin has no database record.
+* Select `storage = { database = true }` to include the [main Lua store](lua.md).
+  The [per-owner quotas](host-services.md#persistent-state) stay in the
+  configuration. In a persistent cluster, use a cluster backup to retain
+  private plugin stores.
 
-A Unix socket works too: `postgres://rift@%2Fvar%2Frun%2Fpostgresql/rift`.
+Configuration, game directories, world backups, templates, software caches,
+cluster logs and separately configured files stay outside this database.
+A standby needs access to its own copies or the same underlying storage.
+Use a separate database or schema for each active proxy. In a Raft cluster,
+the database is local to one member and cluster replication remains
+responsible for shared cluster data.
 
-> [!IMPORTANT]
-> With `sslmode=prefer` and a server that offers TLS with a certificate Rift
-> cannot verify (for example a self-signed one), the connection fails. Give
-> the server's CA as `database.ca`, or use `sslmode=disable` on a trusted
-> network.
+Rift stores versioned rows in `rift_state(slot, format, payload)`. Slots
+1 through 3 hold the managed, permission and Lua snapshots in format 1.
+Slots 4 through 4,194,307 hold checksummed player records in format 2,
+with 32-bit slot indices. Older player records are incompatible. Deploy
+the proxy and database worker together and start with a new database.
+Permission audit pages use format 3 starting at slot 4,194,308. The
+permission snapshot records how many archive bytes are committed. A
+partially written suffix stays invisible after an interrupted edit.
+Database copies preserve the archive with its snapshot.
 
-## One owner at a time
+Format 4 uses negative slots for private plugin headers and overflow pages
+of both kinds of store. Up to 128 plugin names retain separate records.
+Snapshots over 1 MiB use 1 MiB pages. Rift writes an inactive set of pages
+first, then switches the owner header in one commit. A failed write can leave
+unused pages. Database copies preserve both generations. Size storage for
+both generations and base64 encoding overhead.
 
-Exactly one Rift writes to a database, as with the SQLite file and its
-`.lock`. For PostgreSQL, the owning Rift holds a session-level advisory lock
-for its schema; for MariaDB, a named lock (`GET_LOCK`) for its database. A
-second Rift pointed at the same database and schema refuses to start:
+Each login, switch, departure or language edit updates only the affected
+directory account. Startup and database copies
+read up to 4,096 player records per query and verify each page against the
+next expected slot. Each individual SQL payload fits in 20 MiB.
+Size server packet limits for your largest encoded row. Treat the table and exports as sensitive.
+Use the operator interfaces to change records.
 
-```text
-rift: instance database postgres://rift@db.internal:5432/rift: already in use by rift/1f2a-… from 10.0.0.2; another Rift owns this database (set database.standby = true to wait for it)
+## Player directory
+
+The directory keeps the 4,194,304 most recently seen accounts. Record
+storage grows in pages of 1,024 accounts as players join. A standalone
+proxy evicts the oldest offline record when full. It keeps records in
+memory until restart if no database is configured. A [persistent
+cluster](shared-data.md) uses one directory in Raft, including when peers
+have no SQL database. All peers evict the same least recently seen record
+in committed order. A name match ignores case and selects the most recent
+account with that name. UUIDs are stable across renames for authenticated
+players. Use UUIDs for administrative changes.
+
+```sh
+rift admin directory
+rift admin directory Alex
+rift admin directory search Al 10
+rift admin language Alex de_DE
+rift admin language Alex default
 ```
 
-On MariaDB the owner is named by its connection id (`connection 42`), with
-its account and address when Rift's user may see other connections (the
-`PROCESS` privilege).
+Directory reads require the `audit` grant. The newest entries appear first.
+The default result limit is 20 and the maximum is 100. Records include
+`uuid`, `name`, `first_seen`, `last_seen` in Unix seconds, `last_ip`,
+`last_server`, `online` and an optional `language`. The IP address may come
+from a trusted forwarding proxy. Restrict access to operators and plugins
+that need this information. Set `players = { record_ip = false }` at the
+top level to leave `last_ip` empty on future observations while preserving
+names, language and recent activity. Changing this setting does not purge
+existing records, earlier log entries or backups.
 
-Nodes never connect to the database; only the controller does.
-
-When the owner's connection drops (a network blip, a database restart), Rift
-reconnects and takes its lock back. Statements during the outage fail and are
-logged; a write in progress is rolled back and reported to whoever asked for
-it. If, by the time it reconnects, **another** Rift holds the lock, the old
-owner has been replaced. It logs this and exits immediately, so two
-controllers never act on the same data:
-
-```text
-rift: error: database postgres://rift@db.internal:5432/rift is now owned by rift/77c1-… from 10.0.0.3: another Rift took over while the connection was down; exiting so two Rifts never write at once
-```
+Changing the preferred language requires the `console` grant. A tag has at
+most 32 ASCII letters, digits, underscores or hyphens. The change applies to
+the current session and future joins. Use `default` to resume the client's
+reported locale. [Lua](lua.md) exposes the same directory through
+`rift.players.lookup`, `rift.players.search` and `rift.players.set_language`.
 
 ## Standby controllers
 
-With `standby = true`, a Rift that finds the database owned waits, retrying
-every second, and starts once the owner's session ends:
+Start the primary with ordinary settings. Start a standalone spare with
+the same database, registrations, configuration and secrets, and set
+`standby = true`. The spare waits before opening game or operator listeners
+or launching servers. It retries ownership every second and loads current
+state after obtaining the lock. A second ordinary controller exits with an
+error. Standby mode and a Raft cluster cannot be combined.
 
-```text
-rift: standing by: database postgres://rift@db.internal:5432/rift is owned by rift/1f2a-… from 10.0.0.2; starting once it is released
-rift: took over database postgres://rift@db.internal:5432/rift
-```
+The server lock belongs to the same persistent SQL session that executes
+mutations. Use a direct connection or session-affine pooling. PostgreSQL
+uses a database and schema scoped advisory lock. MariaDB uses a named lock
+for the selected database. For SQLite, controllers on the same host use the
+adjacent lock file.
 
-Run a second controller on another host with the same configuration and
-`standby = true`. When the active controller stops or its host dies,
-the server ends its session and the standby takes the lock and starts: it
-restores the registered instances, and [node agents](nodes.md) keep their
-servers running and are adopted again once they reach the new controller.
+Rift checks the session once a second. If a PostgreSQL or MariaDB connection
+drops, Rift reconnects with the original credentials and TLS settings. During
+an outage it pauses new game connections, rejects database changes and
+continues checking for recovery. The operator status reports
+`"admission":"database"`. A waiting standby also reconnects if its session
+drops. In a persistent cluster, the SQL mirrors of the directory, Lua store
+and committed server placements catch up from Raft state after recovery.
+Clean shutdown releases the lock after managed workers finish.
 
-A standby is a cold spare, not a second active proxy. For proxies that all
-accept players, and lose only their own players when one fails, run a
-[cluster](clustering.md#cluster-or-standby) instead. Plan for these:
+The original controller resumes only after taking the lock again and
+matching the token stored in `rift_session`. Every new owner replaces that
+token. If the previous session still holds the lock, Rift waits for the
+server to release it. If another controller took over, even briefly, the old
+controller exits with a failure status. Upgrade all controllers together.
+Use a single writable primary with durable commits. Route traffic only to
+a ready controller and configure server keepalives so stale sessions release
+their locks promptly. Protect shared game files and external systems
+separately.
 
-- **One address.** Players, node agents (`--controller`, `--web`) and
-  backends connect to one controller. Move a floating IP or DNS name to the
-  standby when it takes over (keepalived, a cloud load balancer health check
-  on the game port, or similar). The messaging certificate must name that
-  address on both hosts.
-- **Detection time.** A clean stop releases the lock at once. When the
-  active host vanishes, the server notices only when its TCP connection
-  times out. On PostgreSQL, lower `tcp_keepalives_idle`,
-  `tcp_keepalives_interval` and `tcp_keepalives_count` on the server to take
-  over within seconds rather than hours. MariaDB ends a silent connection
-  after `wait_timeout` (8 hours by default; Rift pings every 30 seconds, so
-  a lower value such as 120 is safe) or when the operating system's TCP
-  keepalive gives up.
-- **Files beside the configuration stay per host.** Templates
-  (`template_storage`), the software cache, the `rift.perms-changes/`
-  permission change stream and an extension store kept in a file are not in
-  the database. Keep templates on shared storage or sync them, and use
-  `extensions.storage = { database = true }`. Backends refetch permission
-  snapshots from the new controller, so the change stream may start over.
-- **Same secrets.** Node tokens, the forwarding secret and messaging
-  principals must be the same on both hosts.
+Each live SQL write changes the token in the same transaction as the data.
+If the reply to `COMMIT` is lost, Rift reads the token under the lock to
+determine whether the write committed. It retries only after confirming
+that the transaction did not commit. An unresolved commit, a lost lock,
+an incompatible database, a failed SQL statement or a dead worker still
+stops the controller. Check durable state before resubmitting an uncertain
+change. SQLite failures retain the same stop-on-error behavior.
 
 ## Copy between backends
 
-`rift database copy` copies every Rift table between a SQLite file and the
-PostgreSQL or MariaDB database `rift.config.database` names. Stop Rift first:
-both databases are opened exclusively.
+Stop controllers and standby processes first. Use a SQLite file as the
+portable copy. File arguments on the command line resolve from the shell's
+working directory. The configuration defaults to `rift.lua`.
 
 ```sh
-# From the configured instance_database file into the server:
-rift database copy rift.lua
-# From another file:
-rift database copy --from /var/backups/rift.sqlite3 rift.lua
-# Back from the server into a new SQLite file:
-rift database copy --to rift.sqlite3 rift.lua
+rift database copy --to ./snapshot.sqlite3 production.lua
+rift database copy --from ./snapshot.sqlite3 replacement.lua
+rift database copy --from ./snapshot.sqlite3 --replace replacement.lua
 ```
 
-To move between PostgreSQL and MariaDB, go through a SQLite file: copy
-`--to` a file with one backend configured, then copy `--from` that file with
-the other.
+Both sides require exclusive ownership. Rift validates the source against
+the configuration before opening the destination. An empty source is
+refused. The destination must be empty unless you supply `--replace`.
+Replacement deletes and rewrites the destination rows in one transaction
+and preserves IDs and revisions. Session tokens stay local to each server.
+A connection loss aborts the copy without replaying it. If the connection
+drops during `COMMIT`, verify the destination before retrying. The command
+can create an empty destination file or table.
 
-- Both sides are brought to the current schema first, as startup would.
-- Rows keep their ids, so permission revisions continue where they were.
-- A target that already holds data is refused; `--replace` deletes its rows
-  first. Everything happens in one transaction on the target.
-- Then set (or remove) `rift.config.database` and start Rift.
-
-To switch to a server:
-
-1. Stop Rift and keep a copy of `rift.sqlite3`.
-2. Add `rift.config.database = { backend = "postgres" }` (or `"mariadb"`)
-   and set `RIFT_DATABASE_URL`.
-3. Run `rift database copy rift.lua`, then `rift check --strict rift.lua`.
-4. Start Rift.
-
-To switch back, run `rift database copy --to rift.sqlite3 rift.lua`, remove
-`rift.config.database`, and start Rift.
-
-## Backups and upgrades
-
-- Back up with `pg_dump` or `mariadb-dump --single-transaction` (or the
-  server's continuous backups); unlike the SQLite file, this works while Rift
-  runs and gives a consistent snapshot.
-- A new release migrates Rift's tables in place at its first start, in one
-  transaction per component, and an older release refuses a newer schema
-  (`unsupported schema version N of <component>`). MariaDB commits table
-  changes immediately, so a migration it interrupts can leave some of a
-  component's new tables behind; restore the dump before trying again. Take
-  a dump before upgrading; rolling back means restoring it. See
-  [upgrade and rollback](upgrading.md).
-- Rift's tables are `rift_schema`, `instances`, `sequences`,
-  `login_generations`, `group_states`, `node_schedules`, `players`, the
-  `perm_*` tables and, with database storage, `extension_entries`. Treat them
-  as Rift's: change them through Rift, not by hand, while it runs.
+To move between PostgreSQL and MariaDB, export with the old configuration
+and import with the new one. Use the same registration definitions and
+enable the same optional stores on both sides. The command copies the Gyr
+instance database format. Legacy database schemas and separate JSON files
+require their own migration. Test recovery from an export before retiring
+the original database.

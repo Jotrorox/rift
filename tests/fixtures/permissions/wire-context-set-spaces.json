@@ -1,0 +1,7 @@
+{
+  "kind": "wire",
+  "name": "context-set-spaces",
+  "type": "context_set",
+  "json": {"server": "a b", "Game:Zone": ["West Pier", "North Shore"]},
+  "expect": {"server": "a b", "game:zone": ["north shore", "west pier"]}
+}

@@ -1,0 +1,76 @@
+--- a/hal/hosts/linux_aarch64/manifest.gyr
++++ b/hal/hosts/linux_aarch64/manifest.gyr
+@@ -84,6 +84,7 @@
+ }
+ 
+ // Linux AArch64 signal numbers (asm-generic/signal.h).
++pub const SIGHUP: u8 = 1
+ pub const SIGINT: u8 = 2
+ pub const SIGPIPE: u8 = 13
+ pub const SIGALRM: u8 = 14
+@@ -92,7 +93,8 @@
+ pub const SIGCHLD: u8 = 17
+ pub const SIGPROF: u8 = 27
+ 
+-pub const SIGNALS: [SignalVec; 7] = [
++pub const SIGNALS: [SignalVec; 8] = [
++    SignalVec { name: "SIGHUP", num: SIGHUP, catchable: true },
+     SignalVec { name: "SIGINT", num: SIGINT, catchable: true },
+     SignalVec { name: "SIGSEGV", num: SIGSEGV, catchable: true },
+     SignalVec { name: "SIGPIPE", num: SIGPIPE, catchable: true },
+--- a/hal/hosts/linux_x86_64/manifest.gyr
++++ b/hal/hosts/linux_x86_64/manifest.gyr
+@@ -81,6 +81,7 @@
+ }
+ 
+ // Linux x86-64 signal numbers (asm-generic/signal.h).
++pub const SIGHUP: u8 = 1
+ pub const SIGINT: u8 = 2
+ pub const SIGSEGV: u8 = 11
+ pub const SIGPIPE: u8 = 13
+@@ -89,7 +90,8 @@
+ pub const SIGCHLD: u8 = 17
+ pub const SIGPROF: u8 = 27
+ 
+-pub const SIGNALS: [SignalVec; 7] = [
++pub const SIGNALS: [SignalVec; 8] = [
++    SignalVec { name: "SIGHUP", num: SIGHUP, catchable: true },
+     SignalVec { name: "SIGINT", num: SIGINT, catchable: true },
+     SignalVec { name: "SIGSEGV", num: SIGSEGV, catchable: true },
+     SignalVec { name: "SIGPIPE", num: SIGPIPE, catchable: true },
+--- a/hal/hosts/macos_aarch64/manifest.gyr
++++ b/hal/hosts/macos_aarch64/manifest.gyr
+@@ -103,6 +103,7 @@
+ }
+ 
+ // Darwin signal numbers (sys/signal.h).
++pub const SIGHUP: u8 = 1
+ pub const SIGINT: u8 = 2
+ pub const SIGSEGV: u8 = 11
+ pub const SIGPIPE: u8 = 13
+@@ -111,7 +112,8 @@
+ pub const SIGCHLD: u8 = 20
+ pub const SIGPROF: u8 = 27
+ 
+-pub const SIGNALS: [SignalVec; 7] = [
++pub const SIGNALS: [SignalVec; 8] = [
++    SignalVec { name: "SIGHUP", num: SIGHUP, catchable: true },
+     SignalVec { name: "SIGINT", num: SIGINT, catchable: true },
+     SignalVec { name: "SIGSEGV", num: SIGSEGV, catchable: true },
+     SignalVec { name: "SIGPIPE", num: SIGPIPE, catchable: true },
+--- a/os/socket/tcp/tcp.gyr
++++ b/os/socket/tcp/tcp.gyr
+@@ -138,6 +138,13 @@
+     Ok(socket.decode(&sa))
+ }
+ 
++// The accepted socket can have a more specific address than its listener.
++pub fn local_addr(s: &TcpStream) -> Result<socket.SocketAddr, Errno> {
++    var sa: [u8; 28] = [0; 28]
++    sys.local_addr(&s.fd, &mut sa)?
++    Ok(socket.decode(&sa))
++}
++
+ // No more writes: the peer reads its end (Ok(0)) once it has the rest.
+ pub fn shutdown(s: &TcpStream) -> Result<(), Errno> { sys.shutdown_write(&s.fd) }
+ 

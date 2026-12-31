@@ -5,21 +5,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-/**
- * Rift's permission service. Reads are synchronous and answered from the local replica of the
- * proxy's data, without network; writes go to the proxy and complete when it has committed them,
- * failing with {@link PermissionTimeoutException} after the client timeout.
- *
- * <pre>{@code
- * RiftPermissions perms = RiftPermissions.get();
- * boolean fly = perms.check(player, "essentials.fly").asBoolean(false);
- * perms.user(uuid).set(Node.permission("essentials.fly", true).expiresIn(Duration.ofHours(1)))
- *      .thenAccept(applied -> log.info("revision " + applied.revision()));
- * }</pre>
- *
- * <p>Methods taking an {@code Object player} accept the platform's player type
- * ({@code org.bukkit.entity.Player} on Paper) and use that player's current contexts.
- */
+/** Local permission checks against the last synchronized compiled subjects. */
 public interface RiftPermissions {
     /** The group every user inherits implicitly; it always exists. */
     String DEFAULT_GROUP = "default";
@@ -39,8 +25,8 @@ public interface RiftPermissions {
      * @param uuid the player
      * @param node the permission, lowercased before matching
      * @param contexts the active contexts
-     * @return the answer; {@link Tristate#UNDEFINED} when nothing matches, the node is invalid or
-     *     the player is unknown here
+     * @return the answer; {@link Tristate#UNDEFINED} when nothing matches or the node is invalid.
+     *     An unavailable snapshot returns {@link Tristate#FALSE}
      */
     Tristate check(UUID uuid, String node, ContextSet contexts);
 
@@ -105,14 +91,49 @@ public interface RiftPermissions {
      */
     CompletableFuture<CompiledSubject> load(UUID uuid);
 
-    /** @return every group with weight, display name and chat nodes, as last fetched */
+    /** Fetch a group's ranked rules, or empty when the group does not exist. */
+    CompletableFuture<Optional<CompiledGroup>> fetchGroup(String name);
+
+    /** Group weights are available when the client enables the group directory. */
     List<GroupInfo> groups();
+
+    /**
+     * Run on the event thread after a new group table is available through {@link #groups()}.
+     * Enable the group directory on the client to receive these callbacks.
+     */
+    default Subscription onGroups(Runnable listener) {
+        java.util.Objects.requireNonNull(listener, "listener");
+        return events().subscribe(GroupsUpdatedEvent.class, event -> listener.run());
+    }
+
+    /** Request a refresh on every revision and until the player leaves. */
+    CompletableFuture<CompiledSubject> playerJoined(UUID uuid);
+
+    /** Forget the player. A following login starts with a new snapshot. */
+    void playerLeft(UUID uuid);
+
+    /** The caller should keep callbacks short and schedule Bukkit work on the appropriate thread. */
+    Subscription onUpdate(java.util.function.Consumer<UUID> listener);
+
+    /**
+     * Submit a permission command without the leading /perms. The actor must be a
+     * player on this backend. A null actor requires a control principal.
+     */
+    CompletableFuture<CommandReply> command(UUID actor, String line);
+
+    /** Forward the server's command arguments and request a rich reply when supported. */
+    default CompletableFuture<CommandReply> command(UUID actor, List<String> args) {
+        return command(actor, String.join(" ", args));
+    }
+
+    /** Whether the last synchronization with the proxy succeeded. */
+    boolean isAvailable();
 
     /**
      * Apply a change as this server.
      *
      * @param change the change
-     * @return the committed result
+     * @return the result, including whether replication is pending
      */
     CompletableFuture<Applied> apply(Change change);
 
@@ -123,7 +144,7 @@ public interface RiftPermissions {
      * @param actor the player, or null to act as this server
      * @param change the change
      * @param reason free text for the audit log, or null
-     * @return the committed result
+     * @return the result, including whether replication is pending
      */
     CompletableFuture<Applied> apply(Actor.Player actor, Change change, String reason);
 
@@ -154,6 +175,8 @@ public interface RiftPermissions {
     /** @return change and update events */
     EventBus events();
 
-    /** @return player contexts and custom calculators */
+    /** Validate and preview a change without committing it. */
+    CompletableFuture<Preview> preview(Actor.Player actor, Change change);
+
     Contexts contexts();
 }

@@ -1,0 +1,140 @@
+// Qualify local plugin message keys at the host boundary. This preserves
+// the key until the receiving player's locale is known, including when
+// the player belongs to another peer. Explicit namespaces are unchanged.
+use encoding.json
+use str
+
+fn scoped_key(namespace: &[u8], key: &[u8], out: &mut [u8; >..], quoted: bool) {
+    var candidate: [u8; >..<] = []
+    if namespace.len() > 0 && str.find(key, b':').is_none() {
+        candidate.extend(namespace)
+        candidate.push(b':')
+        candidate.extend(key)
+        // Keep shared keys for plugins which have no local definition.
+        if !has_template(&CONFIGS[CURRENT], &candidate) { candidate.clear() }
+    }
+    if candidate.len() == 0 { candidate.extend(key) }
+    if quoted { quote(out, &candidate) } else { out.extend(&candidate) }
+}
+
+#[recursive(max_depth = 40)]
+fn scoped_json(namespace: &[u8], v: json.Value, out: &mut [u8; >..], depth: usize) -> bool {
+    if depth >= 32 { return false }
+    if !v.is_object() && !v.is_array() { out.extend(v.raw()); return true }
+    let object = v.is_object()
+    let message = object && v.get("message").is_string() && (v.len() == 1 || v.len() == 2 && v.has("args"))
+    out.push(if object { b'{' } else { b'[' })
+    let start = out.len()
+    var entries = v.iter()
+    while let Some(item) = entries.next() {
+        if out.len() != start { out.push(b',') }
+        if object {
+            out.extend(item.key().raw())
+            out.push(b':')
+            if message && item.key().eq("message") {
+                let key = match item.text(&mut ESCAPES) { Some(s) => s, None => return false }
+                scoped_key(namespace, key, out, true)
+                continue
+            }
+            // These are opaque JSON objects returned in callbacks.
+            if item.key().eq("state") || item.key().eq("payload") || item.key().eq("additions") {
+                out.extend(item.raw())
+                continue
+            }
+        }
+        if !scoped_json(namespace, item, out, depth + 1) { return false }
+        if out.len() > BODY_LIMIT + 5 { return false }
+    }
+    out.push(if object { b'}' } else { b']' })
+    true
+}
+
+pub fn scope_document(namespace: &[u8], body: &[u8], out: &mut [u8; >..]) -> bool {
+    if body.len() == 0 { return true }
+    if body.len() > BODY_LIMIT { return false }
+    let root = match json.parse(body, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    scoped_json(namespace, root, out, 0)
+}
+
+pub fn scope_text(namespace: &[u8], text: &[u8], out: &mut [u8; >..]) -> bool {
+    if str.starts_with(text, "message:") {
+        out.extend("message:")
+        let end = str.find(text, 0).unwrap_or(text.len())
+        scoped_key(namespace, &text[8..end], out, false)
+        out.extend(&text[end..text.len()])
+    } else if str.starts_with(text, "json:") {
+        out.extend("json:")
+        if !scope_document(namespace, &text[5..text.len()], out) { return false }
+    } else { out.extend(text) }
+    true
+}
+
+// The player's proxy may have no copy of the originating plugin or theme.
+// Resolve authored text on the sender in the directory's effective language.
+// Keep a vanilla component so the owner can adapt it to the client protocol.
+pub fn authored(value: &[u8]) -> bool {
+    str.starts_with(value, "message:") || str.starts_with(value, "mini:") || str.starts_with(value, "json:")
+}
+
+pub fn export_text(value: &[u8], language: &[u8], out: &mut [u8; >..]) -> bool {
+    if !authored(value) { out.extend(value); return true }
+    out.extend("json:")
+    render(out, &CONFIGS[CURRENT], value, 777, language, false) && out.len() <= 32773
+}
+
+// Keep the document's JSON tape separate while the renderer parses markup
+// arguments and component runs with its ordinary scratch space.
+static var DOCUMENT: [json.Node; 16384] = [json.NODE; 16384]
+
+fn export_component(value: json.Value, language: &[u8], out: &mut [u8; >..]) -> bool {
+    var text: [u8; >..] = []
+    text.extend("json:")
+    text.extend(value.raw())
+    render(out, &CONFIGS[CURRENT], &text, 777, language, false)
+}
+
+fn export_literal(value: json.Value, language: &[u8], out: &mut [u8; >..]) -> bool {
+    let literal = match value.text(&mut ESCAPES) { Some(s) => s, None => return false }
+    if !authored(literal) { out.extend(value.raw()); return true }
+    var text: [u8; >..] = []
+    text.extend(literal)
+    render(out, &CONFIGS[CURRENT], &text, 777, language, false)
+}
+
+#[recursive(max_depth = 40)]
+fn export_node(value: json.Value, language: &[u8], out: &mut [u8; >..], depth: usize, literal: bool) -> bool {
+    if depth >= 32 { return false }
+    if literal && value.is_string() { return export_literal(value, language, out) }
+    if !value.is_object() && !value.is_array() { out.extend(value.raw()); return true }
+    let object = value.is_object()
+    if object && (value.has("message") || value.has("mini")) && (value.len() == 1 || value.len() == 2 && value.has("args")) {
+        return export_component(value, language, out)
+    }
+    out.push(if object { b'{' } else { b'[' })
+    let start = out.len()
+    var entries = value.iter()
+    while let Some(item) = entries.next() {
+        if out.len() > start { out.push(b',') }
+        if object {
+            out.extend(item.key().raw())
+            out.push(b':')
+            if item.key().eq("state") || item.key().eq("payload") || item.key().eq("additions") {
+                out.extend(item.raw())
+                continue
+            }
+        }
+        let text = if !object { literal } else {
+            item.key().eq("title") || item.key().eq("subtitle") || item.key().eq("name") ||
+                item.key().eq("label") || item.key().eq("lore") || item.key().eq("header") || item.key().eq("footer")
+        }
+        if !export_node(item, language, out, depth + 1, text) || out.len() > BODY_LIMIT { return false }
+    }
+    out.push(if object { b'}' } else { b']' })
+    true
+}
+
+fn export_document(body: &[u8], language: &[u8], out: &mut [u8; >..]) -> bool {
+    if body.len() == 0 { return true }
+    let root = match json.parse(body, &mut DOCUMENT) { Ok(v) => v, Err(_) => return false }
+    export_node(root, language, out, 0, true)
+}

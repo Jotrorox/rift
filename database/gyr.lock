@@ -1,0 +1,22 @@
+# gyr.lock: the dependencies and the files read at compile time, written by gyr. Do not edit.
+version = 1
+
+[[dep]]
+name = "database_io"
+path = "protocol"
+
+[[dep]]
+name = "mysql"
+lib = "mysql"
+
+[[dep]]
+name = "postgres"
+lib = "postgres"
+
+[[dep]]
+name = "process_guard"
+path = "../process_guard"
+
+[[dep]]
+name = "sqlite"
+lib = "sqlite"

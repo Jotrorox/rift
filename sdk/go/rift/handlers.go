@@ -5,15 +5,14 @@ import (
 
 	"go.bytecodealliance.org/cm"
 
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/handler"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/types"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/handler"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/types"
 )
 
-// The registered handlers. Each starts as a no-op default; the setters below
-// replace them.
+// Each registered callback starts with a safe default.
 var (
 	onInit           = func(string) (Registration, error) { return Registration{}, nil }
-	onReload         = func(string) error { return nil }
+	onReload         = func(string) error { return ErrNoReload }
 	onShutdown       = func(string) {}
 	onRoute          = func(Connection) RouteDecision { return RouteDefault() }
 	onLogin          = func(Context) Decision { return Continue() }
@@ -38,6 +37,9 @@ var (
 	onWork           = func([]byte) ([]byte, error) { return nil, ErrNoWork }
 )
 
+// ErrNoReload rejects settings changes when no OnReload handler is installed.
+var ErrNoReload = errors.New("hot reload requires a rift.OnReload handler")
+
 // ErrNoWork is what the default work handler answers every job with.
 var ErrNoWork = errors.New("this plugin has no background work")
 
@@ -55,22 +57,20 @@ var handled [HookKick + 1]bool
 // configuration as a JSON object ("{}" without one). Create subscriptions and
 // timers here. A returned error fails the plugin load.
 //
-// When the returned Registration.Hooks is nil, the SDK fills in the hooks
-// that have a handler set through the On* functions, so the host skips the
-// rest. A non-nil list is sent unchanged; an empty one delivers every hook
-// except chat and kick, which must be listed.
-//
-// A background worker instance never runs this handler; see OnWorkInit.
+// Leave Registration.Hooks nil to register just the installed handlers.
+// Background instances receive OnWorkInit instead.
 func OnInit(f func(configJSON string) (Registration, error)) { onInit = f }
 
-// OnReload sets the handler called when the configuration changes and the
-// manifest sets hot_reload = true.
+// OnReload receives the full new config_json on the running instance when
+// hot_reload is true. Validate the settings before changing state. Returning
+// an error rejects the configuration. Without a handler, reloads fail with
+// ErrNoReload. Background workers keep their startup settings until restart.
 func OnReload(f func(configJSON string) error) { onReload = f }
 
 // OnShutdown sets the handler called before the instance is dropped.
 func OnShutdown(f func(reason string)) { onShutdown = f }
 
-// OnRoute sets the handler that picks a backend right after TCP accept.
+// OnRoute sets the handler that can change the routed backend.
 func OnRoute(f func(Connection) RouteDecision) {
 	onRoute = f
 	handled[HookRoute] = true
@@ -101,6 +101,8 @@ func OnCommand(f func(Context) Decision) {
 }
 
 // OnSuggest sets the handler for commands registered with SuggestDynamic.
+// Return up to 1024 suggestions, optionally with player text tooltips.
+// Rift sends the first 100 distinct prefix matches.
 func OnSuggest(f func(Context) []Suggestion) {
 	onSuggest = f
 	handled[HookSuggest] = true
@@ -112,23 +114,15 @@ func OnStatus(f func(Ping) *StatusOverride) {
 	handled[HookStatus] = true
 }
 
-// OnHTTP sets the handler for /ext and /ext/* requests; nil means not handled.
+// OnHTTP handles authorized /api/plugins/NAME and /ext requests. Returning nil
+// gives a 404 for a named request or lets the next plugin handle /ext.
 func OnHTTP(f func(HTTPRequest) *HTTPResponse) {
 	onHTTP = f
 	handled[HookHTTP] = true
 }
 
-// OnChat sets the handler that sees every chat message, and every command
-// that reaches the backend, before the backend does. Continue passes the
-// packet on unchanged; Deny drops it and shows the player the text. For a
-// command, attempt.Ctx.Command is the root name and attempt.Ctx.Args the
-// rest; commands that Rift or a plugin owns never come here.
-//
-// Rift asks only a plugin whose registration lists HookChat (the SDK lists it
-// when Hooks is nil). Dropping one signed message breaks the player's
-// signature chain, so unless the proxy sets authentication.signed_chat =
-// false, the first deny costs that player their chat signing until they
-// reconnect. The deadline is 50 ms unless the manifest sets deadlines.chat.
+// OnChat sees messages and unhandled commands on their way to the backend.
+// Return Continue to forward a packet or Deny to drop it and show the reason.
 func OnChat(f func(ChatAttempt) Decision) {
 	onChat = f
 	handled[HookChat] = true
@@ -136,7 +130,7 @@ func OnChat(f func(ChatAttempt) Decision) {
 
 // OnKick sets the handler called when a backend kicks a player in play.
 // ctx.Server is the backend and ctx.Reason its reason without formatting.
-// Continue leaves it to network.on_kick, Deny disconnects the player with the
+// Continue keeps the configured policy, Deny disconnects with the
 // text, Server moves them there. The registration must list HookKick (the SDK
 // lists it when Hooks is nil).
 func OnKick(f func(Context) Decision) {
@@ -196,17 +190,12 @@ func OnMenu(f func(MenuEvent)) { onMenu = f }
 // saying why it failed. It needs no hook in the registration.
 func OnJobDone(f func(handle uint64, result []byte, err error)) { onJobDone = f }
 
-// OnWorkInit sets the handler a background worker runs once before its first
-// job, with the plugin's configuration. Each worker (manifest [background]
-// workers) is its own instance of the component with its own memory: package
-// init functions run, but it receives no hooks, never runs the OnInit
-// handler and makes no registration.
+// OnWorkInit receives the configuration JSON in the separate background
+// instance, which has its own memory and receives no regular hooks.
 func OnWorkInit(f func(configJSON string) error) { onWorkInit = f }
 
-// OnWork sets the handler that runs one job queued with Run, on a background
-// worker. It may block: the plugin's hooks keep running meanwhile. The limit
-// is 30 s unless the manifest sets deadlines.work. Without a handler every
-// job fails with ErrNoWork.
+// OnWork handles payloads queued with Run in the primary instance.
+// Without a handler, jobs fail with ErrNoWork.
 func OnWork(f func(payload []byte) ([]byte, error)) { onWork = f }
 
 type (

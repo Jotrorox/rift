@@ -7,15 +7,6 @@ import (
 	"unicode/utf8"
 )
 
-// The configuration passed to OnInit and OnReload is a JSON object ("{}"
-// without one). Two helpers read it:
-//
-//   - ConfigString reads one top-level string member with a small built-in
-//     parser and adds only a few kilobytes to the plugin;
-//   - DecodeConfig decodes the whole object with encoding/json, which is
-//     convenient for structured configuration but adds roughly 850 KB to a
-//     TinyGo build.
-
 // ErrInvalidConfig reports configuration that is not a JSON object.
 var ErrInvalidConfig = errors.New("invalid configuration: expected a JSON object")
 
@@ -31,11 +22,14 @@ func DecodeConfig(configJSON string, v any) error {
 	return nil
 }
 
-// ConfigString validates the configuration and reads one top-level string
+// ConfigString avoids linking encoding/json. It validates the configuration and reads one top-level string
 // member. ok is false when the key is missing or null; a value of another
 // type, or input that is not a JSON object, is an error. An empty string
 // counts as "{}". Nested values are validated and skipped, not searched.
 func ConfigString(configJSON, key string) (value string, ok bool, err error) {
+	if !utf8.ValidString(configJSON) {
+		return "", false, ErrInvalidConfig
+	}
 	if strings.TrimSpace(configJSON) == "" {
 		return "", false, nil
 	}

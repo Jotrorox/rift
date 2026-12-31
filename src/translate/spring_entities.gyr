@@ -1,0 +1,224 @@
+use str
+use wire
+
+fn spring_spawn(t: &mut State, r: &mut Reader, orb: bool, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    untrack(t, entity)
+    if orb {
+        let start = r.at
+        skip(r, 24)
+        let value = int16(r)
+        if !done(r) { return }
+        r.out.push(1)
+        wire.put_varint(r.out, entity)
+        // The old orb has no UUID. Its entity number is unique in this world.
+        r.out.extend(&[82, 105, 102, 116, 0, 0, 64, 0, 128, 0, 0, 0])
+        put_bits(r.out, entity as u32)
+        r.out.push(47)
+        r.out.extend(&r.bytes[start..start + 24])
+        r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cuts.push(r.out.len())
+        r.out.push(92)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[8, 1])
+        wire.put_varint(r.out, value as i16 as i32)
+        r.out.push(255)
+        r.mark = r.at
+        return
+    }
+    skip(r, 16)
+    let pos = r.at
+    let raw = vint(r)
+    let target = remap(r, Registry.Entity, raw)
+    if target < 0 { r.bad = true; return }
+    let id = if r.source == 769 { target } else { raw }
+    let class: u8 = match id {
+        24 | 27 | 54 | 62 | 81 | 116 | 127 => 1,
+        33 => 2,
+        131 => 3,
+        94 => 4,
+        123 => 5,
+        82 => 6,
+        47 => 7,
+        _ => 0,
+    }
+    if class != 0 && !track(t, entity, class) { r.bad = true; return }
+    if r.target == 769 && id == 47 {
+        let start = r.at
+        skip(r, 27)
+        let value = vint(r)
+        let motion = r.at
+        skip(r, 6)
+        if !done(r) { return }
+        r.out.push(2)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&r.bytes[start..start + 24])
+        let amount = if value < 0 { 0 } else if value > 32767 { 32767 } else { value }
+        r.out.extend(&[(amount >> 8) as u8, amount as u8])
+        if !all_zero(&r.bytes[motion..r.at]) {
+            cuts.push(r.out.len())
+            r.out.push(95)
+            wire.put_varint(r.out, entity)
+            r.out.extend(&r.bytes[motion..r.at])
+        }
+        r.mark = r.at
+        return
+    }
+    r.out.push(1)
+    replace_id(r, pos, target)
+    skip(r, 27)
+    if id == 49 { let _ = registry_id(r, Registry.BlockState) } else { let _ = vint(r) }
+    skip(r, 6)
+}
+
+fn spring_variant(t: &State, r: &mut Reader, id: i32, cats: bool) -> i32 {
+    if id < 0 { r.bad = true; return 0 }
+    let n: usize = if cats { 11 } else { 3 }
+    let ids = if cats { &SPRING_CAT_VARIANT_UP[0..11] } else { &SPRING_FROG_VARIANT_UP[0..3] }
+    let base: usize = if cats { 0 } else { 22 }
+    for i in 0..n {
+        let p = base + 2 * i
+        let mapped = if p + 1 < t.saved.len() { ((t.saved[p] as i32) << 8) | t.saved[p + 1] as i32 } else { 65535 }
+        let assigned = if mapped == 65535 { ids[i] } else { mapped }
+        if r.source == 769 && i as i32 == id { return assigned }
+        if r.target == 769 && assigned == id { return i as i32 }
+    }
+    0
+}
+
+fn spring_metadata(t: &State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    let up = r.source == 769
+    var saddle: i32 = -1
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 { break }
+        let pos = r.at
+        let kind = vint(r)
+        if kind < 0 || kind > (if up { 30 } else { 34 }) { r.bad = true; return }
+        let shape = if !up || kind <= 22 { kind } else if kind == 23 { 24 } else if kind == 24 { 26 } else { kind + 4 }
+        let old = if shape <= 22 { shape } else if shape == 24 { 23 } else if shape == 26 { 24 } else { shape - 4 }
+        if !up && (shape == 23 || shape == 25 || shape == 27 || shape == 28 || class == 7 && index == 8) {
+            let _ = vint(r)
+            replace(r, start, &[])
+            continue
+        }
+        if up && (class == 4 && index == 17 || class == 5 && index == 19) {
+            if shape != 8 { r.bad = true; return }
+            saddle = if flag(r) { 1 } else { 0 }
+            replace(r, start, &[])
+            continue
+        }
+        if class == 6 && index == 17 {
+            if up && kind == 4 {
+                let name = string(r)
+                replace(r, pos, &[1, if str.eq(name, "brown") { 1 } else { 0 }])
+            } else if !up && kind == 1 {
+                let color = vint(r)
+                if color == 1 { replace(r, pos, "\x04\x05brown") } else { replace(r, pos, "\x04\x03red") }
+            } else { r.bad = true }
+            continue
+        }
+        if class == 1 && index == 11 {
+            let state = remap(r, Registry.BlockState, vint(r))
+            if state < 0 || shape != (if up { 1 } else { 15 }) { r.bad = true; return }
+            flush_to(r, pos)
+            r.out.push(if up { 15 } else { 1 })
+            wire.put_varint(r.out, state)
+            if !up { r.out.extend(&[13, 8, if state == 0 { 0 } else { 1 }]) }
+            r.mark = r.at
+            continue
+        }
+        if class == 1 && up && index == 13 {
+            if !flag(r) { replace(r, start, &[11, 15, 0]) } else { replace(r, start, &[]) }
+            continue
+        }
+        if up && (class == 2 && index == 17 || class == 3 && (index == 17 || index >= 20)) {
+            let outer = r.suppress
+            r.suppress = true
+            metadata_value(r, shape)
+            r.suppress = outer
+            replace(r, start, &[])
+            continue
+        }
+        let displaced = class == 1 && index >= 13 || class == 2 && index >= 17 || class == 3 && index >= 17 || class == 4 && index >= 17
+        if displaced {
+            if !up && index >= 254 { r.bad = true; return }
+            r.bytes[start] = if up { index - 1 } else { index + 1 }
+        }
+        if shape == 24 {
+            let value = vint(r)
+            if up && value == 0 {
+                for _i in 0..3 { let _ = string(r) }
+                holder_set(r, Registry.Plain)
+                replace(r, start, &[])
+                continue
+            }
+            if value < 0 || value >= 2147483647 { r.bad = true; return }
+            flush_to(r, pos)
+            r.out.push(if up { 24 } else { 23 })
+            wire.put_varint(r.out, if up { value - 1 } else { value + 1 })
+            r.mark = r.at
+        } else {
+            replace_id(r, pos, if up { shape } else { old })
+            if shape == 22 || shape == 26 {
+                let position = r.at
+                let value = vint(r)
+                replace_id(r, position, spring_variant(t, r, value, shape == 22))
+            } else { metadata_value(r, shape) }
+        }
+    }
+    if saddle >= 0 && done(r) {
+        flush_to(r, r.at)
+        cuts.push(r.out.len())
+        r.out.push(95)
+        wire.put_varint(r.out, entity)
+        r.out.push(7)
+        if saddle == 1 { r.out.extend(&[1, 160, 6, 0, 0]) } else { r.out.push(0) }
+    }
+}
+
+fn spring_equipment(t: &State, r: &mut Reader, cuts: &mut [usize; >..]) {
+    let entity = vint(r)
+    if r.source == 769 {
+        r.out.push(95)
+        equipment(r)
+        return
+    }
+    let class = metadata_class(t, entity)
+    var previous: usize = 0
+    var saddle: i32 = -1
+    loop {
+        let bits = byte(r)
+        let slot = bits & 127
+        if r.bad || slot > 7 { r.bad = true; return }
+        if slot == 7 {
+            let p = r.at
+            saddle = vint(r)
+            r.at = p
+            r.suppress = true
+            spring_stack(r, 0)
+            r.suppress = false
+            r.mark = r.at
+        } else {
+            if previous == 0 {
+                r.out.push(96)
+                wire.put_varint(r.out, entity)
+            } else { r.out[previous] |= 128 }
+            previous = r.out.len()
+            r.out.push(slot)
+            r.mark = r.at
+            spring_stack(r, 0)
+            flush_to(r, r.at)
+        }
+        if r.bad || bits & 128 == 0 { break }
+    }
+    if done(r) && saddle >= 0 && (class == 4 || class == 5) {
+        if previous != 0 { cuts.push(r.out.len()) }
+        r.out.push(93)
+        wire.put_varint(r.out, entity)
+        r.out.extend(&[if class == 4 { 17 } else { 19 }, 8, if saddle == 0 { 0 } else { 1 }, 255])
+    }
+}

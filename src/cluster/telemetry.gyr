@@ -1,0 +1,53 @@
+use fmt
+use managed
+use str
+
+fn nullable(out: &mut [u8; >..], n: usize, known: bool) {
+    if known { fmt.push(out, "{}", n) } else { out.extend("null") }
+}
+
+fn average(out: &mut [u8; >..], milli: usize, divisor: usize) {
+    if milli == managed.UNKNOWN || divisor == 0 { out.extend("null"); return }
+    let value = (milli + divisor / 2) / divisor
+    fmt.push(out, "{}.", value / 1000)
+    if value % 1000 < 100 { out.push(b'0') }
+    if value % 1000 < 10 { out.push(b'0') }
+    fmt.push(out, "{}", value % 1000)
+}
+
+fn telemetry(m: &Machine, u: managed.HostUsage, out: &mut [u8; >..]) {
+    let r = u.resources
+    out.extend("\"labels\":[")
+    var labels = str.fields(&m.labels)
+    var comma = false
+    while let Some(label) = labels.next() {
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "\"{}\"", label)
+    }
+    out.extend("],\"memory_total_mb\":")
+    nullable(out, r.memory_total_mb, r.memory_total_mb > 0)
+    out.extend(",\"memory_available_mb\":")
+    nullable(out, r.memory_available_mb, r.memory_available_mb != managed.UNKNOWN)
+    out.extend(",\"memory_headroom_mb\":")
+    let free = managed.memory_headroom(u)
+    nullable(out, free, free != managed.UNKNOWN)
+    out.extend(",\"disk_total_mb\":")
+    nullable(out, r.disk_total_mb, r.disk_total_mb > 0)
+    out.extend(",\"disk_free_mb\":")
+    nullable(out, r.disk_free_mb, r.disk_free_mb != managed.UNKNOWN)
+    fmt.push(out, ",\"min_free_disk_mb\":{},\"cpus\":", u.min_free_disk_mb)
+    nullable(out, r.cpus, r.cpus > 0)
+    out.extend(",\"load\":")
+    average(out, r.load_milli, 1)
+    out.extend(",\"load_per_cpu\":")
+    average(out, r.load_milli, r.cpus)
+    out.extend(",\"warnings\":[")
+    let busy = r.cpus > 0 && r.load_milli != managed.UNKNOWN && r.load_milli > 1000 * r.cpus
+    if busy { out.extend("\"Load exceeds one process per CPU.\"") }
+    if managed.low_disk(u) {
+        if busy { out.push(b',') }
+        fmt.push(out, "\"{} MiB of free disk is below min_free_disk_mb of {}.\"", r.disk_free_mb, u.min_free_disk_mb)
+    }
+    out.extend("],")
+}

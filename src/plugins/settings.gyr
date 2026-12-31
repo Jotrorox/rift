@@ -1,0 +1,648 @@
+// Parse into a candidate set. Runtime callbacks keep using LIVE and ORDER
+// until every new worker and its registrations have been validated.
+use component_io as ipc
+use config
+use encoding.json
+use fmt
+use lua
+use os.file
+use os.dir
+use crypto.sha256
+use os.path
+use policy
+use str
+use str.utf8
+
+const MAX: usize = config.MAX_COMPONENTS
+const CHANNELS: usize = config.COMPONENT_CHANNELS
+const LIMIT: usize = config.MAX_ACTIVE_COMPONENTS
+enum Restart { Never, OnFailure, Always }
+
+struct Spec {
+    name: [u8; ..32], file: [u8; ..4096], root: [u8; ..4096],
+    settings: [u8; ..ipc.CONFIG_LIMIT], allow: [u8; ..4096], version: [u8; ..64], env: [u8; ..1024], routes: [u8; ..4096],
+    fingerprint: [u8; 32], http: bool, background: bool, hot_reload: bool,
+    workers: usize, capacity: usize, entry: [u8; ..256], cluster_aware: bool, cluster_warning: bool,
+    trusted: bool, luajit: bool, ffi: bool, native: bool, jit: bool, network: bool,
+    data: bool, config_dir: bool, memory_mb: u32,
+    mounts: [u8; ..4096], direct_data: bool, unrestricted: bool,
+    budgets: [u32; BUDGETS], on_failure: bool, on_timeout: bool,
+    restart: Restart, initial: u32, maximum: u32, reset: u32, timeout: u32,
+}
+const NONE: Spec = Spec {
+    name: [], file: [], root: [], settings: [], allow: [], version: [], env: [], routes: [],
+    fingerprint: [0; 32], http: false, background: false, hot_reload: false,
+    workers: 0, capacity: 0, entry: [], cluster_aware: false, cluster_warning: false,
+    trusted: false, luajit: false, ffi: false, native: false, jit: true, network: false,
+    data: false, config_dir: false, memory_mb: 256,
+    mounts: [], direct_data: false, unrestricted: false,
+    budgets: [0; BUDGETS], on_failure: false, on_timeout: false,
+    restart: Restart.Never, initial: 1000, maximum: 60000, reset: 60000, timeout: 1000,
+}
+static var LIVE: [Spec; MAX] = [NONE; MAX]
+static var ORDER: [usize; ..LIMIT] = []
+static var PUBLISHED: [bool; MAX] = [false; MAX]
+static var DESIRED: [Spec; LIMIT] = [NONE; LIMIT]
+static var PLAN: [usize; ..LIMIT] = []
+static var KEPT: [bool; MAX] = [false; MAX]
+static var RECONFIGURE: [bool; MAX] = [false; MAX]
+// A flat array of one-digit numbers uses one node per two bytes.
+const CONFIG_NODES: usize = ipc.CONFIG_LIMIT / 2 + 1
+static var NODES: [json.Node; CONFIG_NODES] = [json.NODE; CONFIG_NODES]
+
+fn problem(what: &[u8]) -> bool {
+    if config.LAST_ERROR.len() == 0 {
+        config.LAST_ERROR.extend(&what[0..what.len().min(512)])
+        fmt.eprintln("rift: error: {}", &config.LAST_ERROR)
+    }
+    false
+}
+
+pub fn valid_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 32 || !str.is_alnum(name[0]) { return false }
+    for c in name {
+        if str.lower(c) != c || (!str.is_alnum(c) && c != b'-' && c != b'_') { return false }
+    }
+    true
+}
+
+fn resolve(raw: &[u8], spec: &mut Spec) -> bool {
+    if raw.len() == 0 || raw.len() > 2048 || (!str.ends_with(raw, ".wasm") && !str.ends_with(raw, ".lua")) || raw[0] == b'/' || raw[0] == b'\\' { return false }
+    for c in raw { if c < 32 || c == 127 || c == b':' { return false } }
+    var rel: [u8; >..] = []
+    rel.extend(&config.BASE_DIR)
+    rel.extend(raw)
+    var base: [u8; >..] = []
+    var actual: [u8; >..] = []
+    if path.canonicalize(&mut base, &config.BASE_DIR).is_err() ||
+        path.canonicalize(&mut actual, &rel).is_err() || actual.len() > 4096 ||
+        !config.inside(&base, &actual) { return false }
+    let st = match file.stat(&actual) { Ok(st) => st, Err(_) => return false }
+    if st.kind != file.Kind.File || st.size == 0 || st.size > 16777216 { return false }
+    spec.file.extend(&actual)
+    spec.luajit = str.ends_with(raw, ".lua")
+    if spec.luajit {
+        // Only a locally installed entry point can become trusted code.
+        // Never allow a config edit to run rift.lua, a symlink, or a store.
+        let expected = fmt.text(n = 128, "plugins/{}/init.lua", &spec.name)
+        if !config.equal(raw, expected.bytes()) || file.is_link(&rel) { return false }
+    }
+    true
+}
+
+// Mutating permissions, managing servers and calling bus services require
+// their exact grant even when the ordinary import set is enabled by default.
+fn explicitly_granted(i: usize, permission: &[u8]) -> bool {
+    return granted(&LIVE[i], permission)
+}
+
+fn granted(spec: &Spec, permission: &[u8]) -> bool {
+    var grants = str.fields(&spec.allow)
+    while let Some(grant) = grants.next() {
+        if config.equal(grant, permission) { return true }
+    }
+    false
+}
+
+// "allow" names exact imports and individual servers.control grants. An
+// empty list denies all host functions. The worker verifies import names.
+fn imports(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 68 { return Ok(problem("too many component imports")) }
+    }
+    spec.allow.clear()
+    var delegated = false
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if name.len() == 0 || name.len() > 64 || spec.allow.len() + name.len() + 1 > 4096 { return Ok(problem("invalid component import")) }
+        for c in name {
+            if !str.is_alnum(c) && c != b'-' && c != b'.' { return Ok(problem("invalid component import")) }
+        }
+        if granted(spec, name) { return Ok(problem("unknown, unsupported or duplicate component import")) }
+        if control_grant(name) { delegated = true }
+        spec.allow.extend(name)
+        spec.allow.push(b' ')
+    }
+    if delegated && !granted(spec, "servers.control") { return Ok(problem("server control grants require servers.control")) }
+    Ok(true)
+}
+
+fn environment(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 16 { return Ok(problem("too many plugin environment names")) }
+    }
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if name.len() == 0 || name.len() > 63 { return Ok(problem("invalid plugin environment name")) }
+        for c in name { if !str.is_alnum(c) && c != b'_' { return Ok(problem("invalid plugin environment name")) } }
+        var entries = str.fields(&spec.env)
+        while let Some(previous) = entries.next() {
+            if config.equal(name, previous) { return Ok(problem("duplicate plugin environment name")) }
+        }
+        spec.env.extend(name)
+        spec.env.push(b' ')
+    }
+    Ok(true)
+}
+
+// Fingerprint the actual bytes, including required Lua modules. A rename or
+// content change with a preserved timestamp must still replace the worker.
+fn digest_file(path_: &[u8], budget: &mut [u64; 1]) -> Option<[u8; 32]> {
+    var f = match file.open(path_) { Ok(f) => f, Err(_) => return None }
+    var digest = sha256.new()
+    var bytes: [u8; 16384] = [0; 16384]
+    let ok = loop {
+        let n = match file.read(&mut f, &mut bytes) { Ok(n) => n, Err(_) => break false }
+        if n == 0 { break true }
+        if n as u64 > budget[0] { break false }
+        budget[0] -= n as u64
+        sha256.update(&mut digest, &bytes[0..n])
+    }
+    let _ = file.close(f)
+    if ok { Some(sha256.finish(&mut digest)) } else { None }
+}
+
+fn fingerprint(spec: &Spec) -> Option<[u8; 32]> {
+    var budget: [u64; 1] = [33554432]
+    let mut_file = match file.lstat(&spec.file) { Ok(s) => s.kind == file.Kind.File, Err(_) => false }
+    if !mut_file { return None }
+    var sum = match digest_file(&spec.file, &mut budget) { Some(d) => d, None => return None }
+    if spec.root.len() == 0 { return Some(sum) }
+    if file.is_link(path.dirname(&spec.root)) || file.is_link(&spec.root) { return None }
+    var walker = match dir.walk(&spec.root) { Ok(w) => w, Err(_) => return None }
+    var count: usize = 0
+    let ok = loop {
+        let e = match dir.walk_next(&mut walker) { Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false }
+        let name = dir.walk_name(&walker)
+        let full = dir.walk_path(&walker)
+        if e.kind == dir.Kind.Link || e.kind == dir.Kind.Other { break false }
+        if name[0] == b'.' || (e.depth == 1 && (config.equal(name, "data") || config.equal(name, "messages.toml"))) {
+            dir.walk_skip(&mut walker)
+            continue
+        }
+        if e.kind == dir.Kind.Dir || config.same_path(full, &spec.file, false) { continue }
+        count += 1
+        if count > 1024 { break false }
+        let bytes = match digest_file(full, &mut budget) { Some(d) => d, None => break false }
+        var entry = sha256.new()
+        sha256.update(&mut entry, full)
+        sha256.update(&mut entry, &bytes)
+        let hash = sha256.finish(&mut entry)
+        for k in 0..32 { sum[k] ^= hash[k] }
+    }
+    let _ = dir.walk_close(walker)
+    if ok { Some(sum) } else { None }
+}
+
+fn background_config(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    spec.background = true
+    spec.workers = 1
+    spec.capacity = MAX_JOBS
+    match v {
+        lua.HostValue.Bool(true) => return Ok(true),
+        lua.HostValue.Bool(false) => {
+            spec.background = false
+            spec.workers = 0
+            spec.capacity = 0
+            return Ok(true)
+        }
+        _ => {}
+    }
+    if lua.table_next(m, v, lua.HostValue.Nil).is_err() { return Ok(problem("component background must be a boolean or table")) }
+    var at = lua.HostValue.Nil
+    while let Some((key, value)) = lua.table_next(m, v, at)? {
+        at = key
+        let n = match value { lua.HostValue.Integer(n) => n, _ => 0 }
+        match lua.value_bytes(m, key)? {
+            "workers" => {
+                if n < 1 || n > config.MAX_BACKGROUND_WORKERS as i64 { return Ok(problem("background workers must be 1 through 16")) }
+                spec.workers = n as usize
+            }
+            "capacity" => {
+                if n < 1 || n > MAX_JOBS as i64 { return Ok(problem("background capacity must be 1 through 1024")) }
+                spec.capacity = n as usize
+            }
+            "entry" => {
+                let name = lua.value_bytes(m, value)?
+                if name.len() > 256 || !str.ends_with(name, ".lua") { return Ok(problem("expected a relative Lua worker entry")) }
+                var it = str.split(name, b'/')
+                while let Some(part) = it.next() {
+                    if part.len() == 0 || part[0] == b'.' { return Ok(problem("invalid Lua worker entry")) }
+                    for c in part {
+                        if !str.is_alnum(c) && c != b'-' && c != b'_' && c != b'.' { return Ok(problem("invalid Lua worker entry")) }
+                    }
+                }
+                spec.entry.extend(name)
+            }
+            _ => return Ok(problem("unknown background option")),
+        }
+    }
+    Ok(true)
+}
+
+// Encode a finite set of canonical, existing roots. Relative names live
+// only in the worker's WASI descriptor table. Writable external mounts may
+// not cover Rift's configuration or plugin installation, even indirectly.
+fn contains_dir(parent: &[u8], child: &[u8]) -> bool {
+    if parent.len() == 0 || parent.len() > child.len() || !config.same_path(parent, &child[0..parent.len()], true) { return false }
+    parent.len() == child.len() || parent[parent.len() - 1] == b'/' || parent[parent.len() - 1] == b'\\' ||
+        child[parent.len()] == b'/' || child[parent.len()] == b'\\'
+}
+
+fn filesystem(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    var base: [u8; >..] = []
+    if path.canonicalize(&mut base, &config.BASE_DIR).is_err() { return Ok(problem("invalid plugin base")) }
+    var installation: [u8; >..] = []
+    path.join(&mut installation, &base, "plugins")
+    var at = lua.HostValue.Nil
+    var count: usize = 0
+    while let Some((key, _)) = lua.table_next(m, v, at)? {
+        at = key
+        count += 1
+        if count > 16 { return Ok(problem("at most 16 WASI filesystem grants")) }
+    }
+    for i in 0..count {
+        let item = lua.table_get(m, v, lua.HostValue.Integer(i as i64 + 1))?
+        let name = lua.value_bytes(m, item)?
+        if config.equal(name, "data") {
+            if spec.direct_data { return Ok(problem("duplicate filesystem grant")) }
+            spec.direct_data = true
+            continue
+        }
+        let host = config.equal(name, "host")
+        var canonical: [u8; >..] = []
+        if host { canonical.extend(&base) } else {
+            if !path.is_abs(name) || file.is_link(name) || !file.is_dir(name) || path.canonicalize(&mut canonical, name).is_err() ||
+                contains_dir(&canonical, &base) || contains_dir(&canonical, &installation) || contains_dir(&installation, &canonical) {
+                return Ok(problem("filesystem grant requires host, data or an absolute directory outside the plugin installation"))
+            }
+            if name.len() > 255 { return Ok(problem("WASI mount names may be at most 255 bytes")) }
+        }
+        let guest: &[u8] = if host { "/host" } else { name }
+        if !utf8.valid(guest) || !utf8.valid(&canonical) || canonical.len() > 3500 ||
+            spec.mounts.len() + canonical.len() + guest.len() + 3 > 4096 { return Ok(problem("filesystem grants exceed 4096 bytes")) }
+        for c in guest { if c < 32 || c == 127 { return Ok(problem("invalid filesystem grant")) } }
+        for c in &canonical { if c < 32 || c == 127 { return Ok(problem("invalid filesystem grant")) } }
+        var entries = str.split(&spec.mounts, b'\n')
+        while let Some(row) = entries.next() {
+            if let Some((label, root)) = str.split_once(row, b'\t') {
+                if config.equal(&label[1..label.len()], guest) || str.eq_ignore_case(root, &canonical) {
+                    return Ok(problem("duplicate filesystem grant"))
+                }
+            }
+        }
+        spec.mounts.push(if host { b'r' } else { b'w' })
+        spec.mounts.extend(guest)
+        spec.mounts.push(b'\t')
+        spec.mounts.extend(&canonical)
+        spec.mounts.push(b'\n')
+    }
+    Ok(true)
+}
+
+fn finish_spec(spec: &mut Spec) -> bool {
+    if spec.file.len() == 0 { return problem("component path is required") }
+    if spec.initial > spec.maximum { return problem("restart_ms must not exceed restart_max_ms") }
+    if spec.luajit != spec.trusted { return problem("only plugins/<name>/init.lua with trusted=true may run under LuaJIT") }
+    if !spec.luajit && spec.memory_mb > 4096 { return problem("Wasm memory_limit_mb must be 0 through 4096") }
+    if !spec.luajit && (spec.ffi || spec.native || !spec.jit) { return problem("LuaJIT options require a trusted Lua plugin") }
+    if !spec.luajit && spec.entry.len() != 0 { return problem("a separate worker entry requires a Lua plugin") }
+    if spec.luajit && (spec.direct_data || spec.mounts.len() != 0) { return problem("WASI filesystem grants require a Wasm component") }
+    spec.data = spec.direct_data || granted(spec, "meta.data-dir")
+    spec.config_dir = granted(spec, "meta.config-dir")
+    if spec.luajit || spec.data || spec.config_dir {
+        var base: [u8; >..] = []
+        if path.canonicalize(&mut base, &config.BASE_DIR).is_err() { return problem("invalid plugin base") }
+        var parent: [u8; >..] = []
+        path.join(&mut parent, &base, "plugins")
+        var directory: [u8; >..] = []
+        path.join(&mut directory, &parent, &spec.name)
+        // Check the installed paths before resolving links. Compare and
+        // pass native canonical paths to the worker on every platform.
+        var root: [u8; >..] = []
+        if file.is_link(&parent) || file.is_link(&directory) || !file.is_dir(&directory) ||
+            path.canonicalize(&mut root, &directory).is_err() || root.len() > 960 || !config.inside(&base, &root) {
+            return problem("persistent files require a regular plugins/<name> directory")
+        }
+        if spec.luajit && !config.inside(&root, &spec.file) { return problem("trusted plugin entry must be installed locally") }
+        spec.root.extend(&root)
+    }
+    spec.fingerprint = match fingerprint(spec) { Some(hash) => hash, None => return problem("invalid plugin tree, symbolic link or size limit exceeded") }
+    if spec.settings.len() == 0 { spec.settings.extend("{}") }
+    true
+}
+
+fn parse(m: &mut lua.VM, v: lua.HostValue, spec: &mut Spec) -> Result<bool, lua.Error> {
+    spec.allow.push(b'*')
+    if let Ok(filename) = lua.value_bytes(m, v) {
+        if !resolve(filename, spec) { return Ok(problem("expected a .wasm file under the configuration directory")) }
+        return Ok(finish_spec(spec))
+    }
+    var at = lua.HostValue.Nil
+    while let Some((k, setting)) = lua.table_next(m, v, at)? {
+        at = k
+        let key = lua.value_bytes(m, k)?
+        match key {
+            "allow" => if !imports(m, setting, spec)? { return Ok(false) },
+            "network" => if !network_grants(m, setting, spec)? { return Ok(false) },
+            "filesystem" => if !filesystem(m, setting, spec)? { return Ok(false) },
+            "env" => if !environment(m, setting, spec)? { return Ok(false) },
+            "path" => if !resolve(lua.value_bytes(m, setting)?, spec) {
+                return Ok(problem("expected a .wasm file under the configuration directory or plugins/<name>/init.lua"))
+            },
+            "config_json" => {
+                let value = lua.value_bytes(m, setting)?
+                if value.len() > ipc.CONFIG_LIMIT || !utf8.valid(value) || json.parse(value, &mut NODES).is_err() {
+                    return Ok(problem("component config_json must contain valid JSON up to 64 KiB"))
+                }
+                spec.settings.extend(value)
+            }
+            "version" => {
+                let value = lua.value_bytes(m, setting)?
+                if value.len() == 0 || value.len() > 64 { return Ok(problem("invalid component version")) }
+                for c in value { if !str.is_alnum(c) && c != b'-' && c != b'.' && c != b'+' && c != b'_' { return Ok(problem("invalid component version")) } }
+                spec.version.extend(value)
+            }
+            "deadlines" => if !deadlines(m, setting, spec)? { return Ok(false) },
+            "on_timeout" | "on_failure" => {
+                let pass = match lua.value_bytes(m, setting)? {
+                    "continue" => true,
+                    "deny" => false,
+                    _ => return Ok(problem("expected continue or deny for plugin failure behavior")),
+                }
+                if config.equal(key, "on_timeout") { spec.on_timeout = pass } else { spec.on_failure = pass }
+            }
+            "restart" => {
+                spec.restart = match lua.value_bytes(m, setting)? {
+                    "never" => Restart.Never,
+                    "on-failure" => Restart.OnFailure,
+                    "always" => Restart.Always,
+                    _ => return Ok(problem("restart must be never, on-failure or always")),
+                }
+            }
+            "restart_ms" | "restart_max_ms" | "restart_reset_ms" | "timeout_ms" | "memory_limit_mb" => {
+                let n = match setting { lua.HostValue.Integer(n) => n, _ => return Ok(problem("component limit must be an integer")) }
+                if (n < 1 || n > 600000) && !config.equal(key, "memory_limit_mb") { return Ok(problem("invalid component limit")) }
+                match key {
+                    "restart_ms" => { spec.initial = n as u32 }
+                    "restart_max_ms" => { spec.maximum = n as u32 }
+                    "restart_reset_ms" => { spec.reset = n as u32 }
+                    "timeout_ms" => {
+                        if n > 300000 { return Ok(problem("component timeout cannot exceed 300 seconds")) }
+                        spec.timeout = n as u32
+                    }
+                    _ => {
+                        if n < 0 || n > 65536 { return Ok(problem("memory_limit_mb must be 0 through 65536 for LuaJIT or 0 through 4096 for Wasm")) }
+                        spec.memory_mb = n as u32
+                    }
+                }
+            }
+            "background" => if !background_config(m, setting, spec)? { return Ok(false) },
+            "cluster" => {
+                spec.cluster_aware = match setting {
+                    lua.HostValue.Bool(b) => b,
+                    _ => {
+                        if !config.equal(lua.value_bytes(m, setting)?, "aware") { return Ok(problem("cluster must be true, false or aware")) }
+                        true
+                    }
+                }
+            }
+            "http" | "trusted" | "ffi" | "native_modules" | "jit" | "hot_reload" => {
+                let b = match setting {
+                    lua.HostValue.Bool(b) => b,
+                    _ => return Ok(problem(fmt.text(n = 128, "component {} must be a boolean", key).bytes())),
+                }
+                match key {
+                    "http" => { spec.http = b }
+                    "trusted" => { spec.trusted = b }
+                    "ffi" => { spec.ffi = b }
+                    "native_modules" => { spec.native = b }
+                    "jit" => { spec.jit = b }
+                    _ => { spec.hot_reload = b }
+                }
+            }
+            _ => return Ok(problem("unknown component option")),
+        }
+    }
+    Ok(finish_spec(spec))
+}
+
+fn same_code(a: &Spec, b: &Spec) -> bool {
+    for k in 0..BUDGETS { if a.budgets[k] != b.budgets[k] { return false } }
+    a.direct_data == b.direct_data && a.unrestricted == b.unrestricted && config.equal(&a.mounts, &b.mounts) &&
+        a.workers == b.workers && a.capacity == b.capacity && config.equal(&a.entry, &b.entry) &&
+        a.http == b.http && a.hot_reload == b.hot_reload &&
+        a.luajit == b.luajit && a.ffi == b.ffi && a.native == b.native && a.jit == b.jit &&
+        a.memory_mb == b.memory_mb && a.timeout == b.timeout && config.equal(&a.routes, &b.routes) && config.equal(&a.env, &b.env) &&
+        config.equal(&a.file, &b.file) && config.equal(&a.allow, &b.allow) &&
+        config.equal(&a.version, &b.version) && config.equal(&a.fingerprint, &b.fingerprint)
+}
+
+pub fn configure(m: &mut lua.VM, root: lua.HostValue) -> Result<bool, lua.Error> {
+    let list = lua.get_field(m, root, "components")?
+    let clustered = match lua.get_field(m, root, "cluster")? { lua.HostValue.Nil | lua.HostValue.Bool(false) => false, _ => true }
+    PLAN.clear()
+    KEPT = [false; MAX]
+    RECONFIGURE = [false; MAX]
+    if !matches_nil(list) {
+        var at = lua.HostValue.Nil
+        while let Some((key, v)) = lua.table_next(m, list, at)? {
+            at = key
+            if PLAN.len() == LIMIT { return Ok(problem("at most 32 persistent plugins can be installed")) }
+            let name = lua.value_bytes(m, key)?
+            if !valid_name(name) { return Ok(problem("invalid component name")) }
+            DESIRED[PLAN.len()] = NONE
+            let spec = &mut DESIRED[PLAN.len()]
+            spec.name.extend(name)
+            if !parse(m, v, spec)? { return Ok(false) }
+            spec.cluster_warning = clustered && !spec.cluster_aware
+            if spec.cluster_warning {
+                fmt.eprintln("rift: warning: plugin {} does not declare cluster awareness. An independent instance runs on each peer.", name)
+            }
+            var owner = MAX
+            if let Some(i) = config.find_component(name) {
+                if !policy.authentication_changed() && same_code(spec, &LIVE[i]) {
+                    let change = !config.equal(&spec.settings, &LIVE[i].settings)
+                    if !change || (spec.hot_reload && available(i)) {
+                        KEPT[i] = true
+                        RECONFIGURE[i] = change
+                        owner = i
+                    }
+                }
+            }
+            PLAN.push(owner)
+        }
+    }
+    STAGED_USED = 0
+    for j in 0..USED {
+        if KEPT[COMMANDS[j].owner] {
+            STAGED_COMMANDS[STAGED_USED] = COMMANDS[j]
+            STAGED_USED += 1
+        }
+    }
+    Ok(true)
+}
+
+fn matches_nil(v: lua.HostValue) -> bool { match v { lua.HostValue.Nil => true, _ => false } }
+
+struct Command {
+    owner: usize, name: [u8; ..32], canonical: [u8; ..32], info: config.CommandInfo,
+}
+const EMPTY_COMMAND: Command = Command { owner: MAX, name: [], canonical: [], info: config.OPEN_COMMAND }
+static var COMMANDS: [Command; config.MAX_COMMANDS] = [EMPTY_COMMAND; config.MAX_COMMANDS]
+static var USED: usize = 0
+static var STAGED_COMMANDS: [Command; config.MAX_COMMANDS] = [EMPTY_COMMAND; config.MAX_COMMANDS]
+static var STAGED_USED: usize = 0
+
+fn staged_command(name: &[u8]) -> bool {
+    for j in 0..STAGED_USED { if str.eq_ignore_case(name, &STAGED_COMMANDS[j].name) { return true } }
+    false
+}
+
+fn command(name: &[u8]) -> Option<usize> {
+    for j in 0..USED { if str.eq_ignore_case(name, &COMMANDS[j].name) { return Some(j) } }
+    None
+}
+
+static var VERIFIED: [bool; config.MAX_COMMANDS] = [false; config.MAX_COMMANDS]
+
+fn verify_command(name: &[u8], c: &Command) -> bool {
+    let k = match command(name) { Some(k) => k, None => return false }
+    let old = &COMMANDS[k]
+    if VERIFIED[k] || c.owner != old.owner || !config.equal(name, &old.name) ||
+        !config.equal(&c.canonical, &old.canonical) || !config.equal(&c.info.permission, &old.info.permission) ||
+        c.info.console != old.info.console || c.info.suggest != old.info.suggest || c.info.fixed != old.info.fixed { return false }
+    VERIFIED[k] = true
+    true
+}
+
+fn register(name: &[u8], c: &Command) -> bool {
+    if PUBLISHED[c.owner] { return verify_command(name, c) }
+    if STAGED_USED == config.MAX_COMMANDS || !valid_name(name) || config.reserved(name) || staged_command(name) { return false }
+    STAGED_COMMANDS[STAGED_USED] = c
+    STAGED_COMMANDS[STAGED_USED].name.extend(name)
+    STAGED_USED += 1
+    true
+}
+
+fn read_commands(i: usize, f: &ipc.Frame, r: &mut ipc.Reader, lists: &[u8], streamed: bool) -> bool {
+    if PUBLISHED[i] { VERIFIED = [false; config.MAX_COMMANDS] }
+    let n = ipc.byte(f, r) as usize
+    if n > config.MAX_COMMANDS { return false }
+    var at: usize = 0
+    for _k in 0..n {
+        let name = ipc.read(f, r)
+        let node = ipc.read(f, r)
+        let console = ipc.byte(f, r)
+        if console > 1 { return false }
+        let kind = ipc.read(f, r)
+        if !valid_name(name) || node.len() > 256 || !utf8.valid(node) || str.find(node, 0).is_some() { return false }
+        var c = EMPTY_COMMAND
+        c.owner = i
+        c.canonical.extend(name)
+        c.info.permission.extend(node)
+        c.info.console = console == 1
+        if config.equal(kind, "fixed") {
+            c.info.suggest = config.Suggest.Values
+            let count = if streamed { ipc.read_number(f, r) as usize } else { ipc.byte(f, r) as usize }
+            if count > ipc.SUGGESTIONS { return false }
+            var words: [[u8; ..ipc.WORD_BYTES]; >..<] = []
+            for _x in 0..count {
+                var word: [u8; ..ipc.WORD_BYTES] = []
+                if streamed {
+                    if at + 2 > lists.len() { return false }
+                    let size = lists[at] as usize * 256 + lists[at + 1] as usize
+                    at += 2
+                    if size > ipc.WORD_BYTES || size > lists.len() - at { return false }
+                    word.extend(&lists[at..at + size])
+                    at += size
+                } else {
+                    let value = ipc.read(f, r)
+                    if value.len() > ipc.WORD_BYTES { return false }
+                    word.extend(value)
+                }
+                if !ipc.valid_word(&word) { return false }
+                words.push(word)
+            }
+            var fixed: [u8; >..] = []
+            config.encode_list(&mut words, &mut fixed)
+            if PUBLISHED[i] {
+                let idx = match command(name) { Some(j) => j, None => return false }
+                c.info.fixed = COMMANDS[idx].info.fixed
+                if !config.same_list(c.info.fixed, &fixed) { return false }
+            } else {
+                c.info.fixed = match config.save_list(&fixed) { Some(row) => row, None => return false }
+            }
+        } else if config.equal(kind, "players") { c.info.suggest = config.Suggest.Players } else if config.equal(kind, "servers") { c.info.suggest = config.Suggest.Servers } else if config.equal(kind, "dynamic") && requested(i, ipc.SUGGEST) { c.info.suggest = config.Suggest.Dynamic } else if !config.equal(kind, "none") { return false }
+        if !register(name, &c) { return false }
+        let aliases = ipc.byte(f, r) as usize
+        if aliases > 16 { return false }
+        for _a in 0..aliases { if !register(ipc.read(f, r), &c) { return false } }
+    }
+    if PUBLISHED[i] {
+        for k in 0..USED { if COMMANDS[k].owner == i && !VERIFIED[k] { return false } }
+    }
+    at == lists.len() && ipc.done(f, r)
+}
+
+pub fn compatible(names: &[[u8; ..32]], plugins: &[[u8; ..128]]) -> bool {
+    if STAGED_USED + names.len() > config.MAX_COMMANDS || PLAN.len() + plugins.len() > config.MAX_PLUGINS { return problem("too many commands or plugins") }
+    for name in names { if staged_command(&name) { return problem("duplicate Lua and Wasm command") } }
+    for name in plugins {
+        for j in 0..PLAN.len() {
+            if str.eq_ignore_case(&name, &DESIRED[j].name) { return problem("duplicate Lua and Wasm plugin name") }
+        }
+    }
+    true
+}
+
+pub fn check_http(routes: &[[u8; ..32]]) -> bool {
+    var count = routes.len()
+    for i in 0..PLAN.len() {
+        if DESIRED[i].http { count += 1 }
+        for name in routes {
+            if config.equal(&name, &DESIRED[i].name) { return problem("Lua HTTP route conflicts with component name") }
+        }
+    }
+    if count > config.MAX_HTTP { return problem("too many HTTP extensions") }
+    true
+}
+
+pub fn augment() {
+    for i in &ORDER {
+        config.COMPONENTS[i].name = LIVE[i].name
+        config.COMPONENTS[i].background = LIVE[i].background
+        if LIVE[i].http { config.HTTP.push(LIVE[i].name) }
+        let item = &mut config.PLUGINS[config.NPLUGINS]
+        item.clear()
+        item.extend(&LIVE[i].name)
+        config.NPLUGINS += 1
+    }
+    for i in 0..USED {
+        config.COMMANDS[config.NCOMMANDS] = COMMANDS[i].name
+        config.COMMAND_INFO[config.NCOMMANDS] = COMMANDS[i].info
+        config.NCOMMANDS += 1
+    }
+    config.ON_STATUS = config.ON_STATUS || enabled(ipc.STATUS)
+    config.ON_ROUTE = config.ON_ROUTE || enabled(ipc.ROUTE)
+    config.ON_LOGIN = config.ON_LOGIN || enabled(ipc.LOGIN) || enabled(ipc.INITIAL)
+    config.ON_JOIN = config.ON_JOIN || enabled(ipc.JOIN)
+    config.ON_LEAVE = config.ON_LEAVE || enabled(ipc.LEAVE)
+    config.ON_CHAT = config.ON_CHAT || enabled(ipc.CHAT)
+    config.ON_KICK = config.ON_KICK || enabled(ipc.KICK)
+    config.ON_COMMAND = config.ON_COMMAND || USED > 0 || enabled(ipc.CHAT)
+    config.ON_TRANSFER = config.ON_TRANSFER || enabled(ipc.TRANSFER)
+    config.ON_SWITCH = config.ON_SWITCH || enabled(ipc.SWITCH)
+}
+
+pub fn configured() -> bool { PLAN.len() != 0 }

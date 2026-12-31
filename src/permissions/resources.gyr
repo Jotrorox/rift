@@ -1,0 +1,157 @@
+// Resource writes use the same typed-edit validation as /apply. A node
+// replacement can move slots. Deleting the old slot stays private until the
+// replacement and all of its contexts have passed validation.
+use encoding.json
+use fmt
+use http
+
+const OPERATOR: Writer = Writer { actor: "", server: "", trusted: true }
+
+fn locate_node(s: &State, owner: usize, id: &[u8]) -> usize {
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.owner != owner { continue }
+        var candidate: [u8; >..] = []
+        slot_id(n, &mut candidate)
+        if equal(id, &candidate) { return i }
+    }
+    NO
+}
+
+fn write_node_resource(s: &mut State, owner: usize, p: &Resource, req: json.Value, put: bool, result: &mut [u8; >..]) -> Edit {
+    if !put && p.slot.len() == 0 {
+        if !json_fields(req, "contexts") { return Err(Issue.Syntax) }
+        var ctx = GLOBAL
+        if !read_contexts(req.get("contexts"), &mut ctx) { return Err(Issue.Syntax) }
+        return clear_nodes(s, owner, &ctx, !json.has(req, "contexts"), 255)
+    }
+    if !put && json.len(req) > 0 { return Err(Issue.Syntax) }
+    if p.slot.len() > 0 {
+        if equal(&p.slot, "weight:weight") || equal(&p.slot, "display_name:display_name") {
+            let _ = group_attribute(s, owner, &OPERATOR, equal(&p.slot, "weight:weight"), req, true)?
+        } else {
+            let i = locate_node(s, owner, &p.slot)
+            if i == NO { return if put { Err(Issue.Missing) } else { Ok(false) } }
+            if s.nodes[i].source == CONFIG { return Err(Issue.Configured) }
+            remove_node(s, i)
+        }
+    }
+    if !put { return Ok(true) }
+    let changed = set_typed_node(s, owner, &OPERATOR, req)?
+    let kind = req.get("kind").as_str().unwrap_or("")
+    var id: [u8; >..] = []
+    if equal(kind, "weight") || equal(kind, "display_name") {
+        id.extend(kind)
+        id.push(b':')
+        id.extend(kind)
+    } else {
+        let n = match parse_node(req, owner, false, true) { Some(v) => v, None => return Err(Issue.Syntax) }
+        slot_id(&n, &mut id)
+    }
+    result.extend(",\"id\":")
+    quote(result, &id)
+    Ok(changed)
+}
+
+fn write_subject(s: &mut State, p: &Resource, method: http.Method, req: json.Value, result: &mut [u8; >..]) -> Edit {
+    let groups = equal(&p.collection, "groups")
+    if p.id.len() == 0 {
+        if !groups || method != http.Post || !json_fields(req, "name weight display_name") { return Err(Issue.Syntax) }
+        let changed = change_group(s, &OPERATOR, req, "create_group")?
+        result.extend(",\"name\":")
+        quote(result, &s.groups[s.groups.len() - 1].name)
+        return Ok(changed)
+    }
+    var owner = NO
+    if groups { owner = group(s, &p.id) } else {
+        if !valid_target(s, &p.id) { return Err(Issue.Syntax) }
+        owner = if method == http.Put || method == http.Patch { ensure_user(s, &p.id) } else { user(s, &p.id) }
+    }
+    if owner == NO {
+        if !groups && method == http.Delete && equal(&p.action, "nodes") { return Ok(false) }
+        return Err(Issue.Missing)
+    }
+    if equal(&p.action, "nodes") {
+        if method != http.Put && method != http.Delete { return Err(Issue.Syntax) }
+        return write_node_resource(s, owner, p, req, method == http.Put, result)
+    }
+    if p.action.len() != 0 { return Err(Issue.Missing) }
+    if groups && method == http.Delete {
+        if json.len(req) > 0 { return Err(Issue.Syntax) }
+        if owner == 0 { return Err(Issue.Default) }
+        if s.groups[owner].source == CONFIG { return Err(Issue.Configured) }
+        remove_group(s, owner)
+        return Ok(true)
+    }
+    if method != http.Patch { return Err(Issue.Syntax) }
+    if groups {
+        if !json_fields(req, "weight display_name") || json.len(req) == 0 { return Err(Issue.Syntax) }
+        var changed = false
+        if json.has(req, "weight") { changed = group_attribute(s, owner, &OPERATOR, true, req.get("weight"), false)? }
+        if json.has(req, "display_name") && group_attribute(s, owner, &OPERATOR, false, req.get("display_name"), false)? { changed = true }
+        return Ok(changed)
+    }
+    if !json_fields(req, "primary_group") || !json.has(req, "primary_group") { return Err(Issue.Syntax) }
+    let u = &mut s.users[owner - GROUPS]
+    if u.source == CONFIG { return Err(Issue.Configured) }
+    let raw = req.get("primary_group")
+    var label: Name = []
+    if !json.is_null(raw) {
+        let g = raw.as_str().unwrap_or("")
+        if group(s, g) == NO { return Err(Issue.Group) }
+        label = normalized(g)
+    }
+    if equal(&label, &u.primary) { return Ok(false) }
+    u.primary = label
+    u.source = STORE
+    Ok(true)
+}
+
+fn write_track(s: &mut State, p: &Resource, method: http.Method, req: json.Value, result: &mut [u8; >..]) -> Edit {
+    if p.id.len() == 0 { return Err(Issue.Syntax) }
+    if p.action.len() == 0 {
+        let del = method == http.Delete
+        if (!del && method != http.Put) || (del && json.len(req) > 0) || (!del && !json_fields(req, "groups")) { return Err(Issue.Syntax) }
+        var doc: [u8; >..] = []
+        doc.extend("{\"name\":")
+        quote(&mut doc, &p.id)
+        if !del {
+            if !json.is_array(req.get("groups")) { return Err(Issue.Syntax) }
+            doc.extend(",\"groups\":")
+            doc.extend(req.get("groups").raw())
+        }
+        doc.push(b'}')
+        var tape: [json.Node; 160] = [json.NODE; 160]
+        let payload = match json.parse(&doc, &mut tape) { Ok(v) => v, Err(_) => return Err(Issue.Syntax) }
+        return change_track(s, &OPERATOR, payload, del)
+    }
+    if method != http.Post || (!equal(&p.action, "promote") && !equal(&p.action, "demote")) ||
+        !json_fields(req, "user contexts") { return Err(Issue.Syntax) }
+    let target = req.get("user").as_str().unwrap_or("")
+    if !valid_target(s, target) { return Err(Issue.Syntax) }
+    var ctx = GLOBAL
+    if !read_contexts(req.get("contexts"), &mut ctx) { return Err(Issue.Syntax) }
+    let owner = ensure_user(s, target)
+    if owner == NO { return Err(Issue.Limit) }
+    result.extend(",\"user\":")
+    quote(result, subject_key(s, owner))
+    move_on_track(s, owner, "", &p.id, ctx, equal(&p.action, "promote"))
+}
+
+fn edit_resource(method: http.Method, p: &Resource, req: json.Value, actor: &[u8], out: &mut [u8; >..]) -> u16 {
+    let s = &mut STATES[1 - LIVE]
+    if !copy_state(s, current()) { return 507 }
+    var fields: [u8; >..] = []
+    let edit = if equal(&p.collection, "tracks") {
+        write_track(s, p, method, req, &mut fields)
+    } else { write_subject(s, p, method, req, &mut fields) }
+    if let Err(e) = edit { out.extend(reason(e)); return issue_status(e) }
+    let label = fmt.text(n = 256, "api {} {} {}", &p.collection, &p.id, &p.action)
+    var reply: [u8; >..] = []
+    let status = typed_commit(s, actor, label.bytes(), "", false, false, MAX_FILE, &mut reply)
+    if status != 200 { out.extend(&reply); return status }
+    out.extend(&reply[0..reply.len() - 1])
+    out.extend(&fields)
+    out.push(b'}')
+    if p.id.len() == 0 { 201 } else { 200 }
+}

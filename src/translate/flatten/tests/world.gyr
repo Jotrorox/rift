@@ -1,0 +1,119 @@
+use translate
+use wire
+use str
+
+#[test]
+fn legacy_entities_and_paintings() {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    var zombie: [u8; >..] = []
+    var current: [u8; >..] = []
+    mob(&mut zombie, 54, b"\x02\x03\x02Hi\x03\x06\x01")
+    mob(&mut current, 87, b"\x02\x05\x01\x0d{\"text\":\"Hi\"}\x03\x07\x01")
+    assert(bridge(&mut up, true, &zombie, &current))
+    assert(bridge(&mut down, true, &current, &zombie))
+    assert(bridge(&mut down, true, &[63, 42, 2, 5, 0, 255], &[60, 42, 2, 3, 0, 255]))
+    assert(bridge(&mut up, true, &[60, 42, 2, 3, 0, 255], &[63, 42, 2, 5, 0, 255]))
+    assert(bridge(&mut up, true, &[50, 1, 42], &[53, 1, 42]))
+    let painting = b"\x04\x2a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x06Sunset\0\0\0\0\0\0\0\0\x01"
+    let modern = b"\x04\x2a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0a\0\0\0\0\0\0\0\0\x01"
+    assert(bridge(&mut up, true, painting, modern))
+    assert(bridge(&mut down, true, modern, painting))
+    invalid(&mut up, true, &[60, 42, 0, 14, 255])
+}
+
+fn legacy_particle_pair(before: u8, after: u8, old: &[u8], modern: &[u8]) -> bool {
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    a.extend(&[34, 0, 0, 0, before])
+    b.extend(&[36, 0, 0, 0, after])
+    for _i in 0..13 { a.push(0); b.push(0) }
+    a.extend(old)
+    b.extend(modern)
+    bridge(&mut up, true, &a, &b) && bridge(&mut down, true, &b, &a)
+}
+
+#[test]
+fn legacy_particle_options() {
+    assert(legacy_particle_pair(37, 3, b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x81\x20", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x02"))
+    assert(legacy_particle_pair(36, 27, b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x01", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\x02\x01\0"))
+    let dust = b"\x3f\x80\0\0\0\0\0\0\x3f\0\0\0\x3f\x80\0\0\0\0\0\0"
+    let colored = b"\0\0\0\0\0\0\0\0\0\0\0\0\x3f\x80\0\0\0\0\0\0\x3f\x80\0\0\0\0\0\0\x3f\0\0\0\x3f\x80\0\0"
+    assert(legacy_particle_pair(30, 11, dust, colored))
+}
+
+#[test]
+fn legacy_face_player_acknowledgement() {
+    var down = translate.new(340, 393)
+    let target = b"\x31\0\x3f\xf0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    assert(bridge(&mut down, true, target, ""))
+    let origin = b"\x0d\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01"
+    assert(bridge(&mut down, false, origin, b"\x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01"))
+    var reply: [u8; >..] = []
+    translate.rewrite(&mut down, target, true, translate.PLAY, &mut reply).unwrap()
+    assert(reply.len() == 39 && reply[0] == 47 && reply[25] == 194 && reply[26] == 180)
+    assert(str.ends_with(&reply, &[7, 255, 255, 255, 255, 15]))
+    assert(bridge(&mut down, false, &[0, 255, 255, 255, 255, 15], ""))
+    assert(bridge(&mut down, false, &[0, 4], &[0, 4]))
+}
+
+#[test]
+fn legacy_global_column_and_biomes() {
+    let baseline = translate.retained_bytes()
+    var up = translate.new(393, 340)
+    var down = translate.new(340, 393)
+    var old: [u8; >..] = []
+    var new: [u8; >..] = []
+    old.extend(&[32, 0, 0, 0, 5, 0, 0, 0, 3, 1, 1])
+    new.extend(&[34, 0, 0, 0, 5, 0, 0, 0, 3, 1, 1])
+    wire.put_varint(&mut old, 4 + 6656 + 4096 + 256)
+    wire.put_varint(&mut new, 3 + 7168 + 4096 + 1024)
+    old.extend(&[13, 0, 192, 6])
+    new.extend(&[14, 128, 7])
+    // State 17 at block 44 spans two words at 13 bits. Flattened state 2
+    // starts in a single word when each state has 14 bits.
+    for i in 0..6656 {
+        old.push(if i == 64 { 16 } else if i == 79 { 1 } else { 0 })
+    }
+    for i in 0..7168 { new.push(if i == 74 { 2 } else { 0 }) }
+    for i in 0..4096 {
+        let light: u8 = if i < 2048 { 119 } else { 255 }
+        old.push(light)
+        new.push(light)
+    }
+    for _i in 0..256 {
+        old.push(1)
+        new.extend(&[0, 0, 0, 1])
+    }
+    old.push(0)
+    new.push(0)
+    assert(bridge(&mut up, true, &old, &new))
+    assert(bridge(&mut down, true, &new, &old))
+    invalid(&mut up, true, &old[0..old.len() - 3])
+    converted(&mut up, true, &[29, 0, 0, 0, 5, 0, 0, 0, 3], &[31, 0, 0, 0, 5, 0, 0, 0, 3])
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_sting_game_event() {
+    var down = translate.new(340, 393)
+    let sting: &[u8] = &[32, 9, 0, 0, 0, 0]
+    converted(&mut down, true, sting, "")
+    var old: [u8; 26] = [0; 26]
+    old[0] = 13
+    old[1] = 64
+    old[2] = 36
+    old[9] = 64
+    old[10] = 80
+    old[11] = 32
+    old[17] = 192
+    old[18] = 29
+    old[25] = 1
+    var new = old
+    new[0] = 16
+    converted(&mut down, false, &old, &new)
+    converted(&mut down, true, sting, &[73, 132, 1, 6, 0, 0, 0, 80, 0, 0, 2, 4, 255, 255, 255, 198, 63, 128, 0, 0, 63, 128, 0, 0])
+    converted(&mut down, true, &[32, 2, 0, 0, 0, 0], &[30, 2, 0, 0, 0, 0])
+}

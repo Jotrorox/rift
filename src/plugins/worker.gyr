@@ -1,0 +1,646 @@
+// A task owns one worker and its nonblocking pipes. Candidate workers do
+// not receive traffic, notifications or timers until the generation commits.
+use component_io as ipc
+use plugin_frames.tx
+use cluster
+use config
+use exec.event
+use exec.full.with_timeout
+use fmt
+use hal.host.Errno
+use hal.timer
+use mem
+use os
+use os.clock
+use os.env
+use os.dir
+use os.path
+use os.file
+use os.process
+use os.sys
+use os.wake
+use plugin_frames
+use presentation
+use str
+use str.utf8
+
+const RELEASE: [u8] = comptime io.read_bytes("VERSION")
+const CONTRACT: [u8] = comptime io.read_bytes("wit/rift-plugin.wit")
+enum State { Starting, Prepared, Running, Stopped }
+struct Worker {
+    state: State, task: u32, hooks: u32, due: u64,
+    screen: u8, slot: usize, player: u64, drew: bool,
+    timed_out: bool, occupied: bool, retire: bool, activate: bool, invalid: bool, since: u64,
+}
+const EMPTY_WORKER: Worker = Worker {
+    state: State.Starting, task: 0, hooks: 0, due: 0,
+    screen: 0, slot: config.NONE, player: 0, drew: false,
+    timed_out: false, occupied: false, retire: false, activate: false, invalid: false, since: 0,
+}
+static var WORKERS: [Worker; MAX] = [EMPTY_WORKER; MAX]
+// Primary input stays available to the menu task while the caller waits.
+static var RX: [ipc.Frame; MAX] = [ipc.EMPTY; MAX]
+static var WAITER: u32 = 0
+static var START: bool = false
+static var CLOSING: bool = false
+static var RUNNER: [u8; ..4096] = []
+static var LUAJIT: [u8; ..4096] = []
+const BRIDGE: [u8] = comptime io.read_bytes("components/src/bridge.lua")
+const LOADER: &[u8] = "local a,b=io.stdin:read(2):byte(1,2) local src=assert(io.stdin:read(a*256+b)) assert(loadstring(src,'@rift/bridge.lua'))()"
+
+fn requested(i: usize, kind: usize) -> bool { WORKERS[i].hooks & ((1 as u32) << (kind as u32)) != 0 }
+pub fn enabled(kind: usize) -> bool {
+    if kind >= ipc.COUNT { return false }
+    for i in &ORDER { if requested(i, kind) { return true } }
+    false
+}
+
+fn runner(lua: bool) -> bool {
+    if !lua {
+        RUNNER = match config.worker_path("rift-component") { Some(p) => p, None => return false }
+        return true
+    }
+    var configured: [u8; 4096] = [0; 4096]
+    let n = env.get("RIFT_LUAJIT", &mut configured).unwrap_or(0)
+    if n == 0 {
+        if let Some(bundled) = config.worker_path("rift-luajit") { LUAJIT = bundled; return true }
+    }
+    var path_: [u8; >..] = []
+    let found = if n == 0 { process.find("luajit", &mut path_) } else { process.find(&configured[0..n], &mut path_) }
+    if !found || path_.len() > 4096 { return false }
+    LUAJIT.clear()
+    LUAJIT.extend(&path_)
+    true
+}
+
+fn launch(i: usize, background: bool, input: &file.File, output: &file.File) -> Result<process.Child, Errno> {
+    let lua = LIVE[i].luajit
+    var cmd = process.command(if lua { &LUAJIT } else { &RUNNER })
+    if lua {
+        process.arg(&mut cmd, "-e")
+        process.arg(&mut cmd, LOADER)
+    } else {
+        process.arg(&mut cmd, if background { "--work" } else { "--serve" })
+        process.arg(&mut cmd, &LIVE[i].file)
+    }
+    process.env_clear(&mut cmd)
+    process.stdin(&mut cmd, input)
+    process.stdout(&mut cmd, output)
+    process.start(&cmd)
+}
+
+fn open(i: usize, background: bool = false) -> Result<(process.Child, file.File, file.File), Errno> {
+    let process.Pipe { read: input, write: feed } = process.pipe()?
+    let pipes = match process.pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = file.close(input)
+            let _ = file.close(feed)
+            return Err(e)
+        }
+    }
+    let process.Pipe { read: capture, write: output } = pipes
+    let child: Result<process.Child, Errno> = if sys.set_nonblocking(file.fd(&feed)).is_err() || sys.set_nonblocking(file.fd(&capture)).is_err() {
+        Err(Errno { code: sys.EIO })
+    } else { launch(i, background, &input, &output) }
+    let _ = file.close(input)
+    let _ = file.close(output)
+    match child {
+        Ok(c) => Ok((c, feed, capture)),
+        Err(e) => {
+            let _ = file.close(feed)
+            let _ = file.close(capture)
+            Err(e)
+        }
+    }
+}
+
+// The descriptors here are always pipes. Use sys_read and sys_write
+// directly so Windows uses ReadFile and WriteFile without trying Winsock
+// on a pipe handle. Gyr's Windows completion port watches sockets only.
+// Yield between PIPE_NOWAIT retries, keeping the exchange cancellable.
+async fn pipe_ready(end: &file.File, interest: wake.Interest) -> bool {
+    if sys.EXE_SUFFIX.len() != 0 {
+        await timer.after(1.ms())
+        return true
+    }
+    (await wake.ready(file.fd(end), interest)).is_ok()
+}
+
+async fn send(i: usize, feed: &file.File) -> bool {
+    if !ipc.finish(tx(i)) { return false }
+    await send_bytes(feed, &tx(i).data[0..tx(i).end])
+}
+
+async fn send_bytes(feed: &file.File, bytes: &[u8]) -> bool {
+    var at: usize = 0
+    while at < bytes.len() {
+        match sys_write(file.fd(feed), &bytes[at..bytes.len()]) {
+            Ok(0) => {
+                if sys.EXE_SUFFIX.len() == 0 { return false }
+                await timer.after(1.ms())
+            }
+            Ok(n) => { at += n }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                if e.code != sys.EAGAIN || !await pipe_ready(feed, wake.Interest.Write) { return false }
+            }
+        }
+    }
+    true
+}
+
+async fn frame(packet: &mut ipc.Frame, capture: &mut file.File) -> bool {
+    var at: usize = 0
+    packet.end = 2
+    while at < packet.end {
+        match sys_read(file.fd(capture), &mut packet.data[at..packet.end]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                at += n
+                if at == 2 {
+                    let length = ipc.size(packet)
+                    if length == 0 { return false }
+                    packet.end += length
+                }
+            }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                if e.code != sys.EAGAIN || !await pipe_ready(capture, wake.Interest.Read) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn due(i: usize, delay: u32) {
+    WORKERS[i].due = if delay == 0 { 0 } else { clock.monotonic_us() + delay as u64 * 1000 }
+}
+
+// A log frame has no acknowledgement. Never allow a guest to extend its
+// execution deadline by logging, including in an initializer or work job.
+async fn receive(i: usize, capture: &mut file.File, packet: &mut ipc.Frame) -> bool {
+    while await frame(packet, capture) {
+        if packet.data[2] != ipc.LOGGED { return true }
+        var r = ipc.Reader { at: 3, bad: false }
+        let level = ipc.read(packet, &mut r)
+        let text = ipc.read(packet, &mut r)
+        if !ipc.done(packet, &r) || level.len() > 8 { return false }
+        diagnostic(i % MAX, level, text)
+    }
+    false
+}
+
+fn fail(i: usize, what: &[u8]) -> bool {
+    let msg = fmt.text(n = 512, "component {}: {}", &LIVE[i].name, &what[0..what.len().min(440)])
+    component_error(i, what)
+    if !PUBLISHED[i] && !WORKERS[i].retire { return problem(msg.bytes()) }
+    false
+}
+
+fn invalid(i: usize, what: &[u8]) -> bool {
+    WORKERS[i].invalid = true
+    fail(i, what)
+}
+
+// The outgoing frame is host-authored. Copy the actor before the first
+// service reply reuses that frame. A callback owns this copy until it
+// returns or is cancelled, including when its mailbox slot expires.
+fn exchange_actor(i: usize) -> Option<[u8; ..128]> {
+    var actor: [u8; ..128] = []
+    let f = tx(i)
+    if f.end > 3 && f.data[2] == ipc.CALL {
+        let kind = f.data[3] as usize
+        if kind == ipc.CONSOLE || kind == ipc.HTTP {
+            // First field after CALL and its kind is a length-prefixed name.
+            if f.end < 6 { return None }
+            let n = ((f.data[4] as usize) << 8) | f.data[5] as usize
+            if n == 0 || n > 128 || n + 6 > f.end { return None }
+            actor.extend(&f.data[6..6 + n])
+        }
+    }
+    Some(actor)
+}
+
+async fn exchange(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8], incoming: &mut mem.Buffer<u8>, web_serial: u64) -> bool {
+    let actor = match exchange_actor(i) { Some(name) => name, None => return fail(i, "invalid operator identity") }
+    let active = if !boot && i < MAX && tx(i).data[2] == ipc.CALL && tx(i).data[3] == ipc.SUGGEST as u8 { BOXES[i].active } else { 0 }
+    let serial = if active > 0 { REQUESTS[active - 1].serial } else { 0 }
+    var first = true
+    var store_bytes = false
+    loop {
+        if !await send(i, feed) || (first && !await send_bytes(feed, payload)) ||
+            (store_bytes && !await send_bytes(feed, mem.values(incoming))) ||
+            !await receive(i, capture, &mut RX[i]) { return fail(i, "worker pipe closed") }
+        first = false
+        store_bytes = false
+        var r = ipc.reader()
+        let op = ipc.byte(&RX[i], &mut r)
+        if op == ipc.FAIL { return fail(i, ipc.read(&RX[i], &mut r)) }
+        if op == ipc.SERVICE {
+            if RX[i].end > 3 && RX[i].data[3] == ipc.STORE_CALL {
+                if !await store_call(i, &RX[i], capture, incoming) { return fail(i, "invalid private store request") }
+                store_bytes = mem.len(incoming) != 0
+                continue
+            }
+            if RX[i].end > 3 && RX[i].data[3] == ipc.MENU_DATA {
+                if !await accept_menu(i, capture, incoming) { return fail(i, "invalid menu data") }
+                continue
+            }
+            if RX[i].end > 3 && RX[i].data[3] == ipc.SUBMIT_JOB {
+                if !await accept_job(i, capture, incoming) { return fail(i, "invalid job submission") }
+                continue
+            }
+            if !await service(i, &mut r, &RX[i], &actor) { return fail(i, "invalid service operation") }
+            continue
+        }
+        if boot {
+            if op != ipc.READY && op != ipc.READY_LISTS { return fail(i, "expected registration") }
+            mem.clear(incoming)
+            if op == ipc.READY_LISTS {
+                let size = ipc.read_number(&RX[i], &mut r) as usize
+                if r.bad || !await read_payload(capture, incoming, size, ipc.FIXED_LIMIT) { return fail(i, "invalid fixed suggestion lists") }
+            }
+            let hooks = ipc.read_number(&RX[i], &mut r)
+            if PUBLISHED[i] && hooks != WORKERS[i].hooks { return invalid(i, "component hook registration changed") }
+            WORKERS[i].hooks = hooks
+            if LIVE[i].http && !requested(i, ipc.HTTP) { return invalid(i, "http=true requires an explicit HTTP hook") }
+            due(i, ipc.read_number(&RX[i], &mut r))
+            if !read_commands(i, &RX[i], &mut r, mem.values(incoming), op == ipc.READY_LISTS) {
+                return invalid(i, "invalid or duplicate command registration")
+            }
+        } else {
+            if op != ipc.RESULT { return fail(i, "expected a hook result") }
+            due(i, ipc.read_number(&RX[i], &mut r))
+            if web_serial != 0 && r.at < RX[i].end && RX[i].data[r.at] == ipc.RESPONSE {
+                return await web_reply(i, capture, &mut r, incoming, web_serial)
+            }
+            if serial != 0 && r.at < RX[i].end && RX[i].data[r.at] == ipc.STREAMED_CHOICES {
+                r.at += 1
+                let size = ipc.read_number(&RX[i], &mut r) as usize
+                if !ipc.done(&RX[i], &r) || size == 0 || !await read_payload(capture, incoming, size, ipc.CHOICE_LIMIT) {
+                    return fail(i, "invalid suggestion reply")
+                }
+                // Drain the pipe even if the caller timed out. A reused
+                // mailbox slot belongs to a different invocation.
+                let k = active - 1
+                if REQUESTS[k].serial == serial && REQUESTS[k].state == Status.Active {
+                    if !swap_mail(k, incoming) { return fail(i, "cannot store suggestion reply") }
+                    REQUESTS[k].overflow = true
+                }
+                ANSWERS[i] = Decision { action: ipc.STREAMED_CHOICES, value: [] }
+                return true
+            }
+            if !decision(i, &mut r) { return fail(i, "invalid hook decision") }
+        }
+        return true
+    }
+}
+
+fn worker_limit(i: usize) -> u32 {
+    if cluster.persistent() || cluster.distributed() { LIVE[i].timeout.max(5500) } else { LIVE[i].timeout }
+}
+
+async fn call(i: usize, feed: &file.File, capture: &mut file.File, boot: bool, payload: &[u8] = "", web_serial: u64 = 0) -> bool {
+    let ms = exchange_limit(i, boot)
+    begin_services(i, ms)
+    let limit = (ms as u64).ms()
+    var incoming = mem.empty<u8>()
+    let answer = await with_timeout(limit, exchange(i, feed, capture, boot, payload, &mut incoming, web_serial))
+    let _ = mem.release(incoming)
+    match answer {
+        Ok(ok) => ok,
+        Err(_) => { WORKERS[i].timed_out = true; fail(i, "worker deadline exceeded") }
+    }
+}
+
+// The queue holds only the staged index. Snapshot the bytes before the
+// first suspension so a timed out reload cannot race the next candidate.
+async fn apply_settings(i: usize, feed: &file.File, capture: &mut file.File) -> bool {
+    let n = tx(i).data[3] as usize
+    if n != MAX && (n >= PLAN.len() || PLAN[n] != i) { return fail(i, "invalid staged configuration") }
+    var payload = mem.empty<u8>()
+    let value = if n == MAX { &LIVE[i].settings } else { &DESIRED[n].settings }
+    if mem.try_extend(&mut payload, value).is_err() {
+        let _ = mem.release(payload)
+        return fail(i, "unable to copy staged configuration")
+    }
+    ipc.start(tx(i), ipc.RELOAD)
+    ipc.number(tx(i), mem.len(&payload) as u32)
+    let ok = await call(i, feed, capture, false, mem.values(&payload))
+    let _ = mem.release(payload)
+    ok
+}
+
+fn transition(i: usize, state: State) {
+    WORKERS[i].state = state
+    if PUBLISHED[i] { config.observe(i + 1, state == State.Running && requested(i, ipc.EVENT)) }
+    set_status(i, match state {
+        State.Starting | State.Prepared => "starting",
+        State.Running => "running",
+        State.Stopped => "stopped",
+    })
+    config.COMPONENTS[i].running = state == State.Running
+    event.wake_set(WAITER)
+    if WAITING != 0 { event.wake_set(WAITING); WAITING = 0 }
+}
+
+fn stopping(i: usize) -> bool { CLOSING || WORKERS[i].retire }
+
+fn directories(i: usize) -> bool {
+    let s = &LIVE[i]
+    if !s.data && !s.config_dir && !s.luajit { return true }
+    if file.is_link(path.dirname(&s.root)) || file.is_link(&s.root) || !file.is_dir(&s.root) { return false }
+    if s.data {
+        var path_: [u8; >..] = []
+        path.join(&mut path_, &s.root, "data")
+        if file.is_link(&path_) || (!file.is_dir(&path_) && dir.create(&path_).is_err()) { return false }
+    }
+    if s.config_dir {
+        var path_: [u8; >..] = []
+        path.join(&mut path_, &s.root, "config")
+        if file.is_link(&path_) || !file.is_dir(&path_) { return false }
+    }
+    true
+}
+
+fn boot(n: usize) {
+    let i = n % MAX
+    let background = n >= MAX
+    let spec = &LIVE[i]
+    ipc.start(tx(n), ipc.BOOT)
+    ipc.bytes(tx(n), ipc.SIGNATURE)
+    ipc.bytes(tx(n), if spec.luajit { "" } else { &CONTRACT })
+    ipc.bytes(tx(n), str.trim(&RELEASE))
+    ipc.bytes(tx(n), &spec.name)
+    ipc.number(tx(n), spec.settings.len() as u32)
+    ipc.bytes(tx(n), &spec.root)
+    ipc.bytes(tx(n), &linked_imports(spec))
+    ipc.bytes(tx(n), &spec.routes)
+    ipc.number(tx(n), if background { runner_limit(i).max(budget(i, WORK)) } else { runner_limit(i) })
+    if spec.luajit {
+        ipc.put(tx(n), if background { 1 } else { 0 })
+        ipc.put(tx(n), if spec.ffi { 1 } else { 0 })
+        ipc.put(tx(n), if spec.native { 1 } else { 0 })
+        ipc.put(tx(n), if spec.jit { 1 } else { 0 })
+        ipc.number(tx(n), spec.memory_mb)
+        ipc.bytes(tx(n), &spec.version)
+        ipc.bytes(tx(n), &spec.entry)
+    } else {
+        ipc.number(tx(n), spec.memory_mb)
+        ipc.put(tx(n), if spec.unrestricted { 1 } else { 0 })
+        ipc.put(tx(n), if spec.direct_data { 1 } else { 0 })
+        ipc.bytes(tx(n), &spec.mounts)
+    }
+    // Values cross only the private pipe. They cannot influence startup
+    // of the LuaJIT binary, dynamic linker or the component runner.
+    var it = str.fields(&spec.env)
+    var value: [u8; 8192] = [0; 8192]
+    while let Some(key) = it.next() {
+        if let Some(size) = env.get(key, &mut value) {
+            ipc.bytes(tx(n), key)
+            ipc.bytes(tx(n), &value[0..size])
+        }
+    }
+    ipc.bytes(tx(n), "")
+}
+
+async fn bridge(i: usize, feed: &file.File) -> bool {
+    if !LIVE[i % MAX].luajit { return true }
+    if BRIDGE.len() > ipc.LIMIT { return false }
+    tx(i).bad = false
+    tx(i).end = 2 + BRIDGE.len()
+    for k in 0..BRIDGE.len() { tx(i).data[k + 2] = BRIDGE[k] }
+    (await with_timeout(5.s(), send(i, feed))).unwrap_or(false)
+}
+
+async fn supervise(i: usize, child: &mut process.Child, feed: &file.File, capture: &mut file.File) -> bool {
+    if !reset_store(i) { return fail(i, "cannot read the private component store") }
+    if !await bridge(i, feed) { return fail(i, "cannot start LuaJIT bridge") }
+    boot(i)
+    if !await call(i, feed, capture, true, &LIVE[i].settings) { return false }
+    if !await start_jobs(i) { return false }
+    transition(i, State.Prepared)
+    while !WORKERS[i].activate && !stopping(i) { await event.pending() }
+    if stopping(i) { return true }
+    if !await activate_store(i) { return fail(i, "cannot activate component store") }
+    ipc.start(tx(i), ipc.ACTIVATE)
+    if !await call(i, feed, capture, false) { return false }
+    WORKERS[i].since = clock.monotonic_us()
+    transition(i, State.Running)
+    if PUBLISHED[i] {
+        restore_subscriptions(i)
+        lifecycle(i, "started", "")
+        restarted(i, true)
+    }
+    while !PUBLISHED[i] && !stopping(i) { await event.pending() }
+    while !stopping(i) && ATTEMPT[i] == WANTED[i] {
+        // A busy guest cannot starve the rest of the executor. A timer
+        // alternates with the oldest player or observer event.
+        let now = clock.monotonic_us()
+        if WORKERS[i].due != 0 && WORKERS[i].due <= now {
+            observer_metric(i, ipc.TIMER, true)
+            ipc.start(tx(i), ipc.TICK)
+            if !await call(i, feed, capture, false) { return false }
+            config.CALLBACKS += 1
+            config.COMPONENTS[i].callbacks += 1
+        }
+        let pending = next(i)
+        if completed_before(i, pending) {
+            if !await deliver_job(i, feed, capture) { return false }
+            continue
+        }
+        if let Some(slot) = pending {
+            let serial = REQUESTS[slot].serial
+            copy(i, slot)
+            let ok = match web_slot(slot) {
+                Some(j) => await web_call(i, j, serial, feed, capture),
+                None => if tx(i).data[2] == ipc.RELOAD { await apply_settings(i, feed, capture) } else { await call(i, feed, capture, false) },
+            }
+            config.CALLBACKS += 1
+            config.COMPONENTS[i].callbacks += 1
+            if !ok { return false }
+            complete(i, slot, serial)
+            continue
+        }
+        match process.try_wait(child) {
+            Ok(None) => {}
+            _ => return fail(i, "worker exited unexpectedly"),
+        }
+        let current = clock.monotonic_us()
+        let when = WORKERS[i].due
+        if when != 0 && when <= current { continue }
+        let us = if when == 0 { 1000000 } else { (when - current).min(1000000) }
+        event.schedule(event.now() +% us as u32)
+        await event.pending()
+    }
+    true
+}
+
+async fn attempt(i: usize) -> bool {
+    transition(i, State.Starting)
+    WORKERS[i].since = 0
+    WORKERS[i].invalid = false
+    WORKERS[i].timed_out = false
+    if PUBLISHED[i] {
+        if !unchanged(i) { return invalid(i, "component file changed, reload the configuration") }
+    }
+    if !directories(i) { return invalid(i, "invalid component data or config directory") }
+    let (process_, feed, read) = match open(i) {
+        Ok(v) => v,
+        Err(e) => return fail(i, os.strerror(e)),
+    }
+    var child = process_
+    var capture = read
+    let ok = await supervise(i, &mut child, &feed, &mut capture)
+    discard_store(i)
+    forget_large_menu(i)
+    WORKERS[i].screen = 0
+    if WORKERS[i].state == State.Running { presentation.retire_owner(i + 1) }
+    transition(i, State.Stopped)
+    pause_subscriptions(i)
+    abandon(i)
+    await stop_jobs(i)
+    await reap(i, child, feed, capture, ok, &mut RX[i])
+    ok
+}
+
+async fn reap(i: usize, var child: process.Child, feed: file.File, var capture: file.File, ok: bool, packet: &mut ipc.Frame) {
+    if ok {
+        ipc.start(tx(i), ipc.STOP)
+        let grace = (budget(i % MAX, SHUTDOWN) as u64).ms()
+        if (await with_timeout(grace, send(i, &feed))).unwrap_or(false) {
+            let _ = await with_timeout(grace, receive(i, &mut capture, packet))
+        }
+    }
+    let _ = file.close(feed)
+    let _ = file.close(capture)
+    let end = clock.monotonic_us() + 500000
+    loop {
+        if let Ok(Some(_)) = process.try_wait(&mut child) { break }
+        if !ok || clock.monotonic_us() >= end { let _ = process.kill(&child, 9); break }
+        await timer.after(2.ms())
+    }
+    let _ = process.wait(child)
+    forget_permission_pages(i)
+}
+
+// Only an operator ticket can satisfy a waiting restart request. Automated
+// retries and reloads must never acknowledge a different caller.
+static var WANTED: [u64; MAX] = [0; MAX]
+static var ATTEMPT: [u64; MAX] = [0; MAX]
+static var TICKET: u64 = 0
+static var CALLER: u32 = 0
+static var RECOVERED: [u64; 8] = [0; 8]
+
+fn restarted(i: usize, ok: bool) {
+    if !config.RESTARTING_COMPONENT || ATTEMPT[i] != TICKET { return }
+    if ok { RECOVERED[(TICKET % 8) as usize] = TICKET }
+    config.RESTARTING_COMPONENT = false
+    event.wake_set(CALLER)
+    CALLER = 0
+}
+
+fn unchanged(i: usize) -> bool {
+    match fingerprint(&LIVE[i]) {
+        Some(hash) => config.equal(&LIVE[i].fingerprint, &hash),
+        None => false,
+    }
+}
+
+async fn retry(i: usize, delay: u64) {
+    config.COMPONENTS[i].retry_ms = delay
+    let end = clock.monotonic_us() + delay * 1000
+    while !stopping(i) && WANTED[i] == ATTEMPT[i] {
+        let now = clock.monotonic_us()
+        if now >= end { break }
+        event.schedule(event.now() +% (end - now) as u32)
+        await event.pending()
+    }
+    config.COMPONENTS[i].retry_ms = 0
+}
+
+#[pool(dynamic, stack = plugins)]
+async fn task(i: usize) {
+    let frames = match plugin_frames.map_frames(i) {
+        Some(guard) => guard,
+        None => {
+            let _ = fail(i % MAX, "cannot allocate worker pipe buffers")
+            if i >= MAX {
+                JOB_STATE[i] = JobState.Off
+                event.wake_set(WORKERS[i % MAX].task)
+            } else {
+                transition(i, State.Stopped)
+                WORKERS[i].occupied = false
+                event.wake_set(WAITER)
+            }
+            return
+        }
+    }
+    if i >= MAX { await job_worker(i); plugin_frames.close(frames); return }
+    WORKERS[i].task = event.me()
+    var delay = LIVE[i].initial as u64
+    var again = false
+    while !stopping(i) {
+        ATTEMPT[i] = WANTED[i]
+        if again {
+            config.COMPONENTS[i].restarts += 1
+            lifecycle(i, "restarting", "")
+        }
+        let ok = await attempt(i)
+        transition(i, State.Stopped)
+        restarted(i, false)
+        if stopping(i) { break }
+        if !ok {
+            config.FAILURES += 1
+            config.COMPONENTS[i].failures += 1
+            set_status(i, "failed")
+            if PUBLISHED[i] { lifecycle(i, "failed", "") }
+        }
+        if !PUBLISHED[i] { break }
+        let since = WORKERS[i].since
+        if since != 0 && clock.monotonic_us() - since >= LIVE[i].reset as u64 * 1000 {
+            delay = LIVE[i].initial as u64
+        }
+        let auto = !WORKERS[i].invalid && (LIVE[i].restart == Restart.Always ||
+            (LIVE[i].restart == Restart.OnFailure && since != 0))
+        if !ok && auto && WANTED[i] == ATTEMPT[i] {
+            await retry(i, delay)
+            delay = (delay * 2).min(LIVE[i].maximum as u64)
+        } else {
+            while !stopping(i) && ATTEMPT[i] == WANTED[i] { await event.pending() }
+        }
+        again = true
+    }
+    transition(i, State.Stopped)
+    plugin_frames.close(frames)
+    WORKERS[i].task = 0
+    WORKERS[i].occupied = false
+    event.wake_set(WAITER)
+}
+
+// The bus service only queues work. The asynchronous operator API also
+// waits for this exact ticket to finish initialization.
+pub fn request_restart(name: &[u8], actor: &[u8]) -> bool {
+    if !START || CLOSING || config.PENDING || config.RESTARTING_COMPONENT { return false }
+    for i in &ORDER {
+        if !config.equal(name, &LIVE[i].name) { continue }
+        if !unchanged(i) || WORKERS[i].task == 0 { return false }
+        TICKET += 1
+        WANTED[i] = TICKET
+        config.RESTARTING_COMPONENT = true
+        CALLER = 0
+        lifecycle(i, "restart_requested", actor)
+        event.wake_set(WORKERS[i].task)
+        return true
+    }
+    false
+}
+
+pub async fn restart(name: &[u8], actor: &[u8] = "local-admin") -> bool {
+    if !request_restart(name, actor) { return false }
+    let ticket = TICKET
+    CALLER = event.me()
+    while ticket == TICKET && config.RESTARTING_COMPONENT && !CLOSING { await event.pending() }
+    RECOVERED[(ticket % 8) as usize] == ticket
+}

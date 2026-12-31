@@ -1,0 +1,265 @@
+// The directory for a stream consists of sorted slot numbers. Binary
+// searches locate both a consumer and the range owned by a principal.
+// Slot storage grows with actual consumers, independently of configured
+// ceilings. Pending deliveries only allocate when first fetched.
+use mem
+use str
+
+struct Delivery { sequence: u64, due: u64, count: u32 }
+struct Consumer {
+    owner: [u8; ..NAME], name: [u8; ..NAME], filter: [u8; ..SUBJECT],
+    start: u64, wait: u32, limit: u32, cursor: u64, slot: usize, head: usize,
+}
+const NO_CONSUMER: Consumer = Consumer { owner: [], name: [], filter: [], start: 0, wait: 0, limit: 0, cursor: 0, slot: 0, head: 0 }
+
+// Mapped storage admits only plain fixed-size fields. Keep the bounded
+// strings in Consumer on the caller's stack and copy just the used bytes.
+struct Slot {
+    owner: [u8; NAME], owner_len: usize, name: [u8; NAME], name_len: usize,
+    filter: [u8; SUBJECT], filter_len: usize, start: u64, wait: u32, limit: u32, cursor: u64, head: usize,
+}
+const FREE_SLOT: Slot = Slot {
+    owner: [0; NAME], owner_len: 0, name: [0; NAME], name_len: 0, filter: [0; SUBJECT], filter_len: 0,
+    start: 0, wait: 0, limit: 0, cursor: 0, head: 0,
+}
+affine struct Directory {
+    slots: mem.Buffer<Slot>, order: mem.Rows<usize>, pending: mem.Rows<Delivery>, free: usize,
+}
+static var DIRECTORY: Option<Directory> = None
+
+fn take_directory() -> Directory {
+    let owned = DIRECTORY
+    DIRECTORY = None
+    match owned {
+        Some(d) => d,
+        None => Directory { slots: mem.empty<Slot>(), order: mem.rows<usize>(), pending: mem.rows<Delivery>(), free: 0 },
+    }
+}
+
+fn position(d: &Directory, bank: usize, owner: &[u8], name: &[u8]) -> usize {
+    let order = mem.row(&d.order, bank)
+    let slots = mem.values(&d.slots)
+    var lo: usize = 0
+    var hi = order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let slot = &slots[order[mid]]
+        let key = &slot.owner[0..slot.owner_len]
+        if str.less(key, owner) || (str.eq(key, owner) && str.less(&slot.name[0..slot.name_len], name)) {
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    lo
+}
+
+fn owned_consumers(s: &Journal, owner: &[u8]) -> usize {
+    if s.consumers == 0 { return 0 }
+    let d = take_directory()
+    let count = position(&d, s.bank, owner, "~") - position(&d, s.bank, owner, "")
+    DIRECTORY = Some(d)
+    count
+}
+
+fn read_slot(d: &Directory, index: usize, first: u64) -> Consumer {
+    let slot = &mem.values(&d.slots)[index]
+    var c = NO_CONSUMER
+    c.owner.extend(&slot.owner[0..slot.owner_len])
+    c.name.extend(&slot.name[0..slot.name_len])
+    c.filter.extend(&slot.filter[0..slot.filter_len])
+    c.start = slot.start
+    c.wait = slot.wait
+    c.limit = slot.limit
+    c.cursor = slot.cursor.max(first)
+    c.head = slot.head
+    c.slot = index
+    c
+}
+
+fn consumer(s: &Journal, owner: &[u8], name: &[u8]) -> Option<Consumer> {
+    if s.consumers == 0 { return None }
+    let d = take_directory()
+    let at = position(&d, s.bank, owner, name)
+    var result: Option<Consumer> = None
+    if at < s.consumers {
+        let c = read_slot(&d, mem.row(&d.order, s.bank)[at], s.first)
+        if str.eq(&c.owner, owner) && str.eq(&c.name, name) { result = Some(c) }
+    }
+    DIRECTORY = Some(d)
+    result
+}
+
+fn consumer_at(s: &Journal, at: usize) -> Consumer {
+    let d = take_directory()
+    let result = read_slot(&d, mem.row(&d.order, s.bank)[at], s.first)
+    DIRECTORY = Some(d)
+    result
+}
+
+fn reserve_consumer(d: &mut Directory, order: &mut mem.Buffer<usize>, at: usize) -> Option<usize> {
+    if mem.try_reserve(order, 1).is_err() { return None }
+    var id = mem.len(&d.slots)
+    if d.free == 0 {
+        if mem.try_reserve(&mut d.slots, 1).is_err() || mem.add_row(&mut d.pending).is_err() { return None }
+        mem.try_push(&mut d.slots, FREE_SLOT).unwrap()
+    } else {
+        id = d.free - 1
+        d.free = mem.values(&d.slots)[id].owner_len
+    }
+    var n = mem.len(order)
+    mem.try_push(order, id).unwrap()
+    let keys = mem.values_mut(order)
+    while n > at { keys[n] = keys[n - 1]; n -= 1 }
+    keys[at] = id
+    Some(id)
+}
+
+fn insert_consumer(s: &mut Journal, c: &mut Consumer) -> bool {
+    var d = take_directory()
+    while mem.count(&d.order) <= s.bank {
+        if mem.add_row(&mut d.order).is_err() { DIRECTORY = Some(d); return false }
+    }
+    let at = position(&d, s.bank, &c.owner, &c.name)
+    var order = mem.empty<usize>()
+    mem.swap_row(&mut d.order, s.bank, &mut order)
+    let id = reserve_consumer(&mut d, &mut order, at)
+    mem.swap_row(&mut d.order, s.bank, &mut order)
+    let _ = mem.release(order)
+    c.slot = match id { Some(i) => i, None => { DIRECTORY = Some(d); return false } }
+    let slot = &mut mem.values_mut(&mut d.slots)[c.slot]
+    slot.owner_len = c.owner.len()
+    slot.name_len = c.name.len()
+    slot.filter_len = c.filter.len()
+    for i in 0..c.owner.len() { slot.owner[i] = c.owner[i] }
+    for i in 0..c.name.len() { slot.name[i] = c.name[i] }
+    for i in 0..c.filter.len() { slot.filter[i] = c.filter[i] }
+    slot.start = c.start
+    slot.wait = c.wait
+    slot.limit = c.limit
+    slot.cursor = c.cursor
+    slot.head = 0
+    DIRECTORY = Some(d)
+    s.consumers += 1
+    true
+}
+
+fn release_slot(d: &mut Directory, id: usize) -> usize {
+    var row = mem.empty<Delivery>()
+    mem.swap_row(&mut d.pending, id, &mut row)
+    let n = mem.len(&row) - mem.values(&d.slots)[id].head
+    let _ = mem.release(row)
+    mem.values_mut(&mut d.slots)[id].owner_len = d.free
+    d.free = id + 1
+    n
+}
+
+fn delete_consumer(s: &mut Journal, c: &Consumer) {
+    var d = take_directory()
+    let at = position(&d, s.bank, &c.owner, &c.name)
+    var order = mem.empty<usize>()
+    mem.swap_row(&mut d.order, s.bank, &mut order)
+    let keys = mem.values_mut(&mut order)
+    for i in at + 1..s.consumers { keys[i - 1] = keys[i] }
+    let _ = mem.pop(&mut order)
+    mem.swap_row(&mut d.order, s.bank, &mut order)
+    let _ = mem.release(order)
+    s.pending -= release_slot(&mut d, c.slot)
+    s.consumers -= 1
+    DIRECTORY = Some(d)
+}
+
+fn clear_consumers(s: &mut Journal) {
+    if s.consumers == 0 { return }
+    var d = take_directory()
+    var order = mem.empty<usize>()
+    mem.swap_row(&mut d.order, s.bank, &mut order)
+    for i in 0..s.consumers {
+        let id = mem.values(&order)[i]
+        let _ = release_slot(&mut d, id)
+    }
+    let _ = mem.release(order)
+    DIRECTORY = Some(d)
+    s.consumers = 0
+    s.pending = 0
+}
+
+fn take_pending(s: &mut Journal, id: usize) -> mem.Buffer<Delivery> {
+    var d = take_directory()
+    var row = mem.empty<Delivery>()
+    mem.swap_row(&mut d.pending, id, &mut row)
+    let slot = &mut mem.values_mut(&mut d.slots)[id]
+    s.pending -= mem.len(&row) - slot.head
+    slot.head = 0
+    DIRECTORY = Some(d)
+    row
+}
+
+fn save_pending(s: &mut Journal, c: &Consumer, var row: mem.Buffer<Delivery>) {
+    var d = take_directory()
+    let slot = &mut mem.values_mut(&mut d.slots)[c.slot]
+    let old = slot.head
+    slot.cursor = c.cursor
+    slot.head = c.head
+    s.pending += mem.len(&row) - c.head
+    mem.swap_row(&mut d.pending, c.slot, &mut row)
+    s.pending -= mem.len(&row) - old
+    let _ = mem.release(row)
+    DIRECTORY = Some(d)
+}
+
+fn remove_pending(row: &mut mem.Buffer<Delivery>, at: usize, count: usize) {
+    let all = mem.values_mut(row)
+    for i in at + count..all.len() { all[i - count] = all[i] }
+    for _ in 0..count { let _ = mem.pop(row) }
+}
+
+fn delivery_position(row: &mem.Buffer<Delivery>, head: usize, seq: u64) -> usize {
+    let deliveries = mem.values(row)
+    var lo = head
+    var hi = deliveries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if deliveries[mid].sequence < seq { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Acknowledging a long window in order should not shift the entire row
+// for every ACK. Keep the spent prefix until it reaches half of the row.
+fn trim_head(row: &mut mem.Buffer<Delivery>, head: usize) -> usize {
+    if head * 2 < mem.len(row) { return head }
+    remove_pending(row, 0, head)
+    0
+}
+
+fn acknowledge(c: &mut Consumer, row: &mut mem.Buffer<Delivery>, seq: u64) -> bool {
+    let at = delivery_position(row, c.head, seq)
+    if at == mem.len(row) || mem.values(row)[at].sequence != seq { return false }
+    if at == c.head { c.head = trim_head(row, c.head + 1) } else { remove_pending(row, at, 1) }
+    true
+}
+
+// Cursor reads always clamp to the current retention floor. Only the
+// outstanding rows need immediate work on an eviction or term change.
+fn advance_consumers(s: &mut Journal, first: u64, election: bool) {
+    if s.pending == 0 { return }
+    var d = take_directory()
+    for i in 0..s.consumers {
+        let id = mem.row(&d.order, s.bank)[i]
+        let head = mem.values(&d.slots)[id].head
+        let pending = mem.row(&d.pending, id)
+        if pending.len() == 0 || (!election && pending[head].sequence >= first) { continue }
+        var row = mem.empty<Delivery>()
+        mem.swap_row(&mut d.pending, id, &mut row)
+        if election {
+            let deliveries = mem.values_mut(&mut row)
+            for j in head..deliveries.len() { deliveries[j].due = 0 }
+        } else {
+            let n = delivery_position(&row, head, first)
+            s.pending -= n - head
+            mem.values_mut(&mut d.slots)[id].head = trim_head(&mut row, n)
+        }
+        mem.swap_row(&mut d.pending, id, &mut row)
+        let _ = mem.release(row)
+    }
+    DIRECTORY = Some(d)
+}

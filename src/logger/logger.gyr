@@ -1,0 +1,46 @@
+// Startup sets the process-wide threshold before any workers are launched.
+// CLI replies, structured connection events and audit records do not pass
+// through the diagnostic filter.
+use fmt
+use os.env
+use str
+
+const ERROR: usize = 0
+const WARN: usize = 1
+const INFO: usize = 2
+const DEBUG: usize = 3
+
+static var LEVEL: usize = INFO
+static var JOURNAL: bool = false
+
+pub fn init() -> bool {
+    var buf: [u8; 16] = [0; 16]
+    let n = env.get("RIFT_LOG_LEVEL", &mut buf).unwrap_or(0)
+    let level = &buf[0..n]
+    if n == 0 || str.eq_ignore_case(level, "info") { LEVEL = INFO } else if str.eq_ignore_case(level, "warn") || str.eq_ignore_case(level, "warning") { LEVEL = WARN } else if str.eq_ignore_case(level, "error") { LEVEL = ERROR } else if str.eq_ignore_case(level, "debug") { LEVEL = DEBUG } else {
+        fmt.eprintln("rift: error: RIFT_LOG_LEVEL must be error, warn, info or debug")
+        return false
+    }
+    let count = env.get("RIFT_LOG_FORMAT", &mut buf).unwrap_or(0)
+    let format = &buf[0..count]
+    if count == 0 || str.eq_ignore_case(format, "plain") { JOURNAL = false } else if str.eq_ignore_case(format, "journal") { JOURNAL = true } else {
+        fmt.eprintln("rift: error: RIFT_LOG_FORMAT must be plain or journal")
+        return false
+    }
+    true
+}
+
+fn write(level: usize, priority: &[u8], tag: &[u8], message: &[u8]) {
+    if level > LEVEL { return }
+    // A multiline plugin diagnostic must not create untagged journal entries.
+    let prefix: &[u8] = if JOURNAL { priority } else { "" }
+    var lines = str.split(message, b'\n')
+    while let Some(line) = lines.next() {
+        fmt.eprintln("{}rift: {}{}", prefix, tag, line)
+    }
+}
+
+pub fn error(message: &[u8]) { write(ERROR, "<3>", "error: ", message) }
+pub fn warn(message: &[u8]) { write(WARN, "<4>", "warning: ", message) }
+pub fn info(message: &[u8]) { write(INFO, "<6>", "", message) }
+pub fn debug(message: &[u8]) { write(DEBUG, "<7>", "debug: ", message) }

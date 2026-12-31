@@ -1,0 +1,262 @@
+// Backend clients fetch ranked rules in bounded batches. An oversized
+// answer fails as one request, allowing the client to retry smaller batches.
+use cluster
+use control
+use encoding.hex
+use encoding.json
+use fmt
+use logger
+use permissions
+use players
+use str
+use mem
+use wire
+
+fn backend_subjects(req: json.Value, out: &mut [u8; >..]) -> bool {
+    let ids = req.get("uuids")
+    if !json.exists(ids) {
+        let id = req.get("uuid").as_str().unwrap_or("")
+        return id.len() > 0 && permissions.compiled(id, out)
+    }
+    if json.exists(req.get("uuid")) || !json.is_array(ids) || json.len(ids) == 0 || json.len(ids) > permissions.batch_limit() { return false }
+    var it = json.iter(ids)
+    out.push(b'[')
+    while let Some(item) = json.next(&mut it) {
+        if out.len() > 1 { out.push(b',') }
+        let id = item.as_str().unwrap_or("")
+        if wire.uuid(id).is_none() || !permissions.compiled(id, out) || out.len() >= LIVE.payload { return false }
+    }
+    out.push(b']')
+    true
+}
+
+// The principal can only speak for a player currently attached to that
+// exact backend. The whole lookup, authorization and edit is synchronous.
+fn backend_player(p: &Principal, id: &[u8]) -> Option<usize> {
+    if wire.uuid(id).is_none() || !str.starts_with(&p.name, "server.") { return None }
+    let i = match players.find(id) { Some(i) => i, None => return None }
+    let slot = &players.SLOTS[i]
+    let name = server_name(slot.backend)
+    if !slot.joined || name.len() == 0 || !str.eq(&p.name[7..p.name.len()], name) { return None }
+    Some(i)
+}
+
+fn acting_server(p: &Principal, actor: &[u8], out: &mut [u8; ..NAME]) -> bool {
+    if let Some(i) = backend_player(p, actor) {
+        out.extend(server_name(players.SLOTS[i].backend))
+        return true
+    }
+    if !str.starts_with(&p.name, "server.") || !permissions.remote_actor(actor, &p.name[7..p.name.len()]) { return false }
+    out.extend(&p.name[7..p.name.len()])
+    true
+}
+
+fn backend_context(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> bool {
+    let id = req.get("uuid").as_str().unwrap_or("")
+    let slot = match backend_player(p, id) { Some(i) => i, None => return false }
+    let ttl = req.get("ttl_ms")
+    let ms = if json.exists(ttl) { json.as_u64(ttl).unwrap_or(0) } else { 12000 }
+    if !permissions.report_contexts(slot, req.get("contexts"), ms) { return false }
+    out.extend("true")
+    true
+}
+
+fn backend_command(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> u16 {
+    var line: [u8; ..1024] = []
+    if !permissions.backend_line(req, &mut line) { return 400 }
+    let field = req.get(if json.has(req, "actor_uuid") { "actor_uuid" } else { "actor" })
+    var server: [u8; ..NAME] = []
+    let actor = field.as_str().unwrap_or("")
+    if json.exists(field) {
+        if !acting_server(p, actor, &mut server) { return 403 }
+    } else if !p.control { return 403 }
+    var reply: [u8; >..] = []
+    let ok = permissions.from_backend(&p.name, actor, &server, &line, &mut reply)
+    if !cluster.confirming_permissions() { audit(p, "rift.perms.command", ok) }
+    fmt.push(out, "{{\"accepted\":{},\"revision\":{},\"text\":", ok, cluster.permission_response_revision())
+    quote(out, &reply)
+    if json.has(req, "args") {
+        out.extend(",\"component\":{\"text\":")
+        quote(out, &reply)
+        out.extend(if ok { ",\"color\":\"green\"}" } else { ",\"color\":\"red\"}" })
+    }
+    out.push(b'}')
+    200
+}
+
+// The parser for typed batches and plugin registrations is independent of
+// the permission store's save/restore tape. The operation may save while
+// it still holds borrowed request fields. No await crosses either parse.
+static var REQUEST_TAPE: [json.Node; 65536] = [json.NODE; 65536]
+static var REQUEST_DOCUMENT: [u8; ..PAYLOAD] = []
+static var UPDATE_TAPE: [json.Node; 6144] = [json.NODE; 6144]
+static var ANNOUNCED: u64 = 0
+static var FEED_FAILED: bool = false
+
+fn backend_apply(p: &Principal, req: json.Value, out: &mut [u8; >..]) -> u16 {
+    if json.has(req, "actor") && json.has(req, "actor_uuid") { return 400 }
+    let field = req.get(if json.has(req, "actor_uuid") { "actor_uuid" } else { "actor" })
+    var actor: [u8; ..36] = []
+    var server: [u8; ..NAME] = []
+    var identity: [u8; ..64] = []
+    if json.exists(field) {
+        let id = field.as_str().unwrap_or("")
+        if !acting_server(p, id, &mut server) { return 403 }
+        if id.len() > 36 { return 400 }
+        actor.extend(id)
+        identity.extend("uuid:")
+        for c in id { if c != b'-' { identity.push(str.lower(c)) } }
+    } else {
+        if !p.control || p.name.len() > 60 { return 403 }
+        identity.extend("bus:")
+        identity.extend(&p.name)
+    }
+    permissions.apply(req, &actor, &server, &identity, false, LIVE.payload, out)
+}
+
+// A pushed subject can cross peers. Only reuse it on a broker with the
+// same view of the store, including expiry-only changes and forced syncs.
+fn permission_watch(out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"revision\":{},\"expires\":{},\"started\":{},\"resync\":{},\"peer\":",
+        permissions.revision(), permissions.next_expiry(), control.STARTED, permissions.resync())
+    quote(out, cluster.local_name())
+    out.push(b'}')
+}
+
+fn permission_operation(p: &Principal, subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    match subject {
+        "rift.perms.revision" => {
+            if !cluster.access_ready() { return false }
+            if req.get("watch").as_bool().unwrap_or(false) {
+                permission_watch(out)
+            } else { str.push_u64(out, permissions.revision()) }
+        }
+        "rift.perms.hello" => return permissions.hello(&p.name, req, out),
+        "rift.perms.register" => return permissions.register(&p.name, req, out),
+        "rift.perms.subject.get" => return backend_subjects(req, out),
+        "rift.perms.subject.batch" => {
+            var items: [u8; >..] = []
+            if !json.has(req, "uuids") || !backend_subjects(req, &mut items) { return false }
+            fmt.push(out, "{{\"revision\":{},\"subjects\":", permissions.revision())
+            out.extend(&items)
+            out.push(b'}')
+        }
+        "rift.perms.groups.get" => return permissions.typed_groups(req, out),
+        "rift.perms.group.get" => return permissions.compiled_group(req.get("name").as_str().unwrap_or(""), out),
+        "rift.perms.context" => return backend_context(p, req, out),
+        "rift.perms.sync" => {
+            if !p.control || json.len(req) != 0 { return false }
+            permissions.force_sync(out)
+            audit(p, subject, true)
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn permission_service(p: &Principal, subject: &[u8], payload: &[u8], out: &mut [u8; >..]) -> bool {
+    var data: [u8; >..] = []
+    var status: u16 = 400
+    if payload.len() <= LIVE.payload {
+        REQUEST_DOCUMENT.clear()
+        REQUEST_DOCUMENT.extend(payload)
+        if let Ok(req) = json.parse(&REQUEST_DOCUMENT, &mut REQUEST_TAPE) {
+            if req.is_object() || (wire.equal(subject, "rift.perms.register") && req.is_array()) {
+                permissions.backend_seen(&p.name)
+                if wire.equal(subject, "rift.perms.apply") {
+                    status = backend_apply(p, req, &mut data)
+                    if !cluster.confirming_permissions() { audit(p, subject, status == 200) }
+                } else if wire.equal(subject, "rift.perms.command") {
+                    status = backend_command(p, req, &mut data)
+                    if status != 200 && !cluster.confirming_permissions() { audit(p, subject, false) }
+                } else if permission_operation(p, subject, req, &mut data) { status = 200 }
+            }
+        }
+    }
+    if status == 200 && data.len() + 19 <= LIVE.payload {
+        out.extend("{\"ok\":true,\"data\":")
+        out.extend(&data)
+        out.push(b'}')
+        flush_permissions()
+        return true
+    }
+    let code = match status {
+        403 => "forbidden",
+        404 => "not_found",
+        409 => "conflict",
+        503 => "unavailable",
+        200 => "too_large",
+        _ => "invalid",
+    }
+    fmt.push(out, "{{\"ok\":false,\"code\":\"{}\",\"error\":", code)
+    if status != 200 && data.len() != 0 && wire.equal(subject, "rift.perms.apply") {
+        quote(out, &data)
+    } else { quote(out, "invalid request or unavailable operation") }
+    out.push(b'}')
+    false
+}
+
+fn permission_report(p: &Principal, subject: &[u8], payload: &[u8]) -> bool {
+    if !wire.equal(subject, "rift.perms.register") && !wire.equal(subject, "rift.perms.context") { return false }
+    var reply: [u8; >..] = []
+    permission_service(p, subject, payload, &mut reply)
+}
+
+fn push_subject(id: &[u8]) {
+    if id.len() != 32 || wire.uuid(id).is_none() { return }
+    var subject: [u8; ..64] = []
+    subject.extend("rift.perms.update.")
+    subject.extend(id)
+    var interested = false
+    let filters = take_patterns()
+    for i in 0..USED {
+        let p = &mem.values(&filters)[i]
+        if SUBS[i].interest.id != 0 && covers(&p.subject[0..p.subject_len as usize], &subject) { interested = true; break }
+    }
+    PATTERNS = Some(filters)
+    if !interested && CONNECTED != 0 {
+        let rows = take_interests()
+        interested = remote_interested(&rows, &subject)
+        INTERESTS = Some(rows)
+    }
+    if !interested { return }
+    var body: [u8; >..<] = []
+    if permissions.compiled(id, &mut body) {
+        let _ = body.pop()
+        body.extend(",\"watch\":")
+        permission_watch(&mut body)
+        body.push(b'}')
+        let _ = publish(&subject, &body, "")
+    }
+}
+
+// Prime a listening backend before forwarding either a first login or a
+// transfer. The inline check for interested subscribers keeps compilation
+// off the normal login path when no backend uses local permissions.
+pub fn permission_login(uuid: &[u8; 16]) {
+    if USED == 0 && CONNECTED == 0 { return }
+    var id: [u8; 32] = [0; 32]
+    let _ = hex.encode(uuid, &mut id)
+    push_subject(&id)
+}
+
+pub fn flush_permissions() {
+    loop {
+        var payload: [u8; >..] = []
+        let revision = match permissions.take_update(&mut payload) { Some(v) => v, None => break }
+        if !permission_update(&payload, revision) && !FEED_FAILED {
+            FEED_FAILED = true
+            logger.error(fmt.text(n = 128, "permission change stream could not record revision {}", revision).bytes())
+        }
+        if USED == 0 && CONNECTED == 0 { continue }
+        let doc = match json.parse(&payload, &mut UPDATE_TAPE) { Ok(v) => v, Err(_) => continue }
+        var changed = json.iter(doc.get("changed"))
+        while let Some(item) = changed.next() { push_subject(item.as_str().unwrap_or("")) }
+    }
+    if ANNOUNCED != permissions.resync() {
+        ANNOUNCED = permissions.resync()
+        var body: [u8; >..] = []
+        fmt.push(&mut body, "{{\"revision\":{},\"resync\":{}}}", permissions.revision(), ANNOUNCED)
+        let _ = publish("rift.perms.update.resync", &body, "")
+    }
+}

@@ -5,21 +5,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/types"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/types"
 )
 
-// Inventory menus: chest, hopper, dispenser and anvil screens whose slots hold
-// items that act as buttons (Minecraft 1.12 and newer). See docs/menus.md for
-// the format and the rules.
-//
-// Menu, Button and MenuPatch are plain structs; ShowMenu and UpdateMenu write
-// the JSON the host parses, with the same builders as the text types and
-// without encoding/json, which would add hundreds of kilobytes to a TinyGo
-// build. Fields that are left out stay out of the JSON, so the host's defaults
-// apply. A field whose zero value is a real choice is a pointer
-// (Button.Glint, Button.Details, Button.Tooltip, MenuPatch.Text); use Ptr to
-// set one. Nothing is checked here: Rift validates the menu and fails the
-// call with a reason, as for a menu written as JSON text.
+// Menu, Button and MenuPatch serialize inventory definitions for the host.
+// Optional fields have pointer types when zero is a valid choice. Use Ptr
+// to set these fields. Rift validates the JSON before changing the screen.
+// See docs/menus.md for layouts, item data and client support.
 
 // MenuType is the kind of screen a menu opens.
 type MenuType string
@@ -457,24 +449,26 @@ const (
 	CloseReasonOther CloseReason = iota
 	// CloseReasonPlayer is Escape or the inventory key.
 	CloseReasonPlayer
-	// CloseReasonPlugin is a button with Close, or CloseMenu.
+	// CloseReasonButton is a click on a button marked Close.
+	CloseReasonButton
+	// CloseReasonPlugin is a call to CloseMenu.
 	CloseReasonPlugin
 	// CloseReasonReplaced is another menu (a different ID, or another
 	// plugin's) or a dialog taking the screen.
 	CloseReasonReplaced
-	// CloseReasonServer is a backend opening a screen of its own, closing the
+	// CloseReasonBackend is a backend opening a screen of its own, closing the
 	// player's screens, or the player dying or changing worlds.
-	CloseReasonServer
+	CloseReasonBackend
 	// CloseReasonSwitch is the player switching servers.
 	CloseReasonSwitch
-	// CloseReasonDisconnect is the player leaving.
-	CloseReasonDisconnect
+	// CloseReasonQuit is the player leaving.
+	CloseReasonQuit
 )
 
 var closeReasonNames = [...]string{
-	CloseReasonOther: "", CloseReasonPlayer: "player", CloseReasonPlugin: "plugin",
-	CloseReasonReplaced: "replaced", CloseReasonServer: "server",
-	CloseReasonSwitch: "switch", CloseReasonDisconnect: "disconnect",
+	CloseReasonOther: "", CloseReasonPlayer: "player", CloseReasonButton: "button", CloseReasonPlugin: "plugin",
+	CloseReasonReplaced: "replaced", CloseReasonBackend: "backend",
+	CloseReasonSwitch: "switch", CloseReasonQuit: "quit",
 }
 
 // String returns the name the host uses, "" for CloseReasonOther.
@@ -525,8 +519,7 @@ type MenuEvent struct {
 }
 
 // PayloadString reads the payload when it is a JSON string, the usual case
-// for a name or an ID, with a small parser that adds only a few kilobytes to
-// the plugin. ok is false for no payload or another type.
+// for a name or an ID. ok is false for no payload or another type.
 func (e MenuEvent) PayloadString() (value string, ok bool) { return jsonStringValue(e.PayloadJSON) }
 
 // StateString reads the state when it is a JSON string; see PayloadString.

@@ -1,7 +1,6 @@
 """Protect fair comparison accounting, resource units, and protocol validation."""
 
 import argparse
-import asyncio
 from contextlib import redirect_stderr
 import io
 import json
@@ -265,7 +264,14 @@ class ComparisonFixtureTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_echo_preserves_later_offered_slots(self):
         game = unittest.mock.Mock()
         game.echo = AsyncMock(side_effect=TimeoutError("response deadline"))
-        samples = await compare.run_echo([game], duration=.11, rate=20, payload_bytes=8, timeout=1)
+        # Exercise the failed echo even if the CI host is too busy to
+        # dispatch a real timer in the first 50 ms slot.
+        clock = [0.0]
+        async def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(compare.time, "perf_counter", side_effect=lambda: clock[0]), \
+                patch.object(compare.asyncio, "sleep", side_effect=sleep):
+            samples = await compare.run_echo([game], duration=.11, rate=20, payload_bytes=8, timeout=1)
         self.assertEqual(len(samples), 3)
         self.assertEqual(samples[0]["error"], "TimeoutError")
         self.assertEqual([sample["error"] for sample in samples[1:]], ["connection_unavailable"] * 2)

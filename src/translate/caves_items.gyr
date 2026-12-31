@@ -1,0 +1,82 @@
+// Slot encoding is shared from 1.15 to 1.18. Windows gained revision
+// numbers in 1.17.1 and equipment became a list in 1.16.
+use str
+
+fn caves_items(t: &mut State, r: &mut Reader, kind: i32) {
+    match kind {
+        20 | 22 => caves_inventory(t, r, kind == 20),
+        23 => { item_id(r); let _ = vint(r) }
+        40 => trades(r),
+        80 => {
+            let _ = vint(r)
+            while !r.bad {
+                let index = byte(r)
+                if (index & 127) > 5 { r.bad = true; return }
+                slot(r)
+                if index < 128 { return }
+            }
+        }
+        98 => advancements(r),
+        101 => old_recipes(r),
+        _ => { r.bad = true }
+    }
+}
+
+fn caves_vibration(r: &mut Reader) {
+    skip(r, 8)
+    let name = string(r)
+    let key = str.strip_prefix(name, "minecraft:").unwrap_or(name)
+    if str.eq(key, "block") { skip(r, 8) } else if str.eq(key, "entity") {
+        let _ = vint(r)
+    } else { r.bad = true }
+    let _ = vint(r)
+}
+
+// A standalone particle has an Int ID and a fixed header. A metadata
+// particle has a VarInt ID immediately followed by the same options.
+fn caves_particle(r: &mut Reader, outer: bool) -> bool {
+    let pos = r.at
+    let id = if outer { int32(r) } else { vint(r) }
+    if r.bad || !outer && r.at != pos + 1 { r.bad = true; return false }
+    var mapped = caves_particle_type_id(r.source, id)
+    if outer { let _ = flag(r); skip(r, 44) }
+    if r.bad { return false }
+    let options = r.at
+    let v = r.source
+    let block: i32 = if v == 757 { 2 } else if v >= 755 { 4 } else { 3 }
+    let dust: i32 = if v == 755 || v == 756 { 15 } else { 14 }
+    let falling: i32 = if v == 757 { 24 } else if v >= 755 { 25 } else { 23 }
+    let item: i32 = if v == 757 { 35 } else if v >= 755 { 36 } else if v == 578 { 32 } else { 34 }
+
+    // The marker particle replaces the dedicated barrier and light
+    // particles. Its parameter selects the block drawn by the client.
+    if v == 757 && id == 3 {
+        let state = vint(r)
+        if caves_block_state_id(v, state) < 0 { r.bad = true }
+        mapped = if state >= 7755 && state <= 7786 { 3 } else { 2 }
+    }
+    if mapped < 0 {
+        if v == 755 && id == 37 { caves_vibration(r) } else if v != 755 || id != 3 { r.bad = true }
+        return false
+    }
+    if outer { number(r, pos, mapped) } else { r.bytes[pos] = mapped as u8 }
+    if v == 757 && id == 3 {
+        replace(r, options, &[])
+    } else if v == 756 && (id == 2 || id == 3) {
+        replace_id(r, options, if id == 2 { 7754 } else { 7786 })
+    } else if id == block || id == falling {
+        let _ = registry_id(r, Registry.BlockState)
+    } else if id == dust {
+        skip(r, 16)
+    } else if v >= 755 && id == dust + 1 {
+        skip(r, 16)
+        let second = r.at
+        skip(r, 12)
+        if r.target < 755 { replace(r, second, &[]) }
+    } else if id == item {
+        slot(r)
+    } else if v >= 755 && id == item + 1 {
+        caves_vibration(r)
+    }
+    true
+}

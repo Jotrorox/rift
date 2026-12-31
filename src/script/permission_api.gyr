@@ -1,0 +1,256 @@
+// The actor is never an argument supplied by Lua. Delayed callbacks keep
+// the initiating principal and recheck its session or grants on every write.
+use admin
+use auth
+use config
+use lua
+use lua.HostValue
+use permissions
+use players
+use presentation
+use str
+
+const PERM_ON_CHANGE: u32 = 23
+const PERM_PROVIDER: u32 = 24
+
+const PERM_APPLY: u32 = 53
+const PERM_VERSION: u32 = 54
+const PERM_GROUPS: u32 = 55
+const PERM_TRACK: u32 = 56
+const PERM_COMPILED: u32 = 57
+const PERM_GROUP: u32 = 58
+const PERM_NODES: u32 = 59
+const PERM_PROFILE: u32 = 60
+
+enum Caller { Anonymous, Player(usize, u64), Operator([u8; ..32]), Schedule([u8; ..64]), PermissionChange }
+
+fn bind_permission_edits(m: &mut lua.VM, perms: HostValue) -> Result<(), lua.Error> {
+    let contexts = lua.new_table(m)?
+    native(m, contexts, "provide", PERM_PROVIDER)?
+    lua.set_field(m, perms, "contexts", contexts)?
+    native(m, perms, "on_change", PERM_ON_CHANGE)?
+    native(m, perms, "apply", PERM_APPLY)?
+    native(m, perms, "revision", PERM_VERSION)?
+    native(m, perms, "groups", PERM_GROUPS)?
+    native(m, perms, "group", PERM_GROUP_OBJECT)?
+    native(m, perms, "user", PERM_USER_OBJECT)?
+    native(m, perms, "track", PERM_TRACK)?
+    native(m, perms, "compiled", PERM_COMPILED)?
+    native(m, perms, "compiled_group", PERM_GROUP)?
+    native(m, perms, "nodes", PERM_NODES)?
+    native(m, perms, "profile", PERM_PROFILE)
+}
+
+fn operator_caller(actor: &[u8]) -> Caller {
+    if actor.len() == 0 || actor.len() > 32 { return Caller.Anonymous }
+    var name: [u8; ..32] = []
+    name.extend(actor)
+    Caller.Operator(name)
+}
+
+struct PermissionActor { actor: [u8; ..16], server: [u8; ..32], audit: [u8; ..64] }
+
+fn permission_actor(rt: &mut Runtime) -> Result<PermissionActor, lua.Error> {
+    if rt.edits >= 64 { return Err(error("permission mutation limit reached")) }
+    rt.edits += 1
+    var actor: [u8; ..16] = []
+    var server: [u8; ..32] = []
+    var audit: [u8; ..64] = []
+    match rt.current_job.caller {
+        Caller.Anonymous => return Err(error("this callback cannot edit permissions")),
+        Caller.PermissionChange => audit.extend(permissions.CHANGE_ACTOR),
+        Caller.Player(slot, id) => {
+            if slot >= players.limit() { return Err(error("permission actor has left")) }
+            let p = &players.SLOTS[slot]
+            if !p.active || !p.joined || p.id != id || p.backend >= config.NBACKENDS {
+                return Err(error("permission actor has left"))
+            }
+            actor = p.name
+            server = config.instance_label(p.backend)
+            audit.extend("lua:player:")
+            audit.extend(&p.name)
+            audit.push(b':')
+            audit.extend(&auth.dashed(&p.uuid))
+        }
+        Caller.Operator(name) => {
+            if !admin.permits_permission_changes(&name) { return Err(error("permission edits require config on web or perms on admin")) }
+            audit.extend("lua:operator:")
+            audit.extend(&name)
+        }
+        Caller.Schedule(name) => {
+            if name.len() == 0 {
+                audit.extend("lua:timer")
+            } else {
+                audit.extend("lua:job:")
+                audit.extend(&name[0..name.len().min(56)])
+            }
+        }
+    }
+    Ok(PermissionActor { actor: actor, server: server, audit: audit })
+}
+
+fn permission_edit(m: &mut lua.VM, rt: &mut Runtime, list: HostValue, message: &mut [u8; >..]) -> Result<HostValue, lua.Error> {
+    let who = permission_actor(rt)?
+    if is_table(m, list) && !is_nil(lua.get_field(m, list, "change")?) {
+        var doc: [u8; >..] = []
+        if !presentation.to_json(m, list, &mut doc)? { return Err(error("invalid typed permission change")) }
+        return submit_permission(m, &who, &doc)
+    }
+    let mutation = match permissions.from_lua(m, list, &who.actor, &who.server, &who.audit, message)? {
+        Some(change) => change,
+        None => return Err(error(message)),
+    }
+    let reply = lua.new_table(m)?
+    lua.set_field(m, reply, "revision", HostValue.Integer(mutation.revision as i64))?
+    lua.set_field(m, reply, "changed", HostValue.Bool(mutation.changed))?
+    lua.set_field(m, reply, "queued", HostValue.Bool(mutation.queued))?
+    Ok(reply)
+}
+
+fn permission_report(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    var data: [u8; >..] = []
+    if req.id == PERM_APPLY {
+        if req.count != 1 { return Err(error("expected a permission argument array")) }
+        return permission_edit(m, rt, a, &mut data)
+    }
+    if req.id == PERM_VERSION {
+        if req.count != 0 { return Err(error("revision expects no arguments")) }
+        return Ok(HostValue.Integer(permissions.revision() as i64))
+    }
+    if req.id == PERM_TRACK {
+        if req.count == 0 || req.count > 2 { return Err(error("expected a track name and optional create flag")) }
+        let create = match b { HostValue.Bool(flag) => flag, HostValue.Nil => false, _ => return Err(error("expected a boolean create flag")) }
+        return track_handle(m, a, create)
+    }
+    let kind = match req.id {
+        PERM_GROUPS => permissions.LuaReport.Groups,
+        PERM_COMPILED => permissions.LuaReport.Compiled,
+        PERM_GROUP => permissions.LuaReport.Group,
+        PERM_PROFILE => permissions.LuaReport.Profile,
+        _ => {
+            let category = lua.value_bytes(m, a)?
+            if str.eq(category, "user") { permissions.LuaReport.UserNodes } else if str.eq(category, "group") { permissions.LuaReport.GroupNodes } else { return Err(error("expected user or group")) }
+        }
+    }
+    let expected: usize = if req.id == PERM_GROUPS { 0 } else if req.id == PERM_NODES { 2 } else { 1 }
+    if req.count != expected && !(req.id == PERM_PROFILE && req.count == 2) { return Err(error("invalid permission query arguments")) }
+    let server = if req.id == PERM_PROFILE && !is_nil(b) { lua.value_bytes(m, b)? } else { &rt.server }
+    let name: &[u8] = if expected == 0 { "" } else { lua.value_bytes(m, if req.id == PERM_NODES { b } else { a })? }
+    let doc = match permissions.lua_report(kind, name, server, &mut data) {
+        Some(v) => v,
+        None => return Ok(HostValue.Nil),
+    }
+    presentation.as_lua(m, doc, 0)
+}
+
+fn register_provider(m: &mut lua.VM, rt: &mut Runtime, key: HostValue, callback: HostValue) -> Result<(), lua.Error> {
+    if !rt.loading || !is_function(m, callback) { return Err(error("register a context provider function during configuration")) }
+    let raw = lua.value_bytes(m, key)?
+    if rt.providers.len() == 16 || !permissions.provider_key(raw) { return Err(error("expected up to 16 custom permission context keys")) }
+    var name: [u8; ..64] = []
+    for c in raw { name.push(str.lower(c)) }
+    for i in 0..rt.providers.len() {
+        if config.equal(&rt.providers[i], &name) { return Err(error("duplicate permission context provider")) }
+    }
+    // The slot just after the event table roots provider functions without
+    // exposing these internal callbacks as ordinary hook names.
+    lua.table_set(m, rt.handlers, key_at(EVENTS, rt.providers.len()), callback)?
+    rt.providers.push(name)
+    Ok(())
+}
+
+fn register_permission(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, a: HostValue, b: HostValue) -> Result<HostValue, lua.Error> {
+    if req.id == PERM_ON_CHANGE && req.count == 1 {
+        on(m, rt, PERMISSION_CHANGE, a, false)?
+    } else if req.id == PERM_PROVIDER && req.count == 2 {
+        register_provider(m, rt, a, b)?
+    } else { return Err(error("invalid permission callback arguments")) }
+    Ok(HostValue.Nil)
+}
+
+fn provider_table(m: &mut lua.VM, rt: &mut Runtime, parent: HostValue) -> Result<(), lua.Error> {
+    let providers = lua.get_field(m, parent, "context_providers")?
+    if is_nil(providers) { return Ok(()) }
+    if !is_table(m, providers) { return Err(error("context_providers must be a table")) }
+    var cursor = HostValue.Nil
+    while let Some((key, callback)) = lua.table_next(m, providers, cursor)? {
+        cursor = key
+        register_provider(m, rt, key, callback)?
+    }
+    Ok(())
+}
+
+fn permission_hooks(m: &mut lua.VM, rt: &mut Runtime, parent: HostValue) -> Result<(), lua.Error> {
+    provider_table(m, rt, parent)?
+    let extensions = lua.get_field(m, parent, "extensions")?
+    if is_nil(extensions) { return Ok(()) }
+    if !is_table(m, extensions) || !keys(m, extensions, "on_permission_change context_providers groups", "unknown extension setting")? {
+        return Err(error("invalid permission extensions"))
+    }
+    provider_table(m, rt, extensions)?
+    let callback = lua.get_field(m, extensions, "on_permission_change")?
+    if !is_nil(callback) { on(m, rt, PERMISSION_CHANGE, callback, true)? }
+    Ok(())
+}
+
+static var PROVIDER_CURSOR: usize = players.MAX
+
+fn provider_policy(enabled: bool) {
+    permissions.provider_policy(enabled)
+    PROVIDER_CURSOR = if enabled && config.REVISION != 0 { 0 } else { players.MAX }
+}
+
+fn permission_work() -> bool { permissions.notices() || PROVIDER_CURSOR < players.limit() }
+
+fn provide_contexts(m: &mut lua.VM, rt: &mut Runtime, slot: usize) -> Result<(), lua.Error> {
+    if slot >= players.limit() { return Err(error("player has left")) }
+    let p = &players.SLOTS[slot]
+    if !p.joined || p.backend >= config.NBACKENDS { return Err(error("player has left")) }
+    let id = p.id
+    let backend = p.backend
+    let values = lua.new_table(m)?
+    let player = lua.new_table(m)?
+    put(m, player, "uuid", &auth.dashed(&p.uuid))?
+    put(m, player, "name", &p.name)?
+    put(m, player, "server", config.instance(backend))?
+    rt.subject = p.name
+    rt.server = config.instance_label(backend)
+    var steps: u64 = 150000
+    for i in 0..rt.providers.len() {
+        if steps == 0 { return Err(error("permission context provider instruction limit")) }
+        let callback = lua.table_get(m, rt.handlers, key_at(EVENTS, i))?
+        lua.set_step_limit(m, steps)
+        config.CALLBACKS += 1
+        var out: [u8; >..] = []
+        let call = lua.call_value(m, callback, &[player], &mut out)?
+        let n = finish(m, rt, call, &mut out)?
+        output(&out)
+        if n > 1 { return Err(error("context providers return a string, a list of strings or nil")) }
+        if n == 1 {
+            let value = lua.result_value(m, 0)?
+            if !is_nil(value) { lua.set_field(m, values, &rt.providers[i], value)? }
+        }
+        steps -= lua.steps_used(m).min(steps)
+    }
+    if !permissions.provide(m, slot, id, backend, values)? { return Err(error("invalid permission context provider result")) }
+    Ok(())
+}
+
+fn permission_notice(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
+    // A replacement VM must never reuse the previous providers' output.
+    // Re-evaluate one joined player per turn without delaying other work.
+    if !permissions.notices() {
+        while PROVIDER_CURSOR < players.limit() {
+            let slot = PROVIDER_CURSOR
+            PROVIDER_CURSOR += 1
+            if !players.SLOTS[slot].joined { continue }
+            provide_contexts(m, rt, slot)?
+            break
+        }
+        return Ok(Invocation.Pass)
+    }
+    let doc = match permissions.take_notice() { Some(v) => v, None => return Ok(Invocation.Pass) }
+    rt.current_job.caller = Caller.PermissionChange
+    let ctx = presentation.as_lua(m, doc, 0)?
+    Ok(Invocation.Chain(PERMISSION_CHANGE, ctx))
+}

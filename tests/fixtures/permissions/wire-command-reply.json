@@ -2,5 +2,9 @@
   "kind": "wire",
   "name": "command-reply",
   "type": "command_reply",
-  "json": {"revision": 413, "component": {"text": "Set fly to true for Alice", "color": "green"}}
+  "json": {
+    "revision": 413,
+    "accepted": true,
+    "text": "Set fly to true for Alice"
+  }
 }

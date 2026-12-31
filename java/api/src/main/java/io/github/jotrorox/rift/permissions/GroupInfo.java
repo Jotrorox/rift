@@ -12,6 +12,11 @@ import java.util.Objects;
  * @param nodes its inherit, prefix, suffix and meta nodes (and permission nodes when requested)
  */
 public record GroupInfo(String name, int weight, String displayName, List<Node> nodes) {
+    /** The lightweight directory omits nodes. */
+    public GroupInfo(String name, int weight, String displayName) {
+        this(name, weight, displayName, List.of());
+    }
+
     public GroupInfo {
         Objects.requireNonNull(name, "name");
         nodes = List.copyOf(nodes);

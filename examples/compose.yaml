@@ -1,45 +1,42 @@
-# Run from the extracted Linux x86_64 release archive with a readable
-# config/rift.lua containing:
-# rift.config.instance_database = "/var/lib/rift/rift.sqlite3"
+# Run from the extracted Linux distribution for this machine's architecture.
+# Put rift.lua and its modules in deployment/. Use absolute paths under
+# /srv/rift for the database, records and other writable state.
 # docker compose -f examples/compose.yaml up --build -d
 services:
   rift:
     image: ${RIFT_IMAGE:-rift:local}
-    platform: linux/amd64
     build:
       context: ..
       dockerfile: examples/Dockerfile
-      args:
-        RIFT_BINARY: ${RIFT_BINARY:-rift}
+    command: ["--config", "/etc/rift/rift.lua", "--watch"]
     environment:
-      RIFT_ADMIN_TOKEN: ${RIFT_ADMIN_TOKEN:-}
+      - RIFT_FORWARDING_SECRET
+      - RIFT_ADMIN_TOKEN
+      - RIFT_WEB_TOKEN
     volumes:
-      # Mount the directory so atomic config replacements are visible on reload.
       - type: bind
-        source: ../config
+        source: ../deployment
         target: /etc/rift
         read_only: true
         bind:
           create_host_path: false
-      # SQLite database, lock and journal; ownership is initialized by the image.
       - type: volume
         source: rift-state
-        target: /var/lib/rift
+        target: /srv/rift
     ports:
       - "25565:25565"
-      # Set metrics = "0.0.0.0:9090" inside the container to use this mapping.
-      - "127.0.0.1:9090:9090"
     read_only: true
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: on-failure
     stop_signal: SIGTERM
-    # Must exceed shutdown_timeout_ms (30 seconds by default).
-    stop_grace_period: 40s
+    stop_grace_period: 90s
     ulimits:
       nofile:
-        soft: 8192
-        hard: 8192
+        soft: 262144
+        hard: 262144
 
 volumes:
   rift-state:

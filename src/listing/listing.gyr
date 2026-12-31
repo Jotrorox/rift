@@ -1,0 +1,196 @@
+// Server-list replies can be generated locally or fetched from the selected
+// backend. Ping payloads always come from this client, never from the cache.
+use cluster
+use config
+use control
+use encoding.json
+use exec.full.with_timeout
+use link
+use link.Link
+use logger
+use managed
+use mem
+use os.clock
+use players
+use policy
+use presentation
+use presentation.StatusKind
+use stats
+use script
+use translate
+use wire
+
+pub struct Query {
+    pub listener: usize,
+    pub protocol: i32,
+    pub host: [u8; ..255],
+    pub ip: [u8; ..47],
+    pub port: u16,
+    pub backend: usize,
+}
+const MAX: usize = 1024
+const PAGE: usize = 1048576
+const PAGES: usize = 16
+const EMPTY: Query = Query { listener: 0, protocol: 0, host: [], ip: [], port: 0, backend: 0 }
+struct Entry { key: Query, revision: u64, expiry: u64, start: usize, end: usize }
+static var CACHE: [Entry; MAX] = [Entry { key: EMPTY, revision: 0, expiry: 0, start: 0, end: 0 }; MAX]
+static var STORE: [[u8; PAGE]; PAGES] = [[0; PAGE]; PAGES]
+static var POS: usize = 0
+// Parsing is synchronous. A single shared tape can hold even a status
+// packet filled with one-digit JSON values and separators.
+static var DOCUMENT: [json.Node; 65536] = [json.NODE; 65536]
+
+fn same(a: &Query, b: &Query) -> bool {
+    a.listener == b.listener && a.backend == b.backend && a.protocol == b.protocol && a.port == b.port && wire.equal(&a.host, &b.host)
+}
+
+fn cached(q: &Query, c: &mut Link) -> Option<bool> {
+    if policy.CURRENT.cache_ms == 0 { return None }
+    let now = clock.monotonic_us() / 1000
+    for i in 0..policy.CURRENT.cache_entries {
+        let e = &CACHE[i]
+        if e.expiry > now && e.revision == config.REVISION && same(&e.key, q) {
+            stats.HITS += 1
+            return Some(link.queue(c, &STORE[e.start / PAGE][e.start % PAGE..e.end - (e.start / PAGE) * PAGE]).is_ok())
+        }
+    }
+    None
+}
+
+// A byte ring bounds the total memory even when every status has an icon.
+// Invalidate overlapping extents before reusing bytes.
+fn remember(q: &Query, data: &[u8]) {
+    if policy.CURRENT.cache_ms == 0 || data.len() > policy.CURRENT.cache_bytes { return }
+    if POS % PAGE + data.len() > PAGE { POS += PAGE - POS % PAGE }
+    if POS >= PAGE * PAGES { POS = 0 }
+    let end = POS + data.len()
+    var slot: usize = 0
+    for i in 0..policy.CURRENT.cache_entries {
+        let e = &mut CACHE[i]
+        if e.revision != config.REVISION || (e.start < end && e.end > POS) || same(&e.key, q) { e.expiry = 0 }
+        if e.expiry < CACHE[slot].expiry { slot = i }
+    }
+    let e = &mut CACHE[slot]
+    e.key.listener = q.listener
+    e.key.host = []
+    e.key.host.extend(&q.host)
+    e.key.port = q.port
+    e.key.protocol = q.protocol
+    e.key.backend = q.backend
+    e.revision = config.REVISION
+    e.start = POS
+    e.end = end
+    e.expiry = clock.monotonic_us() / 1000 + policy.CURRENT.cache_ms as u64
+    for i in 0..data.len() { STORE[POS / PAGE][POS % PAGE + i] = data[i] }
+    POS = end
+}
+
+fn local_status(q: &Query, c: &mut Link, kind: StatusKind) -> bool {
+    var document: [u8; >..] = []
+    presentation.status(&mut document, q.protocol, config.trim_host(&q.host), control.MAINTENANCE,
+        players.count(config.NONE) + cluster.count(), policy.maximum(), kind)
+    var packet: [u8; >..] = []
+    packet.push(0)
+    wire.put_string(&mut packet, &document)
+    link.queue(c, &packet).is_ok()
+}
+
+fn request(q: &Query, b: &mut Link) -> bool {
+    var data: [u8; >..] = []
+    data.push(0)
+    wire.put_varint(&mut data, q.protocol)
+    wire.put_string(&mut data, &q.host)
+    data.push((q.port >> 8) as u8)
+    data.push(q.port as u8)
+    data.push(1)
+    link.queue(b, &data).is_ok() && link.queue(b, &[0]).is_ok()
+}
+
+fn answer(q: &Query, c: &mut Link, packet: &[u8], revision: u64) -> bool {
+    var r = wire.reader()
+    if wire.varint(packet, &mut r) != 0 { return false }
+    let (a, b) = wire.string(packet, &mut r, 131068)
+    if r.bad || r.at != packet.len() { return false }
+    let clients = policy.clients(q.backend)
+    if clients != 0 {
+        var converted: [u8; >..] = []
+        if translate.status(q.protocol, packet, &mut converted, clients) {
+            if config.REVISION == revision { remember(q, &converted) }
+            return link.queue(c, &converted).is_ok()
+        }
+    }
+    // A translated reply already passed the JSON parser. Check unmodified
+    // replies too, before adding them to the shared cache.
+    var text: [u8; >..] = []
+    text.extend(&packet[a..b])
+    let document = match json.parse(&text, &mut DOCUMENT) { Ok(d) => d, Err(_) => return false }
+    if !document.is_object() { return false }
+    if config.REVISION == revision { remember(q, packet) }
+    link.queue(c, packet).is_ok()
+}
+
+async fn fetch(q: &Query, c: &mut Link, body: &mut mem.Buffer<u8>) -> bool {
+    if !control.available(q.backend) { return false }
+    if let Some(sent) = cached(q, c) { return sent }
+    if policy.CURRENT.cache_ms > 0 { stats.MISSES += 1 }
+    let revision = config.REVISION
+    let dest = match await config.resolve_backend(q.backend) { Some(d) => d, None => return false }
+    let sock = match await config.dial(&dest) { Ok(s) => s, Err(_) => return false }
+    var b = link.of(sock)
+    let ok = request(q, &mut b) && (await link.flush(&mut b)).is_ok() && (await link.next(&mut b, body, 131078)).is_ok()
+    b.close()
+    ok && answer(q, c, mem.values(body), revision)
+}
+
+// Use the login selection order but do not wake managed servers for a ping.
+// A missing hostname route still has no default, even with fallback enabled.
+async fn upstream(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace, generation: u64) -> bool {
+    if q.backend >= config.NBACKENDS { return false }
+    let options = policy.order(q.backend, policy.first_choice(routed), generation)
+    let revision = config.REVISION
+    let ms = policy.CURRENT.connect_ms as u64
+    // Reserve time for the response and pong within the 15 s exchange
+    // deadline, even when several destinations accept and then go silent.
+    let deadline = clock.monotonic_us() / 1000 + 10000
+    for i in 0..options.len() {
+        let now = clock.monotonic_us() / 1000
+        if revision != config.REVISION || now >= deadline { return false }
+        q.backend = policy.target_slot(options[i])
+        let id = policy.target_generation(options[i])
+        if id != 0 && !managed.routable(q.backend, id) { continue }
+        logger.backend(trace, q.backend)
+        match await with_timeout(ms.min(deadline - now).ms(), fetch(q, c, body)) {
+            Ok(true) => return true,
+            Ok(false) => logger.attempt(trace, "status", "status_error", "Unavailable", "The backend did not return a valid status."),
+            Err(_) => logger.attempt(trace, "status", "status_timeout", "TimedOut", "The backend status request timed out."),
+        }
+    }
+    false
+}
+
+pub async fn serve(q: &mut Query, c: &mut Link, body: &mut mem.Buffer<u8>, routed: bool, trace: &mut logger.Trace, generation: u64 = 0) {
+    if (await link.next(c, body, 1)).is_err() || !wire.equal(mem.values(body), &[0]) {
+        logger.failed(trace, "status", "status_error", "InvalidData", "Invalid status request.")
+        return
+    }
+    stats.PINGS += 1
+    let routed_host = q.backend < config.NBACKENDS
+    var overridden = false
+    if config.ON_STATUS {
+        let online = if routed_host { players.count(config.NONE) + cluster.count() } else { 0 }
+        let maximum = if routed_host { presentation.status_maximum(&q.host, policy.maximum()) } else { policy.maximum() }
+        overridden = await script.status(q.listener, q.protocol, &q.host, &q.ip, q.backend, control.MAINTENANCE,
+            online, maximum, body, trace)
+    }
+    if overridden {
+        if link.queue(c, mem.values(body)).is_err() { return }
+    } else if !routed_host {
+        if !local_status(q, c, StatusKind.UnknownHost) { return }
+    } else if control.MAINTENANCE || presentation.has_status() || (config.PATH.len() == 0 && !config.DIRECT_BACKEND_STATUS) {
+        if !local_status(q, c, StatusKind.Routed) { return }
+    } else if !await upstream(q, c, body, routed, trace, generation) {
+        if !local_status(q, c, StatusKind.Unavailable) { return }
+    }
+    if (await link.flush(c)).is_err() || (await link.next(c, body, 9)).is_err() { return }
+    if mem.len(body) == 9 && mem.values(body)[0] == 1 { let _ = await link.send(c, mem.values(body)) }
+}

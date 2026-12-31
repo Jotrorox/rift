@@ -1,0 +1,79 @@
+#!/bin/sh
+# Apply the pinned runtime patches to a private copy. Never edit the user's Gyr
+# installation or a compiler checkout, including with GYR=/path/to/gyr.
+set -eu
+exe=$(command -v "$1")
+dest=build/.rift-std
+std=${GYR_STD:-}
+if [ -z "$std" ]; then
+    bindir=$(dirname "$(realpath "$exe")")
+    std="$bindir/../std"
+    if [ -f "$bindir/std/tls/tls.gyr" ]; then std="$bindir/std"; fi
+fi
+std=$(cd "$std" && pwd -P)
+lib=$(cd "${GYR_LIB:-$std/../lib}" && pwd -P)
+delta=scripts/gyr-tls-ip.patch
+wake=scripts/gyr-io-capacity.patch
+signals=scripts/gyr-sighup.patch
+members=scripts/gyr-raft-members.patch
+windows=scripts/gyr-raft-windows.patch
+poll=scripts/gyr-quic-poll.patch
+parser=src/proxyproto/address.gyr
+wasi=scripts/gyr-wasi-host.patch
+memory=scripts/gyr-wasm-memory.patch
+# A different toolchain location must also refresh the sibling lib path.
+stamp=$(
+    printf '%s\n' "$std" "$lib"
+    cksum "$lib/wasm/src/wasi/context.gyr" "$delta" "$wake" "$std/os/epoll/epoll.gyr" "$std/os/wake/wake.gyr" "$std/os/uring/uring.gyr" "$std/os/iocp/iocp.gyr" "$parser" "$0" "$std/tls/tls.gyr" "$std/tls/x509.gyr"
+    cksum "$memory" "$lib/wasm/src/wasm.gyr" "$lib/wasm/src/memory.gyr"
+    cksum "$wasi" components/support/wasi_*.gyr "$lib/wasm/src/wasi/"p2_*.gyr
+    cksum "$signals" "$std/hal/hosts/"*/manifest.gyr "$std/os/socket/tcp/tcp.gyr"
+    cksum "$windows" "$std/os/sys/sys.windows.gyr"
+    cksum "$members" "$lib/raft/gyr.toml" "$lib/raft/src"/*.gyr "$lib/raft/src"/*/*.gyr "$lib/raft/quic/gyr.toml" "$lib/raft/quic/src"/*.gyr
+    cksum "$poll" "$lib/quic/gyr.toml" "$lib/quic/src"/*.gyr "$lib/quic/src"/*/*.gyr
+)
+if [ -f "$dest/inputs" ] && [ "$(cat "$dest/inputs")" = "$stamp" ]; then exit 0; fi
+mkdir -p build
+work=$(mktemp -d build/.prepare-std.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+cp -R "$std" "$work/std"
+# Keep the rest of the libraries shared. Never write into a symlinked
+# compiler installation, including when GYR_LIB points at a checkout.
+mkdir "$work/lib"
+for entry in "$lib"/*; do
+    case "$entry" in
+        */wasm|*/raft|*/quic) continue ;;
+    esac
+    ln -s "$entry" "$work/lib/"
+done
+mkdir -p "$work/lib/raft/quic"
+cp "$lib/raft/gyr.toml" "$work/lib/raft/"
+cp -RL "$lib/raft/src" "$work/lib/raft/src"
+cp "$lib/raft/quic/gyr.toml" "$work/lib/raft/quic/"
+cp -RL "$lib/raft/quic/src" "$work/lib/raft/quic/src"
+patch -s -f -F 0 -d "$work/lib/raft" -p1 < "$members"
+patch -s -f -F 0 -d "$work" -p1 < "$windows"
+mkdir "$work/lib/quic"
+cp "$lib/quic/gyr.toml" "$work/lib/quic/"
+cp -RL "$lib/quic/src" "$work/lib/quic/src"
+patch -s -f -F 0 -d "$work/lib/quic" -p1 < "$poll"
+mkdir "$work/lib/wasm"
+cp "$lib/wasm/gyr.toml" "$work/lib/wasm/"
+cp -RL "$lib/wasm/src" "$work/lib/wasm/src"
+patch -s -f -F 0 -d "$work/lib/wasm" -p1 < "$memory"
+for support in components/support/wasi_*.gyr; do
+    cp "$support" "$work/lib/wasm/src/wasi/rift_${support##*/wasi_}"
+done
+patch -s -f -F 0 -d "$work/lib/wasm/src/wasi" -p1 < "$wasi"
+cp "$parser" "$work/std/tls/addresses.gyr"
+patch -s -f -F 0 -d "$work/std" -p1 < "$delta"
+patch -s -f -F 0 -d "$work/std" -p1 < "$wake"
+patch -s -f -F 0 -d "$work/std" -p1 < "$signals"
+printf '%s\n' "$stamp" > "$work/inputs"
+if [ -e "$dest" ]; then
+    test -f "$dest/inputs" && test ! -L "$dest" || { echo "Unexpected directory at $dest" >&2; exit 1; }
+    mv "$dest" "$work/previous"
+fi
+mv "$work" "$dest"
+trap - EXIT
+rm -rf "$dest/previous"

@@ -2,12 +2,12 @@ package io.github.jotrorox.rift.permissions.paper;
 
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.time.Duration;
-import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -21,11 +21,12 @@ import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.permissions.PermissibleBase;
+import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.Plugin;
+import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 
 /**
- * The player lifecycle: wait for the snapshot during pre-login, inject the permissible at login,
+ * Wait for the snapshot during pre-login, install the permissible before join,
  * track who is online, and recompute contexts when the world or game mode changes.
  */
 final class PlayerListener implements Listener {
@@ -33,17 +34,19 @@ final class PlayerListener implements Listener {
     private final PermissionsClient client;
     private final PaperPlatform platform;
     private final Duration joinTimeout;
+    private final Set<String> reportKeys;
     private final Logger logger;
-    private final Map<UUID, Injected> injected = new ConcurrentHashMap<>();
     private volatile Consumer<Player> refreshed = player -> {};
+    private boolean listeningAtLogin;
+    private boolean listeningAtSpawn;
 
-    private record Injected(RiftPermissible permissible, PermissibleBase previous) {}
-
-    PlayerListener(Plugin plugin, PermissionsClient client, PaperPlatform platform, Duration joinTimeout) {
+    PlayerListener(Plugin plugin, PermissionsClient client, PaperPlatform platform, Duration joinTimeout,
+                   Set<String> reportKeys) {
         this.plugin = plugin;
         this.client = client;
         this.platform = platform;
         this.joinTimeout = joinTimeout;
+        this.reportKeys = reportKeys;
         this.logger = plugin.getLogger();
     }
 
@@ -54,49 +57,91 @@ final class PlayerListener implements Listener {
             return;
         }
         try {
-            client.awaitSubject(event.getUniqueId()).get(joinTimeout.toMillis() + 500, TimeUnit.MILLISECONDS);
+            client.load(event.getUniqueId()).get(joinTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (ExecutionException | TimeoutException e) {
             logger.warning("No permission snapshot for " + event.getName() + " within " + joinTimeout.toMillis()
-                    + " ms; applying the offline policy and retrying every 5 s");
+                    + " ms. Applying the offline policy until the next successful refresh");
         }
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
-    @SuppressWarnings("deprecation")
-    public void onLogin(PlayerLoginEvent event) {
-        inject(event.getPlayer());
+    // Modern configuration events expose a connection or profile. Registering the older
+    // hooks forces early player creation or disables reconfiguration, so install each
+    // only when another plugin already needs that event and may check permissions there.
+    @EventHandler(priority = EventPriority.MONITOR)
+    @SuppressWarnings({"deprecation", "removal"})
+    public void onServerLoad(ServerLoadEvent event) {
+        var manager = plugin.getServer().getPluginManager();
+        if (!listeningAtLogin && PlayerLoginEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            manager.registerEvent(PlayerLoginEvent.class, this, EventPriority.LOWEST,
+                    (listener, login) -> inject(((PlayerLoginEvent) login).getPlayer()), plugin);
+            listeningAtLogin = true;
+        }
+        if (!listeningAtSpawn && PlayerSpawnLocationEvent.getHandlerList().getRegisteredListeners().length > 0) {
+            manager.registerEvent(PlayerSpawnLocationEvent.class, this, EventPriority.LOWEST,
+                    (listener, spawn) -> inject(((PlayerSpawnLocationEvent) spawn).getPlayer()), plugin);
+            listeningAtSpawn = true;
+        }
     }
 
-    void inject(Player player) {
-        RiftPermissible permissible = new RiftPermissible(player, client);
+    private void inject(Player player) {
         try {
-            PermissibleBase previous = PermissibleInjector.inject(player, permissible);
-            injected.put(player.getUniqueId(), new Injected(permissible, previous));
+            PermissibleInjector.inject(player, client);
         } catch (ReflectiveOperationException | RuntimeException e) {
             logger.log(Level.SEVERE, "Cannot inject Rift permissions for " + player.getName()
-                    + "; Bukkit's own permissions answer for them", e);
+                    + ". Bukkit's defaults will apply", e);
         }
     }
 
     /** Give every player their original permissible back, when the plugin disables. */
     void restoreAll(Iterable<? extends Player> players) {
         for (Player player : players) {
-            Injected entry = injected.remove(player.getUniqueId());
-            if (entry != null && entry.previous() != null) {
-                try {
-                    PermissibleInjector.restore(player, entry.permissible(), entry.previous());
-                } catch (ReflectiveOperationException | RuntimeException e) {
-                    logger.log(Level.WARNING, "Cannot restore the permissible of " + player.getName(), e);
-                }
+            try {
+                PermissibleInjector.restore(player, client);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                logger.log(Level.WARNING, "Cannot restore the permissible of " + player.getName(), e);
             }
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    // A server can skip spawn preparation or supply a replacement player at join.
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onJoin(PlayerJoinEvent event) {
-        client.playerJoined(event.getPlayer().getUniqueId());
+        joined(event.getPlayer());
+    }
+
+    void joined(Player player) {
+        UUID id = player.getUniqueId();
+        platform.invalidate(id);
+        inject(player);
+        client.playerJoined(id);
+        if (reportKeys.isEmpty()) {
+            return;
+        }
+        // The entity scheduler retires on disconnect. An unavailable server, paused entity
+        // or failed calculator cannot renew an old value from the permission snapshot.
+        AtomicBoolean pending = new AtomicBoolean();
+        player.getScheduler().runAtFixedRate(plugin, task -> {
+            if (!player.isOnline()) {
+                task.cancel();
+                return;
+            }
+            if (!client.isAvailable() || !pending.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                client.reportContexts(id, platform.contexts(player), reportKeys).whenComplete((ok, error) -> {
+                    pending.set(false);
+                    if (error != null) {
+                        logger.fine(() -> "Rift did not accept the context report for " + id + ": " + error);
+                    }
+                });
+            } catch (RuntimeException error) {
+                pending.set(false);
+                logger.log(Level.WARNING, "Cannot report Rift contexts for " + id, error);
+            }
+        }, null, 1, 80);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -104,7 +149,6 @@ final class PlayerListener implements Listener {
         UUID uuid = event.getPlayer().getUniqueId();
         client.playerLeft(uuid);
         platform.invalidate(uuid);
-        injected.remove(uuid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

@@ -1,0 +1,251 @@
+// The agent opens a single outbound QUIC connection to each controller.
+// Stream zero authenticates one named game host. From then on only the
+// controller opens streams and the agent accepts only the game RPCs below.
+// There is no path to Raft, roster, broker, deployment or membership RPCs.
+use bus
+use bytes
+use config
+use control
+use crypto.hkdf
+use dns
+use exec.full.with_timeout
+use fmt
+use hal.timer
+use logger
+use mem
+use os.clock
+use os.socket
+use quic
+use quic.peers
+
+const NODE_ALPN: [u8] = "rift-node/1"
+const NODE_HELLO: u8 = 1
+const NODE_HELLO_SIZE: usize = 8 + 32 + 64
+const NODE_MAX: usize = FILE_ANSWER_MAX + 1
+static var NODE_EPOCH: [u64; bus.PEERS] = [0; bus.PEERS]
+static var NODE_ACCEPTED: usize = 0
+
+fn node_transport() -> quic.Options {
+    var options = quic.CLUSTER_OPTIONS
+    options.max_message = NODE_MAX
+    options.handshake_ms = 4000
+    options.streams = 4
+    options.backlog = MAX_INBOUND
+    options.retry = quic.Retry.Above(4)
+    options
+}
+
+// As with quic.peers, the proof is scoped to the TLS session and the
+// sending role. Use the per-host key on both sides. A certificate alone
+// cannot grant control of the games on another controller's agent.
+fn node_proof(c: &quic.Connection, token: &[u8], agent: &[u8], controller: &[u8], sender: bool, epoch: &[u8]) -> Option<[u8; 32]> {
+    var binding: [u8; 32] = [0; 32]
+    if quic.export_keying_material(c, "rift-node/1 binding", "", &mut binding).is_err() { return None }
+    var mac = hkdf.hmac_new(token)
+    hkdf.hmac_update(&mut mac, if sender { "agent\0" } else { "controller\0" })
+    hkdf.hmac_update(&mut mac, &binding)
+    hkdf.hmac_update(&mut mac, epoch)
+    hkdf.hmac_update(&mut mac, agent)
+    hkdf.hmac_update(&mut mac, "\0")
+    hkdf.hmac_update(&mut mac, controller)
+    Some(hkdf.hmac_finish(&mut mac))
+}
+
+async fn introduce_agent(c: &quic.Connection, peer: usize) -> bool {
+    if (await quic.ready(c)).is_err() { return false }
+    let generation = AGENT_GENERATION
+    let controller = &NODES.controllers[peer].name
+    var request: [u8; ..NODE_HELLO_SIZE] = []
+    var epoch: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut epoch, 0, PLAYER_EPOCH)
+    let proof = match node_proof(c, &NODES.token, &NODES.name, controller, true, &epoch) {
+        Some(p) => p, None => return false,
+    }
+    request.extend(&epoch)
+    request.extend(&proof)
+    request.extend(&NODES.name)
+    var answer: [u8; 41] = [0; 41]
+    if (await peers.request(c, NODE_HELLO, &request, &mut answer, RPC_TIMEOUT)).unwrap_or(0) != answer.len() { return false }
+    let expected = match node_proof(c, &NODES.token, &NODES.name, controller, false, &answer[1..9]) {
+        Some(p) => p, None => return false,
+    }
+    let remote = bytes.get_u64be(&answer, 1)
+    if generation != AGENT_GENERATION || remote == 0 || !hkdf.ct_eq(&expected, &answer[9..41]) { return false }
+    service_epoch(peer, remote)
+    REMOTE_EPOCH[peer] = remote
+    true
+}
+
+async fn admit_agent(c: &quic.Connection, s: &mut quic.Stream) -> Option<usize> {
+    if quic.id(s) != 0 { return None }
+    var data: [u8; NODE_HELLO_SIZE + 2] = [0; NODE_HELLO_SIZE + 2]
+    let end = (await quic.read_message(s, &mut data, RPC_TIMEOUT)).unwrap_or(0)
+    if end <= 42 || data[0] != NODE_HELLO || data[1] != 1 { return None }
+    let name = &data[42..end]
+    let peer = match host_id(name) { Some(p) => p, None => return None }
+    if peer < bus.PEERS || peer >= HERE { return None }
+    let host = peer - bus.PEERS
+    let token = &NODES.hosts[host].verifier
+    let received = bytes.get_u64be(&data, 2)
+    if received == 0 || NODE_EPOCH[host] != 0 { return None }
+    let expected = match node_proof(c, token, name, &NODES.name, true, &data[2..10]) {
+        Some(p) => p, None => return None,
+    }
+    if !hkdf.ct_eq(&expected, &data[10..42]) { return None }
+    var answer: [u8; 40] = [0; 40]
+    bytes.set_u64be(&mut answer, 0, PLAYER_EPOCH)
+    let proof = match node_proof(c, token, name, &NODES.name, false, &answer[0..8]) {
+        Some(p) => p, None => return None,
+    }
+    for i, b in proof { answer[8 + i] = b }
+    // Reserve the name before yielding. Never redirect an in-flight call
+    // or a lease to a second agent claiming the same identity.
+    let generation = NODE_GENERATION[host]
+    NODE_EPOCH[host] = received
+    let result = await peers.respond(s, peers.OK, &answer, RPC_TIMEOUT)
+    if generation != NODE_GENERATION[host] { return None }
+    if result.is_err() {
+        NODE_EPOCH[host] = 0
+        return None
+    }
+    Some(peer)
+}
+
+async fn node_snapshot(c: &quic.Connection, peer: usize, request: &mut mem.Buffer<u8>, answer: &mut mem.Buffer<u8>) -> bool {
+    let generation = NODE_GENERATION[peer - bus.PEERS]
+    mem.clear(request)
+    if !encode_services(peer, request) { return false }
+    let sent = clock.monotonic_us()
+    let n = (await peers.request(c, SERVICES, mem.values(request), mem.values_mut(answer), RPC_TIMEOUT)).unwrap_or(0)
+    generation == NODE_GENERATION[peer - bus.PEERS] && n > 1 && confirm_services(peer, sent, &mem.values(answer)[1..n])
+}
+
+async fn control_host(c: &quic.Connection) {
+    if (await quic.ready(c)).is_err() { return }
+    var first = match await quic.next(c, RPC_TIMEOUT) { Ok(s) => s, Err(_) => return }
+    let login = await admit_agent(c, &mut first)
+    quic.close_stream(first)
+    let peer = match login { Some(p) => p, None => return }
+    let generation = NODE_GENERATION[peer - bus.PEERS]
+    let name = service_name(peer)
+    logger.info(fmt.text(n = 128, "node {} connected", &name).bytes())
+    var request = mem.empty<u8>()
+    var answer = mem.empty<u8>()
+    var next_ping: u64 = 0
+    if mem.try_extend_zeroed(&mut answer, SERVICE_REPLY + 1).is_ok() {
+        while !control.CLOSING && generation == NODE_GENERATION[peer - bus.PEERS] && quic.poll(c).is_ok() {
+            if services_due(peer) {
+                if !await node_snapshot(c, peer, &mut request, &mut answer) { break }
+                next_ping = clock.monotonic_us() + 1000000
+            } else if clock.monotonic_us() >= next_ping {
+                if (await peers.ping(c, RPC_TIMEOUT)).is_err() { break }
+                next_ping = clock.monotonic_us() + 1000000
+            }
+            if generation != NODE_GENERATION[peer - bus.PEERS] || !await send_files(peer, c) { break }
+            await timer.after(5.ms())
+        }
+    }
+    let _ = mem.release(request)
+    let _ = mem.release(answer)
+    if generation == NODE_GENERATION[peer - bus.PEERS] {
+        NODE_EPOCH[peer - bus.PEERS] = 0
+        services_lost(peer)
+    }
+    logger.info(fmt.text(n = 128, "node {} disconnected", &name).bytes())
+}
+
+async fn accept_nodes(var listener: quic.Listener) {
+    while !control.CLOSING {
+        for _ in 0..8 {
+            let c = match quic.accept(&mut listener) { Ok(v) => v, Err(_) => break }
+            if control.DRAINING || NODE_ACCEPTED >= NODES.hosts.len() + 16 { quic.close(c); continue }
+            if launch_peer(Some(c), 0, true) { NODE_ACCEPTED += 1 }
+        }
+        await timer.after(2.ms())
+    }
+    quic.close_listener(listener)
+}
+
+async fn agent_command(peer: usize, s: &mut quic.Stream, data: &mut mem.Buffer<u8>) -> bool {
+    let msg = match await peers.read(s, mem.values_mut(data), RPC_TIMEOUT) {
+        Ok(Some(m)) => m,
+        Ok(None) => return true,
+        Err(_) => return false,
+    }
+    if !msg.reply { return false }
+    let packet = &mem.values(data)[2..msg.end]
+    if msg.kind == SERVICES {
+        var status: [u8; ..SERVICE_REPLY] = []
+        if !receive_services(peer, packet, &mut status) { return false }
+        return (await peers.respond(s, peers.OK, &status, RPC_TIMEOUT)).is_ok()
+    }
+    if msg.kind == FILE_RPC || msg.kind == CONSOLE_RPC || msg.kind == BACKUP_RPC || msg.kind == COPY_RPC {
+        return await receive_files(peer, msg.kind, s, packet)
+    }
+    false
+}
+
+async fn serve_controller(c: &quic.Connection, peer: usize) -> bool {
+    if !await introduce_agent(c, peer) { return false }
+    let generation = AGENT_GENERATION
+    let name = &NODES.controllers[peer].name
+    logger.info(fmt.text(n = 128, "node {} connected to controller {}", &NODES.name, name).bytes())
+    var request = mem.empty<u8>()
+    if mem.try_extend_zeroed(&mut request, FILE_REQUEST_MAX.max(128 * GAMES) + 2).is_ok() {
+        while !control.CLOSING && generation == AGENT_GENERATION {
+            var s = match await quic.next(c, RPC_TIMEOUT) { Ok(v) => v, Err(_) => break }
+            let ok = generation == AGENT_GENERATION && await agent_command(peer, &mut s, &mut request)
+            quic.close_stream(s)
+            if !ok { break }
+        }
+    }
+    let _ = mem.release(request)
+    REMOTE_EPOCH[peer] = 0
+    logger.warn(fmt.text(n = 128, "controller {} disconnected", name).bytes())
+    true
+}
+
+async fn dial_controller(peer: usize) {
+    let target = &NODES.controllers[peer]
+    let (host, port) = transfer_address(&target.address).unwrap()
+    let server: &[u8] = if NODES.server_name.len() > 0 { &NODES.server_name } else { host }
+    var retry: u64 = 250
+    while !control.DRAINING {
+        let answers = await with_timeout(RPC_TIMEOUT, dns.resolve(host, true))
+        var joined = false
+        if let Ok(ips) = answers {
+            for j in 0..ips.count {
+                if control.DRAINING { break }
+                let addr = socket.SocketAddr { ip: ips.ips[j], port: port }
+                let c = match quic.connect(addr, server, &NODES.ca, "", "", &NODE_ALPN, node_transport()) {
+                    Ok(c) => c, Err(_) => continue,
+                }
+                joined = await serve_controller(&c, peer)
+                quic.close(c)
+                if joined { break }
+            }
+        }
+        if joined { retry = 250 } else if retry == 250 {
+            logger.warn(fmt.text(n = 256, "cannot authenticate controller {}, retrying (check address, TLS, name and node token)", &target.name).bytes())
+        }
+        await timer.after(retry.ms())
+        retry = (retry * 2).min(5000)
+    }
+}
+
+fn start_nodes() -> bool {
+    if NODES.agent {
+        for peer in 0..NODES.controllers.len() {
+            if !launch_peer(None, peer, true) { return bad("cannot start game host connection") }
+        }
+        logger.info(fmt.text(n = 128, "game host {} started", &NODES.name).bytes())
+        return true
+    }
+    let addr = match node_listener() { Some(a) => a, None => return bad("cannot resolve nodes.listen") }
+    let listener = match quic.listen(addr, &NODES.certificate, &NODES.key, "", &NODE_ALPN, node_transport()) {
+        Ok(l) => l, Err(_) => return bad("cannot open nodes.listen"),
+    }
+    logger.info(fmt.text(n = 256, "game host controller {} on {} (QUIC)", &NODES.name, quic.local_addr(&listener)).bytes())
+    if !launch_peer(None, 0, true, Some(listener)) { return bad("cannot start game host listener") }
+    true
+}

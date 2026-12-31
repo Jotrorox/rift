@@ -1,0 +1,266 @@
+// A move is a replicated transaction. Peers agree on a single pending
+// copy, its two endpoints and the operator. Neither an unacknowledged
+// transfer nor a lost leader can independently grant launch authority.
+use bus
+use bytes
+use config
+use str
+
+const RELOCATE: u8 = 30
+const PREPARE: u8 = 1
+const SOURCE_READY: u8 = 2
+const TARGET_READY: u8 = 3
+const COPIED: u8 = 4
+const COMMITTED: u8 = 5
+const ABORTED: u8 = 6
+const COPY_FAILED: u8 = 7
+const SOURCE_REPORT: u8 = 8
+const KEEP_OLD: u8 = 1
+const NO_COPY: u8 = 2
+const FROM_BACKUP: u8 = 4
+const PUSH_BACKUP: u8 = 8
+const LOST_OWNER: u8 = 16
+
+struct Relocation {
+    ticket: u64, base: u64, phase: u8, options: u8, ready: u8, mode: u8, failure: u8, cleanup: u8,
+    instance: [u8; ..32], serial: u64, spare_serial: u64,
+    name: [u8; ..32], spare: [u8; ..32], source: [u8; ..64], target: [u8; ..64],
+    controller: [u8; ..64], backup: [u8; ..128], contract: [u8; 32],
+    old_port: u16, port: u16, files: u64, copied: u64, reused: u64, matched: u64,
+}
+const NO_RELOCATION: Relocation = Relocation {
+    instance: [], serial: 0, spare_serial: 0,
+    ticket: 0, base: 0, phase: 0, options: 0, ready: 0, mode: 0, failure: 0, cleanup: 0, name: [], spare: [], source: [], target: [],
+    controller: [], backup: [], contract: [0; 32], old_port: 0, port: 0, files: 0, copied: 0, reused: 0, matched: 0,
+}
+
+struct Assignment {
+    name: [u8; ..32], owner: [u8; ..64], port: u16, serial: u64, revision: u64, mode: u8, active: bool,
+}
+const NO_ASSIGNMENT: Assignment = Assignment { name: [], owner: [], port: 0, serial: 0, revision: 0, mode: 0, active: false }
+static var ASSIGNMENTS: [Assignment; ..GAMES] = []
+static var LAYOUT: u64 = 0
+static var JOB_MOVE: Relocation = NO_RELOCATION
+static var MAP_CHANGED: bool = false
+
+fn in_progress() -> bool { JOB_MOVE.phase != 0 && JOB_MOVE.phase < COMMITTED }
+
+fn put_port(buf: &mut [u8; >..], port: u16) {
+    buf.push((port >> 8) as u8)
+    buf.push(port as u8)
+}
+
+fn read_label<N: usize>(r: &mut bytes.Reader, name: &mut [u8; ..N]) -> Result<(), bytes.Error> {
+    let v = bus.read_string(r)?
+    if v.len() == 0 || v.len() > N || !bus.valid_name(v) { return Err(bytes.Error.Tag) }
+    name.extend(v)
+    Ok(())
+}
+
+fn write_move(buf: &mut [u8; >..], job: &Relocation) {
+    put_number(buf, job.ticket)
+    put_number(buf, job.base)
+    buf.push(job.phase)
+    buf.push(job.options)
+    buf.push(job.ready)
+    buf.push(job.mode)
+    buf.push(job.failure)
+    buf.push(job.cleanup)
+    bus.put_string(buf, &job.name)
+    bus.put_string(buf, &job.spare)
+    bus.put_string(buf, &job.instance)
+    put_number(buf, job.serial)
+    put_number(buf, job.spare_serial)
+    bus.put_string(buf, &job.source)
+    bus.put_string(buf, &job.target)
+    bus.put_string(buf, &job.controller)
+    bus.put_string(buf, &job.backup)
+    buf.extend(&job.contract)
+    put_port(buf, job.old_port)
+    put_port(buf, job.port)
+    put_number(buf, job.files)
+    put_number(buf, job.copied)
+    put_number(buf, job.reused)
+    put_number(buf, job.matched)
+}
+
+fn read_move(r: &mut bytes.Reader) -> Result<Relocation, bytes.Error> {
+    var job = NO_RELOCATION
+    job.ticket = r.read_u64be()?
+    job.base = r.read_u64be()?
+    job.phase = r.read_u8()?
+    job.options = r.read_u8()?
+    job.ready = r.read_u8()?
+    job.mode = r.read_u8()?
+    job.failure = r.read_u8()?
+    job.cleanup = r.read_u8()?
+    read_label(r, &mut job.name)?
+    read_label(r, &mut job.spare)?
+    read_label(r, &mut job.instance)?
+    job.serial = r.read_u64be()?
+    job.spare_serial = r.read_u64be()?
+    read_label(r, &mut job.source)?
+    read_label(r, &mut job.target)?
+    read_label(r, &mut job.controller)?
+    let snapshot = bus.read_string(r)?
+    if snapshot.len() > 128 { return Err(bytes.Error.Length) }
+    job.backup.extend(snapshot)
+    let contract = r.read_bytes(32)?
+    for j in 0..32 { job.contract[j] = contract[j] }
+    job.old_port = r.read_u16be()?
+    job.port = r.read_u16be()?
+    job.files = r.read_u64be()?
+    job.copied = r.read_u64be()?
+    job.reused = r.read_u64be()?
+    job.matched = r.read_u64be()?
+    if job.matched > job.files || job.files > 1000000 || job.copied > 1099511627776 ||
+        job.reused > 1099511627776 - job.copied { return Err(bytes.Error.Length) }
+    if job.ticket == 0 || job.phase == 0 || job.phase > SOURCE_REPORT || job.cleanup > 2 || job.options > 31 || job.ready > 3 ||
+        job.mode > 15 || job.port == 0 || job.old_port == 0 || equal_bytes(&job.source, &job.target) ||
+        job.options & LOST_OWNER != 0 && job.options & (NO_COPY | FROM_BACKUP) == 0 ||
+        job.options & PUSH_BACKUP != 0 && job.options & FROM_BACKUP == 0 { return Err(bytes.Error.Tag) }
+    Ok(job)
+}
+
+fn assignment_index(name: &[u8]) -> usize {
+    for k in 0..ASSIGNMENTS.len() { if equal_bytes(name, &ASSIGNMENTS[k].name) { return k } }
+    ASSIGNMENTS.len()
+}
+
+fn set_assignment(name: [u8; ..32], owner: [u8; ..64], port: u16, serial: u64, active: bool, mode: u8) {
+    let index = assignment_index(&name)
+    if index == ASSIGNMENTS.len() { ASSIGNMENTS.push(NO_ASSIGNMENT) }
+    ASSIGNMENTS[index] = Assignment { name: name, owner: owner, port: port, serial: serial, active: active, mode: mode, revision: LAYOUT }
+}
+
+fn sender_name(job: &Relocation) -> &[u8] {
+    if job.options & PUSH_BACKUP != 0 { return &job.controller }
+    if job.options & (NO_COPY | FROM_BACKUP) != 0 { return &job.target }
+    &job.source
+}
+
+fn valid_transition(who: &[u8], req: &Relocation) -> bool {
+    let job = &JOB_MOVE
+    if req.phase == PREPARE {
+        return !in_progress() && req.base == LAYOUT && req.ticket != job.ticket && req.ready == 0 && req.mode == 0 &&
+            req.cleanup == 0 && equal_bytes(who, &req.controller)
+    }
+    if req.phase == SOURCE_REPORT {
+        return job.phase == COMMITTED && req.ticket == job.ticket && req.base == job.base &&
+            job.options & KEEP_OLD == 0 && job.cleanup == 0 && req.cleanup != 0 && equal_bytes(who, &job.source)
+    }
+    if !in_progress() || req.ticket != job.ticket || req.base != job.base { return false }
+    match req.phase {
+        SOURCE_READY => job.phase != COPIED && equal_bytes(who, &job.source),
+        TARGET_READY => job.phase != COPIED && equal_bytes(who, &job.target),
+        COPIED => job.ready == 3 && equal_bytes(who, sender_name(job)),
+        COMMITTED => job.phase == COPIED && equal_bytes(who, &job.target),
+        ABORTED => job.phase < COPIED && equal_bytes(who, &job.controller),
+        COPY_FAILED => equal_bytes(who, &job.target) || equal_bytes(who, &job.source) || equal_bytes(who, &job.controller),
+        _ => false,
+    }
+}
+
+// Authenticate the sender before proposing. Recheck the state machine
+// when applying, so competing admissions in one log batch cannot race.
+fn queue_relocation(who: &[u8], data: &[u8]) -> bool {
+    if !active_leader() || REQUESTS.len() == 64 || data.len() + who.len() + 3 > CHANGE { return false }
+    var r = bytes.reader(data)
+    let req = match read_move(&mut r) { Ok(m) => m, Err(_) => return false }
+    if !r.is_done() || !valid_transition(who, &req) { return false }
+    var cmd: [u8; ..CHANGE] = []
+    cmd.push(RELOCATE)
+    command_string(&mut cmd, who)
+    cmd.extend(data)
+    REQUESTS.push(cmd)
+    true
+}
+
+fn propose_relocation(job: &Relocation) -> bool {
+    if LIVE.store.len() == 0 || !recent_quorum() { return false }
+    var data: [u8; >..] = []
+    write_move(&mut data, job)
+    if LEADER == LIVE.id { return queue_relocation(&LIVE.name, &data) }
+    let peer = match member(label(LEADER)) { Some(p) => p, None => return false }
+    bus.send_action(peer, "fleet.move", "", &data)
+}
+
+fn apply_relocation(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let who = bus.read_string(r)?
+    let req = read_move(r)?
+    if !r.is_done() { return Err(bytes.Error.Tag) }
+    if !valid_transition(who, &req) { return Ok(()) }
+    match req.phase {
+        PREPARE => {
+            JOB_MOVE = req
+            if req.options & LOST_OWNER != 0 { JOB_MOVE.ready |= 1 }
+        }
+        SOURCE_READY => { JOB_MOVE.ready |= 1; JOB_MOVE.mode = req.mode }
+        TARGET_READY => { JOB_MOVE.ready |= 2 }
+        COPIED => {
+            JOB_MOVE.phase = COPIED
+            JOB_MOVE.files = req.files
+            JOB_MOVE.copied = req.copied
+            JOB_MOVE.reused = req.reused
+            JOB_MOVE.matched = req.matched
+        }
+        COMMITTED => {
+            let job = &JOB_MOVE
+            var required = ASSIGNMENTS.len()
+            let grouped = !equal_bytes(&job.spare, &job.name)
+            if assignment_index(&job.name) == ASSIGNMENTS.len() { required += 1 }
+            if grouped && assignment_index(&job.spare) == ASSIGNMENTS.len() { required += 1 }
+            if required > GAMES { JOB_MOVE.phase = COPY_FAILED; return Ok(()) }
+            LAYOUT += 1
+            set_assignment(job.name, job.target, job.port, job.serial, true, job.mode)
+            if grouped { set_assignment(job.spare, job.source, job.old_port, job.spare_serial, false, 0) }
+            JOB_MOVE.phase = COMMITTED
+            MAP_CHANGED = true
+        }
+        ABORTED | COPY_FAILED => { JOB_MOVE.phase = req.phase; JOB_MOVE.failure = req.failure }
+        SOURCE_REPORT => { JOB_MOVE.cleanup = req.cleanup }
+        _ => return Err(bytes.Error.Tag),
+    }
+    Ok(())
+}
+
+fn placement_image(buf: &mut [u8; >..], portable: bool) {
+    put_number(buf, LAYOUT)
+    put_port(buf, ASSIGNMENTS.len() as u16)
+    for a in &ASSIGNMENTS {
+        bus.put_string(buf, &a.name)
+        bus.put_string(buf, &a.owner)
+        put_port(buf, a.port)
+        put_number(buf, a.revision)
+        put_number(buf, a.serial)
+        buf.push(a.mode)
+        buf.push(if a.active { 1 } else { 0 })
+    }
+    if JOB_MOVE.phase == 0 || portable { buf.push(0) } else { buf.push(1); write_move(buf, &JOB_MOVE) }
+}
+
+fn restore_placements(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    LAYOUT = r.read_u64be()?
+    let count = r.read_u16be()? as usize
+    if count > GAMES { return Err(bytes.Error.Length) }
+    ASSIGNMENTS.clear()
+    for _ in 0..count {
+        var a = NO_ASSIGNMENT
+        read_label(r, &mut a.name)?
+        read_label(r, &mut a.owner)?
+        a.port = r.read_u16be()?
+        a.revision = r.read_u64be()?
+        a.serial = r.read_u64be()?
+        a.mode = r.read_u8()?
+        let active = r.read_u8()?
+        if a.port == 0 || a.revision == 0 || a.revision > LAYOUT || a.mode > 15 || active > 1 ||
+            assignment_index(&a.name) != ASSIGNMENTS.len() { return Err(bytes.Error.Tag) }
+        a.active = active != 0
+        ASSIGNMENTS.push(a)
+    }
+    let pending = r.read_u8()?
+    if pending > 1 { return Err(bytes.Error.Tag) }
+    JOB_MOVE = if pending == 0 { NO_RELOCATION } else { read_move(r)? }
+    MAP_CHANGED = true
+    Ok(())
+}

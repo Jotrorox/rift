@@ -1,0 +1,100 @@
+// The same particle payload follows a fixed-width ID in Level Particles
+// and a VarInt ID in the metadata serializer.
+fn flatten_particle_data(r: &mut Reader, kind: i32) {
+    let modern = r.source == 477
+    if kind == 3 || kind == (if modern { 23 } else { 20 }) {
+        let _ = flatten_id(r, FLATTEN_BLOCK_STATE)
+    } else if kind == (if modern { 32 } else { 27 }) {
+        flatten_stack(r)
+    } else if kind == (if modern { 14 } else { 11 }) { skip(r, 16) }
+}
+
+fn flatten_particles(r: &mut Reader, start: usize) {
+    let kind = int32(r)
+    let _ = flag(r)
+    skip(r, 32)
+    let mapped = flatten_map(r.source, FLATTEN_PARTICLE_TYPE, kind)
+    if r.bad { return }
+    if r.source < 404 {
+        flatten_legacy_particles(r, kind, mapped, start)
+        return
+    }
+    if mapped < 0 { r.bad = true; return }
+    r.out.push(if r.target == 477 { 35 } else { 36 })
+    number(r, 0, mapped)
+    flatten_particle_data(r, kind)
+}
+
+use wire
+
+fn flatten_legacy_particles(r: &mut Reader, kind: i32, mapped: i32, start: usize) {
+    if mapped < 0 {
+        if r.source != 340 || kind != 28 && kind != 40 { r.bad = true; return }
+        flatten_omit(r, start)
+        return
+    }
+    let old = r.source == 340
+    let modern = if old { mapped } else { kind }
+    number(r, 0, mapped)
+    if modern == 27 && !old {
+        let item = int16(r)
+        if item == 65535 { flatten_omit(r, start); return }
+        skip(r, 1)
+        let tag = flatten_tag(r)
+        let (id, variant) = flatten_data(item as i32)
+        if r.bad || id < 0 { r.bad = true; return }
+        var damage = variant
+        if id == 358 || flatten_durable(id) {
+            let field = flatten_child(r, tag, if id == 358 { "map" } else { "Damage" })
+            damage = flatten_numeric(r, field)
+        }
+        r.out.push(34)
+        flush_to(r, 37)
+        wire.put_varint(r.out, id)
+        wire.put_varint(r.out, damage)
+        r.mark = r.at
+        return
+    }
+    r.out.push(if old { 36 } else { 34 })
+    if modern == 3 || modern == 20 {
+        let p = r.at
+        let state = flatten_packed_state(r, vint(r))
+        if state < 0 { r.bad = true; return }
+        replace_id(r, p, state)
+    } else if modern == 27 {
+        let id = vint(r)
+        let damage = vint(r)
+        let item = flatten_variant(id, damage)
+        if r.bad || item < 0 { r.bad = true; return }
+        flush_to(r, 37)
+        flatten_word(r.out, item)
+        r.out.push(1)
+        if id == 358 || flatten_durable(id) {
+            r.out.extend(&[10, 0, 0])
+            tag_name(r.out, 3, if id == 358 { "map" } else { "Damage" })
+            put_bits(r.out, damage as u32)
+        }
+        r.out.push(0)
+        r.mark = r.at
+    } else if modern == 11 {
+        // Old redstone used the three offset floats as RGB channels.
+        if old {
+            flush_to(r, 17)
+            if r.bytes[33] == 0 && r.bytes[34] == 0 && r.bytes[35] == 0 && r.bytes[36] == 0 {
+                for _i in 0..3 { put_bits(r.out, 0) }
+                r.mark = 29
+            }
+            flush_to(r, 37)
+            r.out.extend(&r.bytes[17..29])
+            put_bits(r.out, 1065353216)
+        } else {
+            skip(r, 16)
+            if r.bad { return }
+            flush_to(r, 17)
+            r.out.extend(&r.bytes[37..49])
+            put_bits(r.out, 1065353216)
+            put_bits(r.out, 0)
+            r.mark = r.at
+        }
+    }
+}

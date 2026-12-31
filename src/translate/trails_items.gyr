@@ -1,0 +1,205 @@
+// Both versions use the same item IDs. The network root becomes unnamed,
+// and custom potion effects switch from numeric IDs to registry keys.
+use wire
+
+static TRAILS_EFFECTS: [&flash [u8]; 33] = [
+    "minecraft:speed", "minecraft:slowness", "minecraft:haste", "minecraft:mining_fatigue",
+    "minecraft:strength", "minecraft:instant_health", "minecraft:instant_damage", "minecraft:jump_boost",
+    "minecraft:nausea", "minecraft:regeneration", "minecraft:resistance", "minecraft:fire_resistance",
+    "minecraft:water_breathing", "minecraft:invisibility", "minecraft:blindness", "minecraft:night_vision",
+    "minecraft:hunger", "minecraft:weakness", "minecraft:poison", "minecraft:wither",
+    "minecraft:health_boost", "minecraft:absorption", "minecraft:saturation", "minecraft:glowing",
+    "minecraft:levitation", "minecraft:luck", "minecraft:unluck", "minecraft:slow_falling",
+    "minecraft:conduit_power", "minecraft:dolphins_grace", "minecraft:bad_omen",
+    "minecraft:hero_of_the_village", "minecraft:darkness",
+]
+
+static TRAILS_OLD: [&flash [u8]; 7] = [
+    "Amplifier", "Duration", "Ambient", "ShowParticles", "ShowIcon", "HiddenEffect", "FactorCalculationData",
+]
+static TRAILS_NEW: [&flash [u8]; 7] = [
+    "amplifier", "duration", "ambient", "show_particles", "show_icon", "hidden_effect", "factor_calculation_data",
+]
+
+fn trails_effect_id(r: &mut Reader, start: usize, kind: u8) {
+    flush_to(r, start)
+    if r.source == 763 {
+        let id = match kind {
+            1 => byte(r) as i32,
+            2 => int16(r) as i32,
+            3 => int32(r),
+            _ => { r.bad = true; return }
+        }
+        if id > 0 && id <= 33 { name_field(r.out, "id", TRAILS_EFFECTS[(id - 1) as usize]) }
+    } else {
+        if kind != 8 { r.bad = true; return }
+        let name = trails_key(nbt_string(r))
+        for i in 0..TRAILS_EFFECTS.len() {
+            if wire.equal(name, trails_key(TRAILS_EFFECTS[i])) {
+                tag_name(r.out, 1, "Id")
+                r.out.push((i + 1) as u8)
+                break
+            }
+        }
+    }
+    r.mark = r.at
+}
+
+fn trails_rename(r: &mut Reader, pos: usize, kind: u8, key: &[u8]) {
+    flush_to(r, pos)
+    tag_name(r.out, kind, key)
+    r.mark = r.at
+}
+
+enum TrailsTag { Item, Stack, Block, Effect }
+struct TrailsLevel { scope: TrailsTag, list: bool, left: usize }
+
+// Follow only known item-bearing tags and effect lists. Walk them with a
+// bounded stack so deeply nested container items cannot recurse in the VM.
+// Other NBT is validated by the common walker and copied byte-for-byte.
+fn trails_item_tag(r: &mut Reader) {
+    let pos = r.at
+    let root = byte(r)
+    if root == 0 { return }
+    if root != 10 { r.bad = true; return }
+    let up = r.source == 763
+    if up { let _ = nbt_string(r) }
+    if r.bad { return }
+    flush_to(r, pos + 1)
+    if !up { r.out.extend(&[0, 0]) }
+    r.mark = r.at
+    var levels: [TrailsLevel; ..128] = []
+    levels.push(TrailsLevel { scope: TrailsTag.Item, list: false, left: 0 })
+    while !r.bad && levels.len() != 0 {
+        let i = levels.len() - 1
+        let scope = levels[i].scope
+        if levels[i].list {
+            if levels[i].left == 0 { let _ = levels.pop(); continue }
+            if levels.len() == 128 { r.bad = true; return }
+            levels[i].left -= 1
+            levels.push(TrailsLevel { scope: scope, list: false, left: 0 })
+            continue
+        }
+        let start = r.at
+        let kind = byte(r)
+        if kind == 0 { let _ = levels.pop(); continue }
+        let name = nbt_string(r)
+        if r.bad { return }
+        var nested = false
+        var child = TrailsTag.Item
+        if scope == TrailsTag.Effect {
+            if up && wire.equal(name, "Id") || !up && wire.equal(name, "id") {
+                trails_effect_id(r, start, kind)
+                continue
+            }
+            for j in 0..TRAILS_OLD.len() {
+                let before = if up { TRAILS_OLD[j] } else { TRAILS_NEW[j] }
+                if wire.equal(name, before) {
+                    let key = if up { TRAILS_NEW[j] } else { TRAILS_OLD[j] }
+                    trails_rename(r, start, kind, key)
+                    nested = j == 5 && kind == 10
+                    child = TrailsTag.Effect
+                    break
+                }
+            }
+        } else if scope == TrailsTag.Stack {
+            nested = kind == 10 && wire.equal(name, "tag")
+        } else if kind == 9 && (wire.equal(name, "Items") || wire.equal(name, "ChargedProjectiles")) {
+            nested = true
+            child = TrailsTag.Stack
+        } else if scope == TrailsTag.Item {
+            if kind == 10 && wire.equal(name, "BlockEntityTag") {
+                nested = true
+                child = TrailsTag.Block
+            } else if kind == 9 && wire.equal(name, if up { "CustomPotionEffects" } else { "custom_potion_effects" }) {
+                trails_rename(r, start, kind, if up { "custom_potion_effects" } else { "CustomPotionEffects" })
+                nested = true
+                child = TrailsTag.Effect
+            }
+        }
+        if !nested {
+            r.at = start
+            nbt(r, true)
+            continue
+        }
+        if levels.len() >= 128 { r.bad = true; return }
+        var count: usize = 0
+        if kind == 9 {
+            let item = byte(r)
+            let n = int32(r)
+            if n < 0 || n as usize > r.end - r.at || item != 10 && (n != 0 || item > 12) {
+                r.bad = true
+                return
+            }
+            count = n as usize
+        }
+        levels.push(TrailsLevel { scope: child, list: kind == 9, left: count })
+    }
+}
+
+fn trails_item(r: &mut Reader) {
+    if !flag(r) { return }
+    let id = vint(r)
+    if id < 0 || id >= 1255 { r.bad = true; return }
+    skip(r, 1)
+    trails_item_tag(r)
+}
+
+fn trails_client_item(r: &mut Reader, id: i32) {
+    if id == 0x2b { skip(r, 2); trails_item(r); return }
+    skip(r, 1) // Container.
+    let _ = vint(r)
+    skip(r, 3) // Clicked slot and button.
+    let _ = vint(r)
+    for _i in 0..count(r, 128) {
+        skip(r, 2)
+        trails_item(r)
+        if r.bad { return }
+    }
+    trails_item(r)
+}
+
+fn trails_offers(r: &mut Reader) {
+    let _ = vint(r)
+    for _i in 0..count(r) {
+        trails_item(r)
+        trails_item(r)
+        trails_item(r)
+        let _ = flag(r)
+        skip(r, 24)
+        if r.bad { return }
+    }
+    let _ = vint(r)
+    let _ = vint(r)
+    let _ = flag(r)
+    let _ = flag(r)
+}
+
+fn trails_server_item(r: &mut Reader, id: i32) {
+    match id {
+        0x12 | 0x14 => {
+            skip(r, 1)
+            let _ = vint(r)
+            if id == 0x12 {
+                for _i in 0..count(r, 65536) {
+                    trails_item(r)
+                    if r.bad { return }
+                }
+            } else { skip(r, 2) }
+            trails_item(r)
+        }
+        0x2a => trails_offers(r),
+        0x55 => {
+            let _ = vint(r)
+            while !r.bad {
+                let slot = byte(r)
+                if slot & 127 >= 6 { r.bad = true; return }
+                trails_item(r)
+                if slot & 128 == 0 { break }
+            }
+        }
+        0x69 => trails_advancements(r),
+        0x6d => trails_recipes(r),
+        _ => { r.bad = true }
+    }
+}

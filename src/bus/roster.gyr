@@ -1,0 +1,407 @@
+// Public player rows never expose the client address or history. Peer
+// actions are bound to an exact live session, even for name-based lookups.
+use auth
+use cluster
+use bytes
+use collections.vec
+use config
+use control
+use encoding.json
+use fmt
+use managed
+use permissions
+use players
+use str
+
+pub struct Online {
+    pub name: [u8; ..16], pub uuid: [u8; 16], pub backend: [u8; ..32], pub locale: [u8; ..32],
+    pub id: u64, pub protocol: i32, pub index: usize, pub peer: usize,
+}
+
+// An Online row is a synchronous, ephemeral lookup. Never keep its index
+// over an await. Remote requests are fenced by epoch, connection and UUID.
+pub fn online_row(index: usize) -> Option<Online> {
+    if index < players.limit() {
+        let p = &players.SLOTS[index]
+        if !p.joined || p.backend >= config.NBACKENDS { return None }
+        return Some(Online { name: p.name, uuid: p.uuid, backend: config.instance_label(p.backend), locale: p.locale,
+            id: p.id, protocol: p.protocol, index: index, peer: LOCAL })
+    }
+    let i = index - players.limit()
+    let p = match cluster.remote(i) { Some(p) => p, None => return None }
+    Some(Online { name: p.name, uuid: p.uuid, backend: p.backend, locale: p.locale,
+        id: p.id, protocol: p.protocol, index: i, peer: p.peer })
+}
+
+// Local slots can have holes. Remote indices are dense, so an unfiltered
+// page can skip a large offset without decoding every preceding row.
+pub fn roster_start(offset: usize, unfiltered: bool) -> (usize, usize) {
+    let local = players.count(config.NONE)
+    if !unfiltered || offset < local { return (0, offset) }
+    (players.limit() + (offset - local).min(cluster.count()), 0)
+}
+
+pub fn by_connection(id: u64) -> Option<Online> {
+    if id == 0 { return None }
+    for i in 0..players.limit() {
+        if players.SLOTS[i].id == id && players.SLOTS[i].joined { return online_row(i) }
+    }
+    if let Some(i) = cluster.remote_connection(id) { return online_row(players.limit() + i) }
+    None
+}
+
+pub fn target_row(target: &[u8]) -> Option<Online> {
+    if str.starts_with(target, "#") { return by_connection(str.parse_u64(&target[1..target.len()]).unwrap_or(0)) }
+    if let Some(i) = players.find(target) {
+        if let Some(row) = online_row(i) { return Some(row) }
+    }
+    if let Some(i) = cluster.remote_index(target) { return online_row(players.limit() + i) }
+    by_connection(str.parse_u64(target).unwrap_or(0))
+}
+
+pub fn player_visible(viewer: &[u8], server: &[u8], row: &Online) -> bool {
+    if viewer.len() != 0 && str.eq_ignore_case(viewer, &row.name) { return true }
+    if row.peer == LOCAL { return permissions.visible(viewer, server, &row.name, &row.backend) }
+    if let Some(p) = cluster.remote(row.index) { return cluster.remote_visible(&p, viewer, server) }
+    false
+}
+
+pub fn player_rule(row: &Online) -> [u8; ..256] { listing(row).rule }
+
+fn nullable(out: &mut [u8; >..], s: &[u8]) {
+    if s.len() > 0 { quote(out, s) } else { out.extend("null") }
+}
+
+struct Listing { public: bool, rule: [u8; ..256] }
+const PRIVATE: Listing = Listing { public: false, rule: [] }
+
+fn listing(p: &Online) -> Listing {
+    if p.peer != LOCAL {
+        let row = cluster.remote(p.index).unwrap()
+        var view = PRIVATE
+        view.public = cluster.remote_visible(&row, "", "")
+        view.rule = cluster.remote_rule(&row)
+        return view
+    }
+    if !permissions.visible("", "", &p.name, &p.backend) {
+        var view = PRIVATE
+        let rule = permissions.meta(&p.name, "rift.visible-to", &p.backend)
+        if rule.len() <= 256 { view.rule.extend(&rule) }
+        return view
+    }
+    Listing { public: true, rule: [] }
+}
+
+fn player_fields(out: &mut [u8; >..], p: &Online, rule: &[u8]) {
+    fmt.push(out, "\"connection_id\":{},\"name\":", p.id)
+    quote(out, &p.name)
+    out.extend(",\"uuid\":")
+    quote(out, &auth.dashed(&p.uuid))
+    out.extend(",\"server\":")
+    quote(out, &p.backend)
+    out.extend(",\"visible_to\":")
+    nullable(out, rule)
+}
+
+fn player_json(out: &mut [u8; >..], p: &Online) {
+    let view = listing(p)
+    out.push(b'{')
+    player_fields(out, p, &view.rule)
+    out.extend(",\"locale\":")
+    nullable(out, &p.locale)
+    out.extend(",\"peer\":")
+    nullable(out, if p.peer == LOCAL { cluster.local_name() } else { cluster.peer_name(p.peer) })
+    fmt.push(out, ",\"listed\":{},\"protocol\":{}}}", view.public, p.protocol)
+}
+
+pub fn destination(name: &[u8]) -> Option<usize> {
+    managed.destination(name, true)
+}
+
+// A numbered replacement can occupy the first group slot. Preserve
+// whether the caller chose the group alias or the current occupant.
+pub struct PlayerScope { pub backend: usize, group: bool }
+pub const ALL_PLAYERS: PlayerScope = PlayerScope { backend: config.NONE, group: false }
+
+pub fn player_scope(name: &[u8]) -> Option<PlayerScope> {
+    let i = match destination(name) { Some(i) => i, None => return None }
+    Some(PlayerScope { backend: i, group: managed.group_alias(i, name) })
+}
+
+fn server_filter(req: json.Value) -> Option<PlayerScope> {
+    if !req.has("server") { return Some(ALL_PLAYERS) }
+    player_scope(req.get("server").as_str().unwrap_or(""))
+}
+
+fn scope_name(filter: PlayerScope) -> &[u8] {
+    if filter.group { &config.BACKENDS[filter.backend].name } else { server_name(filter.backend) }
+}
+
+fn in_scope(i: usize, filter: PlayerScope) -> bool {
+    filter.backend == config.NONE || filter.backend == i || filter.group && filter.backend == managed.group_base(i)
+}
+
+pub fn in_server(name: &[u8], filter: PlayerScope) -> bool {
+    if filter.backend == config.NONE || str.eq(name, server_name(filter.backend)) { return true }
+    if !filter.group { return false }
+    match config.backend(name) { Some(i) => in_scope(i, filter), None => false }
+}
+
+fn count_by_peer(filter: PlayerScope, peers: &mut [usize; PEERS]) -> usize {
+    if filter.backend == config.NONE { return players.count(config.NONE) + cluster.add_player_counts("", peers) }
+    if !filter.group { return players.count(filter.backend) + cluster.add_player_counts(server_name(filter.backend), peers) }
+    var n: usize = 0
+    for i in 0..config.NBACKENDS {
+        if in_scope(i, filter) { n += players.count(i) + cluster.add_player_counts(server_name(i), peers) }
+    }
+    n
+}
+
+pub fn player_count(filter: PlayerScope) -> usize {
+    if filter.backend == config.NONE { return players.count(config.NONE) + cluster.count() }
+    var peers: [usize; PEERS] = [0; PEERS]
+    count_by_peer(filter, &mut peers)
+}
+
+fn known(req: json.Value, keys: &[&[u8]]) -> bool {
+    // Count each permitted key once. Duplicate fields, including another
+    // spelling with a JSON escape, must never select a second operation.
+    if req.len() > keys.len() { return false }
+    var count: usize = 0
+    for k in keys { if req.has(k) { count += 1 } }
+    count == req.len()
+}
+
+// Offsets count rows after filtering. Never split a JSON value at the
+// broker's payload boundary, and never imply an unbounded list is complete
+// if only a prefix fits.
+struct RosterPage { start: usize, limit: usize, seen: usize, count: usize, more: bool }
+
+fn page(req: json.Value, start: &[u8], size: &[u8]) -> Option<RosterPage> {
+    let offset = if req.has(start) { req.get(start).as_u64().unwrap_or(4294967296) } else { 0 }
+    let limit = if req.has(size) { req.get(size).as_u64().unwrap_or(0) } else { 4294967295 }
+    if offset > 4294967295 || limit == 0 || limit > 4294967295 { return None }
+    Some(RosterPage { start: offset as usize, limit: limit as usize, seen: 0, count: 0, more: false })
+}
+
+fn skip_row(p: &mut RosterPage) -> bool {
+    p.seen += 1
+    if p.seen <= p.start { return true }
+    if p.count == p.limit { p.more = true }
+    false
+}
+
+fn append_row(p: &mut RosterPage, row: &[u8], out: &mut [u8; >..], budget: usize) -> bool {
+    if row.len() + out.len() + 2 > budget { p.more = true; return false }
+    if p.count != 0 { out.push(b',') }
+    out.extend(row)
+    p.count += 1
+    true
+}
+
+fn next_offset(p: &RosterPage, out: &mut [u8; >..]) {
+    if p.more { fmt.push(out, "{}", p.start + p.count) } else { out.extend("null") }
+}
+
+fn roster(out: &mut [u8; >..], p: &mut RosterPage, filter: PlayerScope, prefix: &[u8], budget: usize) {
+    out.push(b'[')
+    var row: [u8; >..<] = []
+    let (start, remaining) = roster_start(p.start, filter.backend == config.NONE && prefix.len() == 0)
+    p.seen = p.start - remaining
+    for index in start..players.limit() + cluster.count() {
+        let player = match online_row(index) { Some(v) => v, None => continue }
+        if !str.starts_with(&player.name, prefix) || !in_server(&player.backend, filter) || skip_row(p) { continue }
+        if p.more { break }
+        row.clear()
+        player_json(&mut row, &player)
+        if !append_row(p, &row, out, budget) { break }
+    }
+    out.push(b']')
+}
+
+fn player_list(subject: &[u8], req: json.Value, out: &mut [u8; >..]) -> bool {
+    if str.eq(subject, "rift.players.get") || str.eq(subject, "rift.network.player") {
+        let key = if str.eq(subject, "rift.network.player") { "player" } else { "target" }
+        let target = req.get(key).as_str().unwrap_or("")
+        let id = req.get("connection_id").as_u64().unwrap_or(0)
+        if req.len() != 1 || (id == 0 && (target.len() == 0 || target.len() > 36)) { return false }
+        let row = if id != 0 { by_connection(id) } else { target_row(target) }
+        if let Some(p) = row { player_json(out, &p) } else { out.extend("null") }
+        return true
+    }
+    if !known(req, &["prefix", "server", "offset", "limit"]) { return false }
+    let prefix = req.get("prefix").as_str().unwrap_or("")
+    if req.has("prefix") && !req.get("prefix").is_string() || prefix.len() > 256 { return false }
+    let filter = match server_filter(req) { Some(v) => v, None => return false }
+    var p = match page(req, "offset", "limit") { Some(v) => v, None => return false }
+    if str.eq(subject, "rift.players.names") {
+        var list: [[u8; ..16]; >..] = []
+        // Even a one-letter name takes four JSON bytes including its
+        // separator. Reject an oversized page before sorting the whole mesh.
+        let max_rows = LIVE.payload / 4
+        for i in 0..players.limit() + cluster.count() {
+            if let Some(player) = online_row(i) {
+                if in_server(&player.backend, filter) && str.starts_with(&player.name, prefix) {
+                    if p.limit > max_rows && list.len() >= p.start + max_rows { return false }
+                    list.push(player.name)
+                }
+            }
+        }
+        vec.sort(&mut list, fn(a: [u8; ..16], b: [u8; ..16]) -> bool { str.less(&a, &b) })
+        out.push(b'[')
+        for i in p.start..list.len().min(p.start + p.limit) {
+            if i != p.start { out.push(b',') }
+            quote(out, &list[i])
+            if out.len() > LIVE.payload { return false }
+        }
+        out.push(b']')
+        return true
+    }
+    roster(out, &mut p, filter, prefix, LIVE.payload)
+    !p.more || p.count == p.limit
+}
+
+fn status(req: json.Value, out: &mut [u8; >..]) -> bool {
+    status_page(req, out, LIVE.payload, true)
+}
+
+// Restricted components can see backend capacity and total population
+// without gaining access to the player directory through servers.control.
+fn status_page(req: json.Value, out: &mut [u8; >..], payload: usize, directory: bool) -> bool {
+    if !known(req, &["offset", "limit", "backend_offset", "backend_limit", "server"]) { return false }
+    let filter = match server_filter(req) { Some(i) => i, None => return false }
+    var backends = match page(req, "backend_offset", "backend_limit") { Some(v) => v, None => return false }
+    var connections = match page(req, "offset", "limit") { Some(v) => v, None => return false }
+    fmt.push(out, "{{\"players\":{},\"backends\":{},\"maintenance\":{},\"draining\":{},\"generation\":{},\"backend_states\":",
+        players.count(config.NONE) + cluster.count(), config.backend_count(), control.MAINTENANCE, control.DRAINING, config.REVISION)
+    // Reserve room for the reply envelope, paging fields and one actual
+    // connection. A long server report can use all other available space.
+    if payload < out.len() + 140 { return false }
+    let budget = payload - 116
+    var probe = connections
+    probe.limit = 1
+    var first: [u8; >..] = []
+    if directory {
+        roster(&mut first, &mut probe, filter, "", budget)
+    } else {
+        if req.has("offset") || req.has("limit") { return false }
+        first.extend("null")
+    }
+    if first.len() + 17 + out.len() > budget || probe.more && probe.count == 0 { return false }
+    let server_budget = budget - first.len() - 15
+    server_rows(out, &mut backends, filter, server_budget)
+    if backends.more && backends.count == 0 { return false }
+    out.extend(",\"connections\":")
+    if probe.more { roster(out, &mut connections, filter, "", budget) } else { out.extend(&first) }
+    if connections.more && connections.count == 0 { return false }
+    out.extend(",\"connections_truncated\":")
+    boolean(out, connections.more)
+    out.extend(",\"next_offset\":")
+    next_offset(&connections, out)
+    out.extend(",\"next_backend_offset\":")
+    next_offset(&backends, out)
+    out.push(b'}')
+    true
+}
+
+// Keep the last published rule per occupied slot. A general tab refresh
+// (for example a locale change) must not manufacture a visibility event.
+static var LAST_LISTING: [Listing; players.MAX] = [PRIVATE; players.MAX]
+static var LAST_RANK: [u64; players.MAX] = [0; players.MAX]
+
+// Tab order and formatting depend on the session owner's permission
+// contexts. A change to a rank alone must refresh the remote tab without
+// emitting a spurious visibility event or retaining a second permission tree.
+pub fn write_rank(slot: usize, out: &mut [u8; >..]) {
+    let p = &players.SLOTS[slot]
+    let rank = permissions.tab_name(&p.name, server_name(p.backend))
+    var weight: [u8; 4] = [0; 4]
+    bytes.set_i32be(&mut weight, 0, rank.weight)
+    out.extend(&weight)
+    put_string(out, &rank.prefix)
+    put_string(out, &rank.suffix)
+    put_string(out, &rank.group)
+}
+
+fn rank_changed(slot: usize) -> bool {
+    if cluster.local_name().len() == 0 { return false }
+    var data: [u8; >..] = []
+    write_rank(slot, &mut data)
+    let hash = str.hash(&data)
+    if LAST_RANK[slot] == hash { return false }
+    LAST_RANK[slot] = hash
+    true
+}
+
+// A private row with no resolvable key (for example during a partition)
+// stays private. An empty key alone cannot express this distinction.
+pub const LIST_PRIVATE: u8 = 1
+pub const LIST_DETAILS: u8 = 2
+pub const LIST_ONLINE: u8 = 4
+pub const LIST_RANK: u8 = 8
+pub const LIST_FLAGS: u8 = LIST_PRIVATE | LIST_DETAILS | LIST_ONLINE | LIST_RANK
+
+pub fn write_listing(slot: usize, out: &mut [u8; >..]) {
+    let v = &LAST_LISTING[slot]
+    var flags = LIST_DETAILS | LIST_RANK
+    if players.SLOTS[slot].online { flags |= LIST_ONLINE }
+    if !v.public { flags |= LIST_PRIVATE }
+    out.push(flags)
+    if !v.public { put_string(out, &v.rule) }
+}
+
+pub fn player_locale(slot: usize, value: &[u8]) {
+    if slot >= players.limit() || value.len() > 32 || str.eq(&players.SLOTS[slot].locale, value) { return }
+    players.SLOTS[slot].locale.clear()
+    players.SLOTS[slot].locale.extend(value)
+    if players.SLOTS[slot].joined { PLAYERS_REVISION += 1 }
+}
+
+fn player_event(action: &[u8], p: &Online, previous: usize, rule: &[u8], prior: &[u8]) {
+    if USED == 0 && CONNECTED == 0 && !config.observing() { return }
+    var data: [u8; >..] = []
+    data.extend("{\"event\":")
+    quote(&mut data, action)
+    data.push(b',')
+    player_fields(&mut data, p, rule)
+    if str.eq(action, "switch") {
+        data.extend(",\"previous\":")
+        quote(&mut data, server_name(previous))
+    }
+    if str.eq(action, "visibility") {
+        data.extend(",\"previous_visible_to\":")
+        nullable(&mut data, prior)
+    }
+    data.push(b'}')
+    config.emit_event("players", &data)
+}
+
+pub fn player(action: &[u8], slot: usize, previous: usize) {
+    let p = match online_row(slot) { Some(p) => p, None => return }
+    PLAYERS_REVISION += 1
+    if players.SLOTS[slot].online && !str.eq(action, "switch") { cluster.profile_changed(slot) }
+    let before = LAST_LISTING[slot]
+    let view = if str.eq(action, "leave") { before } else { listing(&p) }
+    if str.eq(action, "leave") { LAST_RANK[slot] = 0 } else { let _ = rank_changed(slot) }
+    LAST_LISTING[slot] = view
+    player_event(action, &p, previous, &view.rule, &before.rule)
+    if str.eq(action, "switch") && !str.eq(&before.rule, &view.rule) {
+        player_event("visibility", &p, config.NONE, &view.rule, &before.rule)
+    }
+    if str.eq(action, "leave") { LAST_LISTING[slot] = PRIVATE }
+}
+
+pub fn visibility(slot: usize) {
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return }
+    let p = match online_row(slot) { Some(p) => p, None => return }
+    let before = LAST_LISTING[slot]
+    let view = listing(&p)
+    let changed = rank_changed(slot)
+    if before.public == view.public && str.eq(&view.rule, &before.rule) {
+        if changed { PLAYERS_REVISION += 1 }
+        return
+    }
+    LAST_LISTING[slot] = view
+    PLAYERS_REVISION += 1
+    player_event("visibility", &p, config.NONE, &view.rule, &before.rule)
+}

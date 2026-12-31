@@ -1,0 +1,4 @@
+use exec.event
+
+#[isr(SIGHUP)]
+fn hangup() { RELOAD.store(true); event.wake() }

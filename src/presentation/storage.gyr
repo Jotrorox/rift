@@ -1,0 +1,33 @@
+// Display state is owned by the session executor. A row is populated only
+// for a viewer that uses the feature, and returned before the next yield.
+// Grow the directory before swapping, so allocation failures never evict a
+// previously validated display.
+use mem
+
+fn reserve_row<T>(rows: &mut mem.Rows<T>, at: usize) -> bool {
+    while mem.count(rows) <= at {
+        if mem.add_row(rows).is_err() { return false }
+    }
+    true
+}
+
+fn exchange<T>(rows: &mut mem.Rows<T>, at: usize, page: &mut mem.Buffer<T>) -> bool {
+    if !reserve_row(rows, at) { return false }
+    mem.swap_row(rows, at, page)
+    true
+}
+
+fn store_bytes(rows: &mut mem.Rows<u8>, at: usize, data: &[u8]) -> bool {
+    var copy = mem.empty<u8>()
+    let saved = mem.try_extend(&mut copy, data).is_ok() && exchange(rows, at, &mut copy)
+    let _ = mem.release(copy)
+    saved
+}
+
+fn erase_row<T>(rows: &mut mem.Rows<T>, at: usize) {
+    if at < mem.count(rows) {
+        var old = mem.empty<T>()
+        mem.swap_row(rows, at, &mut old)
+        let _ = mem.release(old)
+    }
+}

@@ -8,8 +8,7 @@
 // because a plugin without that hook has no background work.
 //
 // Remember to list the hooks you implement in the registration `init`
-// returns: an empty hook list delivers every hook except `chat` and `kick`,
-// a non-empty one only the listed hooks.
+// returns. Chat, kick, HTTP and generic events need explicit registration.
 #include "rift.h"
 
 #define RIFT_WEAK __attribute__((weak))

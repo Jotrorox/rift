@@ -1,0 +1,259 @@
+// A 1.21 client can only unlock names from its current complete recipe
+// list. Keep the converted recipes and their original displays together,
+// coalesce bursts of additions, and emit the new list before the unlock.
+use link
+use str
+use wire
+
+// Record header: ID, flags, record length, raw display length, hash link.
+// Sizes are relative, so compaction never changes a record's payload.
+const TRIALS_HEADER: usize = 17
+const TRIALS_STONE: u8 = 4
+const TRIALS_PENDING: u8 = 8
+const TRIALS_REMOVED: u8 = 16
+
+fn trials_known_id(book: &[u8], start: usize, id: usize) -> bool {
+    var p = start
+    while p < book.len() {
+        if book[p + 4] & TRIALS_STONE == 0 && trials_word(book, p) == id { return true }
+        p += trials_word(book, p + 5)
+    }
+    false
+}
+
+fn trials_down_begin(book: &mut [u8; >..], id: i32, flags: u8, display: &[u8]) -> usize {
+    let pos = book.len()
+    put_bits(book, id as u32)
+    book.push(flags)
+    put_bits(book, 0)
+    put_bits(book, display.len() as u32)
+    put_bits(book, 0)
+    book.extend(display)
+    pos
+}
+
+fn trials_down_end(r: &mut Reader, book: &mut [u8], pos: usize, available: bool) {
+    if !available { book[pos + 4] |= TRIALS_REMOVED }
+    trials_set_word(book, pos + 5, book.len() - pos)
+    if book.len() > link.MAX_PACKET * 2 { r.bad = true }
+}
+
+fn trials_down_add(r: &mut Reader, book: &mut [u8; >..], tags: usize) -> bool {
+    for _i in 0..count(r, TRIALS_BOOK_COUNT) {
+        let id = vint(r)
+        if id < 0 { r.bad = true; return false }
+        let start = r.at
+        r.suppress = true
+        trials_recipe_display(r)
+        let end = r.at
+        let group = vint(r)
+        let category = vint(r)
+        if flag(r) {
+            for _j in 0..count(r) {
+                holder_set(r, Registry.Item)
+                if r.bad { return false }
+            }
+        }
+        let flags = byte(r)
+        r.suppress = false
+        if r.bad { return false }
+        let pos = trials_down_begin(book, id, (flags & 3) | TRIALS_PENDING, &r.bytes[start..end])
+        var entry = reader(&mut r.bytes[start..end], 768, 767, book)
+        entry.enchantments = r.enchantments
+        let available = trials_down_recipe(&mut entry, tags, group, category)
+        if !done(&entry) { r.bad = true; return false }
+        trials_down_end(r, book, pos, available)
+        if r.bad { return false }
+    }
+    flag(r)
+}
+
+fn trials_down_stones(r: &mut Reader, book: &mut [u8; >..], tags: usize) {
+    r.suppress = true
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            item_id(r)
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+    for i in 0..count(r, TRIALS_BOOK_COUNT) {
+        let start = r.at
+        holder_set(r, Registry.Item)
+        trials_display(r, 0)
+        if r.bad { return }
+        let pos = trials_down_begin(book, i as i32, TRIALS_STONE, &[])
+        book.extend(&[19, 0])
+        var entry = reader(&mut r.bytes[start..r.at], 768, 767, book)
+        entry.enchantments = r.enchantments
+        trials_down_ingredient(&mut entry, tags, true)
+        let available = trials_down_result(&mut entry, tags)
+        if !done(&entry) { r.bad = true; return }
+        trials_down_end(r, book, pos, available)
+        if r.bad { return }
+    }
+    r.suppress = false
+}
+
+fn trials_down_ghost(r: &mut Reader, book: &[u8], tags: usize) {
+    let window = vint(r)
+    if window < -128 || window > 127 { r.bad = true; return }
+    let display = r.at
+    r.suppress = true
+    trials_recipe_display(r)
+    r.suppress = false
+    if !done(r) { return }
+    var p = tags
+    while p < book.len() {
+        let start = p + TRIALS_HEADER
+        let end = start + trials_word(book, p + 9)
+        if book[p + 4] & TRIALS_STONE == 0 && str.eq(&r.bytes[display..r.end], &book[start..end]) {
+            r.out.extend(&[55, window as u8])
+            trials_book_name(r.out, "rift:recipe/", trials_word(book, p))
+            break
+        }
+        p += trials_word(book, p + 5)
+    }
+    r.mark = r.at
+}
+
+fn trials_down_find(book: &[u8], head: usize, id: usize) -> usize {
+    var next = head
+    while next != 0 {
+        let p = next - 1
+        if trials_word(book, p) == id && book[p + 4] & TRIALS_REMOVED == 0 { return next }
+        next = trials_word(book, p + 13)
+    }
+    0
+}
+
+fn trials_down_update(t: &mut State, r: &mut Reader, key: i32, book: &mut [u8], added: usize, replace: bool) -> usize {
+    let tags = t.slots[7] as usize
+    var heads: [u32; 2048] = [0; 2048]
+    var p = tags
+    while p < book.len() {
+        let stone = book[p + 4] & TRIALS_STONE != 0
+        if p < added && (stone && key == 126 || !stone && replace) { book[p + 4] |= TRIALS_REMOVED }
+        if !stone && book[p + 4] & TRIALS_REMOVED == 0 {
+            let id = trials_word(book, p)
+            let slot = id & 2047
+            let head = heads[slot] as usize
+            let old = trials_down_find(book, head, id)
+            if old != 0 { book[old - 1 + 4] |= TRIALS_REMOVED }
+            trials_set_word(book, p + 13, head)
+            heads[slot] = (p + 1) as u32
+        }
+        p += trials_word(book, p + 5)
+    }
+    if key == 69 {
+        let n = count(r, TRIALS_BOOK_COUNT)
+        r.out.extend(&[65, 2])
+        r.out.extend(&t.books)
+        r.mark = r.at
+        let count_pos = reserve(r, r.at)
+        var removed: usize = 0
+        for _i in 0..n {
+            let id = vint(r)
+            if r.bad || id < 0 { r.bad = true; return 0 }
+            let found = trials_down_find(book, heads[(id & 2047) as usize] as usize, id as usize)
+            if found == 0 { continue }
+            book[found - 1 + 4] |= TRIALS_REMOVED
+            trials_book_name(r.out, "rift:recipe/", id as usize)
+            removed += 1
+        }
+        r.mark = r.at
+        finish_count(r, count_pos, removed)
+    }
+    p = tags
+    var stop = tags
+    var kept: usize = 0
+    while p < book.len() {
+        let size = trials_word(book, p + 5)
+        if book[p + 4] & TRIALS_REMOVED == 0 {
+            if p != stop {
+                for i in 0..size { book[stop + i] = book[p + i] }
+            }
+            stop += size
+            kept += 1
+        }
+        p += size
+    }
+    if kept > TRIALS_BOOK_COUNT || stop > link.MAX_PACKET { r.bad = true }
+    stop
+}
+
+fn trials_down_emit(t: &mut State, r: &mut Reader, book: &mut [u8], cuts: &mut [usize; >..], flush: bool) {
+    let tags = t.slots[7] as usize
+    let replace = t.slots[8] == 1
+    var p = tags
+    var count: i32 = 0
+    var unlock: i32 = 0
+    var highlight: i32 = 0
+    while p < book.len() {
+        count += 1
+        let flags = book[p + 4]
+        if flags & TRIALS_STONE == 0 {
+            if replace || flags & TRIALS_PENDING != 0 { unlock += 1 }
+            if flags & 2 != 0 { highlight += 1 }
+        }
+        p += trials_word(book, p + 5)
+    }
+    r.out.push(119)
+    wire.put_varint(r.out, count)
+    for pass in 0..2 {
+        p = tags
+        while p < book.len() {
+            let stop = p + trials_word(book, p + 5)
+            let stone = book[p + 4] & TRIALS_STONE != 0
+            if (pass == 1) == stone {
+                let id = trials_word(book, p)
+                if stone { trials_book_name(r.out, "rift:stonecutter/", id) } else { trials_book_name(r.out, "rift:recipe/", id) }
+                let start = p + TRIALS_HEADER + trials_word(book, p + 9)
+                r.out.extend(&book[start..stop])
+            }
+            p = stop
+        }
+    }
+    if !flush { return }
+    cuts.push(r.out.len())
+    r.out.extend(&[65, if replace { 0 } else { 1 }])
+    r.out.extend(&t.books)
+    for pass in 0..2 {
+        if pass == 1 && !replace { break }
+        wire.put_varint(r.out, if pass == 0 { unlock } else { highlight })
+        p = tags
+        while p < book.len() {
+            let flags = book[p + 4]
+            let show = if pass == 0 { replace || flags & TRIALS_PENDING != 0 } else { flags & 2 != 0 }
+            if flags & TRIALS_STONE == 0 && show { trials_book_name(r.out, "rift:recipe/", trials_word(book, p)) }
+            book[p + 4] &= ~TRIALS_PENDING
+            p += trials_word(book, p + 5)
+        }
+    }
+    t.slots[8] = 0
+}
+
+fn trials_downgrade_book(t: &mut State, r: &mut Reader, key: i32, book: &mut [u8; >..], cuts: &mut [usize; >..]) {
+    let tags = t.slots[7] as usize
+    let before = book.len()
+    if tags > before { r.bad = true; return }
+    if key == 57 { trials_down_ghost(r, book, tags); return }
+    if key == TRIALS_BOOK_FLUSH {
+        trials_down_emit(t, r, book, cuts, true)
+        if store(t, book).is_err() { r.bad = true }
+        return
+    }
+    var replace = false
+    if key == 68 {
+        replace = trials_down_add(r, book, tags)
+    } else if key == 126 { trials_down_stones(r, book, tags) }
+    if r.bad { return }
+    let stop = trials_down_update(t, r, key, book, before, replace)
+    if !done(r) || store(t, &book[0..stop]).is_err() { r.bad = true; return }
+    r.mark = r.at
+    if key == 68 {
+        if replace { t.slots[8] = 1 } else if t.slots[8] == 0 { t.slots[8] = 2 }
+    }
+    if key == 126 { trials_down_emit(t, r, &mut book[0..stop], cuts, false) }
+}

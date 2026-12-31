@@ -1,0 +1,326 @@
+// A host owns fixed, private endpoints. Registration and process lifetime
+// are dynamic. Every proxy derives the same routing names without trusting
+// peer-supplied paths, addresses, startup commands or template contents.
+use config
+use crypto.sha256
+use fmt
+use lua
+use lua.HostValue
+use os.socket
+use proxyproto
+
+struct Placement {
+    owner: [u8; ..64],
+    contract: [u8; 32],
+    mobile: bool,
+}
+const ON_HOST: Placement = Placement { owner: [], contract: [0; 32], mobile: false }
+
+struct HostRange {
+    peer: [u8; ..64],
+    ip: socket.IpAddr,
+    first: usize,
+    count: usize,
+}
+const EMPTY_HOST: HostRange = HostRange { peer: [], ip: socket.IpAddr.V4([0; 4]), first: 0, count: 0 }
+
+// Keep the configured topology separate from the live assignment. A
+// committed move names one of these endpoints, never a peer-provided IP.
+struct Endpoints { home: [u8; ..64], addr: socket.SocketAddr, hosts: [HostRange; ..config.CLUSTER_MEMBERS] }
+const NO_ENDPOINTS: Endpoints = Endpoints { home: [], addr: socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }, hosts: [] }
+static var ENDPOINTS: [Endpoints; MAX] = [NO_ENDPOINTS; MAX]
+static var STAGED_ENDPOINTS: [Endpoints; MAX] = [NO_ENDPOINTS; MAX]
+
+// Keep a single list of eligible hosts per group, on its first slot.
+// Reset and commit only live entries. Copying all 255 ranges for every
+// possible game would also fault in unused pages on a small deployment.
+fn reset_endpoints() {
+    for i in 0..MAX {
+        STAGED_ENDPOINTS[i].home.clear()
+        STAGED_ENDPOINTS[i].addr = NO_ENDPOINTS.addr
+        STAGED_ENDPOINTS[i].hosts.clear()
+    }
+}
+
+fn commit_endpoints(i: usize) {
+    let staged = &STAGED_ENDPOINTS[i]
+    if staged.home.len() == 0 { return }
+    let live = &mut ENDPOINTS[i]
+    live.home = staged.home
+    live.addr = staged.addr
+    live.hosts.clear()
+    for h in &staged.hosts { live.hosts.push(h) }
+}
+
+fn range_of(m: &mut lua.VM, t: HostValue, name: &[u8]) -> Result<(usize, usize), lua.Error> {
+    let ports = lua.get_field(m, t, "port_range")?
+    if missing(ports) || count_array(m, ports, 2, "port_range")? != 2 { return Err(invalid("expected a two-element port_range", name)) }
+    let first = number(lua.table_get(m, ports, HostValue.Integer(1))?, 1, 65535, "port_range")?
+    let last = number(lua.table_get(m, ports, HostValue.Integer(2))?, first, 65535, "port_range")?
+    Ok((first, last - first + 1))
+}
+
+fn read_hosts(m: &mut lua.VM, t: HostValue, name: &[u8], hosts: &mut [HostRange; ..config.CLUSTER_MEMBERS]) -> Result<usize, lua.Error> {
+    let entries = lua.get_field(m, t, "hosts")?
+    if missing(entries) {
+        let (first, slots) = range_of(m, t, name)?
+        hosts.push(HostRange { peer: [], ip: socket.localhost(1).ip, first: first, count: slots })
+        return Ok(slots)
+    }
+    if !missing(lua.get_field(m, t, "port_range")?) { return Err(invalid("put port_range inside each host", name)) }
+    let n = count_array(m, entries, config.CLUSTER_MEMBERS, "hosts")?
+    if n == 0 { return Err(invalid("empty hosts list", name)) }
+    var total: usize = 0
+    for j in 0..n {
+        let host = lua.table_get(m, entries, HostValue.Integer(j as i64 + 1))?
+        fields(m, host, "peer address port_range")?
+        let peer = value(m, host, "peer", "")?
+        if peer.len() == 0 || peer.len() > 64 { return Err(invalid("expected a cluster peer name", name)) }
+        for k in 0..hosts.len() {
+            if config.equal(&hosts[k].peer, &peer) { return Err(invalid("duplicate group host", &peer)) }
+        }
+        let raw = value(m, host, "address", "")?
+        let ip = match proxyproto.parse_ip(&raw) {
+            Some(ip) => ip,
+            None => return Err(invalid("expected a literal group host IP", &raw)),
+        }
+        let (first, count_) = range_of(m, host, name)?
+        let addr = socket.SocketAddr { ip: ip, port: first as u16 }
+        if !local_address(addr) && !private_game(addr) { return Err(invalid("group host address must be loopback or private", &raw)) }
+        var range = HostRange { peer: [], ip: ip, first: first, count: count_ }
+        range.peer.extend(&peer)
+        hosts.push(range)
+        total += count_
+    }
+    Ok(total)
+}
+
+// A standalone controller or agent keeps its service policy at the top
+// level. A controller already in a cluster has one common service plan.
+fn service_settings(m: &mut lua.VM, root: HostValue) -> Result<(HostValue, bool), lua.Error> {
+    let cluster = lua.get_field(m, root, "cluster")?
+    if !missing(cluster) {
+        if let HostValue.Bool(false) = cluster {} else { return Ok((cluster, true)) }
+    }
+    let node = lua.get_field(m, root, "node")?
+    if !missing(node) { return Ok((node, false)) }
+    Ok((lua.get_field(m, root, "nodes")?, false))
+}
+
+fn host_settings(m: &mut lua.VM, root: HostValue, group: &[u8]) -> Result<[u8; ..64], lua.Error> {
+    let (settings, clustered) = service_settings(m, root)?
+    if missing(settings) || missing(lua.get_field(m, settings, "services")?) {
+        return Err(invalid("group hosts require cluster.services, nodes.services or node.services", group))
+    }
+    let peer = value(m, settings, if clustered { "peer" } else { "name" }, "")?
+    if peer.len() == 0 || peer.len() > 64 { return Err(invalid("expected a local peer name", group)) }
+    var out: [u8; ..64] = []
+    out.extend(&peer)
+    Ok(out)
+}
+
+// A replicated deployment has one launch definition for all members.
+// Only its local services map selects plain delegations and exports.
+fn shared_services(m: &mut lua.VM, root: HostValue) -> Result<HostValue, lua.Error> {
+    let cluster = lua.get_field(m, root, "cluster")?
+    if missing(cluster) { return Ok(HostValue.Nil) }
+    if let HostValue.Bool(false) = cluster { return Ok(HostValue.Nil) }
+    if !flag(m, cluster, "configuration", false)? { return Ok(HostValue.Nil) }
+    lua.get_field(m, cluster, "services")
+}
+
+// Round-robin allocation keeps the first slots on different hosts. A
+// shorter range drops out after its last port. The same port can be used
+// on different hosts, but never twice at the same endpoint.
+fn place_group(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, name: &[u8], hosts: &[HostRange], g: Group) -> Result<(), lua.Error> {
+    let distributed = hosts[0].peer.len() > 0
+    var local = !distributed
+    var here: [u8; ..64] = []
+    if distributed {
+        here = host_settings(m, root, name)?
+        for k in 0..hosts.len() { if config.equal(&here, &hosts[k].peer) { local = true } }
+        if !local && missing(shared_services(m, root)?) {
+            fields(m, t, "hosts nodes placement balance instances scaling version translation")?
+        }
+    }
+    var contract: [u8; >..] = []
+    if distributed {
+        fmt.push(&mut contract, "rift/hosts/2 {} {} {} {} {} {} {} {} {} {} {} {}\n", name, g.slots, g.initial,
+            g.scale, g.minimum, g.spare, g.capacity, g.percent, g.cooldown_ms, g.queue_threshold, g.fill, g.placement)
+        // Full-width groups keep the existing wire contract. Peers must
+        // agree on the ceiling before voting for any spare endpoint.
+        if g.limit < g.slots { fmt.push(&mut contract, "limit {}\n", g.limit) }
+        selector_contract(g.first, hosts.len(), &mut contract)
+    }
+    var offset: usize = 0
+    var next = g.first
+    while next < g.first + g.slots {
+        for h in 0..hosts.len() {
+            let host = &hosts[h]
+            if offset >= host.count || next == g.first + g.slots { continue }
+            let i = next
+            if config.present(i) { return Err(invalid("group overlaps an existing backend", name)) }
+            var label: [u8; ..32] = []
+            if i == g.first {
+                label.extend(name)
+                config.FIRST_NAMES[i] = registration_label(name, 1)
+            } else { label = registration_label(name, (i - g.first + 1) as u64) }
+            if config.backend_slot(&label).is_some() { return Err(invalid("duplicate group member name", &label)) }
+            let addr = socket.SocketAddr { ip: host.ip, port: (host.first + offset) as u16 }
+            for j in 0..config.NBACKENDS {
+                if !config.present(j) { continue }
+                let b = &config.BACKENDS[j]
+                for k in 0..b.more.len() + 1 {
+                    if config.same(config.endpoint(b, k), addr) { return Err(invalid("duplicate group endpoint", &label)) }
+                }
+            }
+            config.BACKENDS[i].retired = false
+            config.BACKENDS[i].name = []
+            config.BACKENDS[i].name.extend(&label)
+            config.BACKENDS[i].addr = addr
+            config.BACKENDS[i].more = []
+            config.BACKEND_HOSTS[i] = []
+            config.BACKEND_HOSTS[i].extend(&proxyproto.display(host.ip))
+            next += 1
+            if next > config.NBACKENDS { config.NBACKENDS = next }
+            if distributed {
+                NEXT[i].place.owner = host.peer
+                NEXT[i].place.mobile = true
+                STAGED_ENDPOINTS[i].home = host.peer
+                STAGED_ENDPOINTS[i].addr = addr
+                if i == g.first { for choice in hosts { STAGED_ENDPOINTS[i].hosts.push(choice) } }
+                let socket_name = socket.display_socket_addr(&addr)
+                fmt.push(&mut contract, "{} {} {}\n", &label, &host.peer, socket_name.bytes())
+            }
+            if local {
+                NEXT_EXPORT[i] = distributed && config.equal(&here, &host.peer)
+                read_spec(m, t, templates, i, g)?
+            } else {
+                // Validate the portable definition once. Ingress-only
+                // proxies retain only the group and its routing endpoint.
+                if i == g.first && !missing(shared_services(m, root)?) { check_remote_spec(m, t, templates, i, g)? }
+                NEXT[i].group = g
+                let text = socket.display_socket_addr(&addr)
+                NEXT[i].address.extend(text.bytes())
+            }
+        }
+        offset += 1
+    }
+    if distributed {
+        let digest = sha256.digest_of(&contract)
+        for i in g.first..g.first + g.slots { NEXT[i].place.contract = digest }
+    }
+    Ok(())
+}
+
+// Cluster topology comparisons must use the configured home. The active
+// route may have been reassigned by the placement log since startup.
+pub fn candidate_owner(i: usize) -> &[u8] { &STAGED_ENDPOINTS[i].home }
+pub fn candidate_launch(i: usize) -> bool { NEXT[i].name.len() != 0 }
+pub fn candidate_hosts(i: usize) -> usize { STAGED_ENDPOINTS[i].hosts.len() }
+pub fn candidate_host(i: usize, k: usize) -> &[u8] { &STAGED_ENDPOINTS[i].hosts[k].peer }
+pub fn hosts_game(i: usize, peer: &[u8]) -> bool {
+    for host in &ENDPOINTS[group_base(i)].hosts { if config.equal(&host.peer, peer) { return true } }
+    false
+}
+pub fn service_contract(i: usize) -> &[u8] { &LIVE[i].place.contract }
+pub fn distributed(i: usize) -> bool { i < MAX && LIVE[i].place.owner.len() > 0 }
+
+fn same_place(a: &Placement, b: &Placement) -> bool {
+    a.mobile == b.mobile && config.equal(&a.owner, &b.owner) && config.equal(&a.contract, &b.contract)
+}
+
+// Scaling and balancing policies may change live. The set of endpoints
+// used to validate committed assignments must stay stable on every peer.
+fn same_topology(i: usize) -> bool {
+    let active = &ENDPOINTS[i]
+    let staged = &STAGED_ENDPOINTS[i]
+    if active.hosts.len() != staged.hosts.len() || !config.equal(&active.home, &staged.home) ||
+        !config.same(active.addr, staged.addr) { return false }
+    for k in 0..active.hosts.len() {
+        let a = &active.hosts[k]
+        let b = &staged.hosts[k]
+        if a.first != b.first || a.count != b.count || !config.equal(&a.peer, &b.peer) ||
+            !config.same(socket.SocketAddr { ip: a.ip, port: 1 }, socket.SocketAddr { ip: b.ip, port: 1 }) { return false }
+    }
+    true
+}
+
+// A host stores its group pause alongside its first *owned* slot, even
+// when the routing name at g.first refers to a different machine.
+fn pause_slot(g: Group) -> usize {
+    if distributed(g.first) {
+        for j in g.first..g.first + g.slots { if owns(j) { return j } }
+    }
+    g.first
+}
+
+fn valid_pause_slot(i: usize, g: Group) -> bool {
+    // The state file contains only slots local to this owner. After a
+    // move the former first slot might be registered on another host.
+    for j in g.first..i { if SAVED[j].known { return false } }
+    true
+}
+
+// Named games retain the configured port. The first entry is the home
+// endpoint and other entries are explicit failover destinations.
+fn place_named(m: &mut lua.VM, t: HostValue, root: HostValue, templates: HostValue, i: usize) -> Result<(), lua.Error> {
+    let list = lua.get_field(m, t, "hosts")?
+    let b = &config.BACKENDS[i]
+    if missing(list) {
+        let services = shared_services(m, root)?
+        if !NEXT_EXPORT[i] && !missing(services) {
+            let owners = lua.get_field(m, services, "owners")?
+            if !missing(owners) && !missing(lua.get_field(m, owners, &b.name)?) {
+                // Leave this backend plain for the cluster's owner check.
+                return check_remote_spec(m, t, templates, i, SOLO)
+            }
+        }
+        return read_spec(m, t, templates, i, SOLO)
+    }
+    let here = host_settings(m, root, &b.name)?
+    let n = count_array(m, list, config.CLUSTER_MEMBERS, "hosts")?
+    if n < 2 || b.more.len() != 0 || !numeric_host(i) || NEXT_EXPORT[i] {
+        return Err(invalid("mobile named game needs one literal home backend and at least two hosts", &b.name))
+    }
+    var local = false
+    var contract: [u8; >..] = []
+    fmt.push(&mut contract, "rift/named/1 {} {}\n", &b.name, b.addr.port)
+    let endpoints = &mut STAGED_ENDPOINTS[i]
+    for k in 0..n {
+        let v = lua.table_get(m, list, HostValue.Integer(k as i64 + 1))?
+        fields(m, v, "peer address")?
+        let peer = value(m, v, "peer", "")?
+        let ip = match proxyproto.parse_ip(&value(m, v, "address", "")?) {
+            Some(ip) => ip,
+            None => return Err(invalid("expected a literal game host IP", &b.name)),
+        }
+        let addr = socket.SocketAddr { ip: ip, port: b.addr.port }
+        if peer.len() == 0 || peer.len() > 64 || !local_address(addr) && !private_game(addr) ||
+            k == 0 && !config.same(addr, b.addr) { return Err(invalid("invalid named game host or mismatched home address", &b.name)) }
+        for host in &endpoints.hosts {
+            if config.equal(&peer, &host.peer) || config.same(addr, socket.SocketAddr { ip: host.ip, port: b.addr.port }) {
+                return Err(invalid("duplicate named game host", &b.name))
+            }
+        }
+        var host = HostRange { peer: [], ip: ip, first: b.addr.port as usize, count: 1 }
+        host.peer.extend(&peer)
+        endpoints.hosts.push(host)
+        if config.equal(&here, &peer) { local = true }
+        fmt.push(&mut contract, "{} {}\n", &peer, socket.display_socket_addr(&addr).bytes())
+    }
+    endpoints.home = endpoints.hosts[0].peer
+    endpoints.addr = b.addr
+    NEXT[i].place = Placement { owner: endpoints.home, contract: sha256.digest_of(&contract), mobile: true }
+    NEXT_EXPORT[i] = config.equal(&here, &endpoints.home)
+    if local {
+        read_spec(m, t, templates, i, SOLO)?
+        if NEXT[i].policy.storage != Storage.Persistent { return Err(invalid("mobile named games need persistent storage", &b.name)) }
+    } else {
+        if missing(shared_services(m, root)?) { fields(m, t, "hosts")? } else {
+            check_remote_spec(m, t, templates, i, SOLO)?
+        }
+        NEXT[i].address.extend(socket.display_socket_addr(&b.addr).bytes())
+    }
+    Ok(())
+}

@@ -1,0 +1,308 @@
+// SQLite and the server adapters use the same numbered, versioned snapshots.
+// The sidecar lock is held for the lifetime of the controller, including
+// startup and shutdown. Individual statements keep SQLite's normal locks.
+use database_io.{Start, Boot, Job, Op, Component, slot, valid_payload, key, append_row, page_start, HISTORY_PAGE, CAPACITY, AUDIT_BASE}
+use fmt
+use os.clock
+use os.dir
+use os.file
+use os.path
+use os.sys
+use platform.NOFOLLOW
+use sqlite
+use str
+
+const CREATE_LOCAL: &[u8] = "CREATE TABLE rift_state(slot INTEGER PRIMARY KEY, format INTEGER NOT NULL, payload TEXT NOT NULL)"
+const COUNT_SQL: &[u8] = "SELECT COUNT(*) FROM rift_state"
+
+fn fail_local(e: sqlite.Error) -> bool {
+    match e {
+        sqlite.Error.Sqlite(d) => fmt.eprintln("rift: sqlite error {} (extended {})", d.code, d.extended),
+        _ => fmt.eprintln("rift: invalid SQLite instance database or query"),
+    }
+    false
+}
+
+fn read_integer(q: &mut sqlite.Statement) -> Result<i64, sqlite.Error> {
+    if !sqlite.step(q)? { return Err(sqlite.Error.State) }
+    let n = sqlite.integer(q, 0)?
+    if sqlite.step(q)? { return Err(sqlite.Error.State) }
+    Ok(n)
+}
+
+fn count_local(db: &mut sqlite.Database, query: &[u8], args: &[sqlite.Value] = &[]) -> Result<i64, sqlite.Error> {
+    var q = sqlite.query(db, query, args)?
+    let result = read_integer(&mut q)
+    sqlite.finalize(q)?
+    result
+}
+
+// Statement finalization must run even when a damaged page aborts step().
+fn integrity_result(q: &mut sqlite.Statement) -> Result<bool, sqlite.Error> {
+    Ok(sqlite.step(q)? && str.eq(sqlite.text(q, 0)?, "ok") && !sqlite.step(q)?)
+}
+
+fn integrity(db: &mut sqlite.Database) -> Result<(), sqlite.Error> {
+    var q = sqlite.query(db, "PRAGMA quick_check", &[])?
+    let result = integrity_result(&mut q)
+    sqlite.finalize(q)?
+    if !result? {
+        fmt.eprintln("rift: SQLite quick_check reported database corruption")
+        return Err(sqlite.Error.State)
+    }
+    Ok(())
+}
+
+// A replicated directory can be a sparse projection during catch-up.
+// Validate every stored key, even when tracking is disabled. Read one key
+// ahead so a duplicate at a page boundary cannot disappear behind a seek.
+fn validate_page(q: &mut sqlite.Statement, first: i64) -> Result<Option<i64>, sqlite.Error> {
+    var lower = first
+    var rows: usize = 0
+    while sqlite.step(q)? {
+        let row = sqlite.integer(q, 0)?
+        if row < lower || row > (CAPACITY + 3) as i64 || sqlite.integer(q, 1)? != 2 { return Ok(None) }
+        let data = sqlite.text(q, 2)?
+        if data.len() > 344 || !valid_payload(data) { return Ok(None) }
+        if rows == HISTORY_PAGE { return Ok(Some(row)) }
+        lower = row + 1
+        rows += 1
+    }
+    Ok(Some(0))
+}
+
+fn validate_history(db: &mut sqlite.Database) -> Result<bool, sqlite.Error> {
+    var first = slot(Component.History)
+    while first > 0 {
+        let args = [sqlite.Value.Integer(first), sqlite.Value.Integer(AUDIT_BASE), sqlite.Value.Integer((HISTORY_PAGE + 1) as i64)]
+        var q = sqlite.query(db, "SELECT slot,format,payload FROM rift_state WHERE slot>=? AND slot<? ORDER BY slot LIMIT ?", &args)?
+        let result = validate_page(&mut q, first)
+        sqlite.finalize(q)?
+        first = match result? { Some(v) => v, None => return Ok(false) }
+        // Only a completed page earns more time from the controller.
+        if first > 0 { boot_status(3) }
+    }
+    Ok(true)
+}
+
+fn setup_local(db: &mut sqlite.Database, check: bool, strict: bool) -> Result<bool, sqlite.Error> {
+    // A concurrent read (including 'rift check') can briefly overlap the
+    // commit's exclusive lock. Keep waits below the peer lease interval.
+    // The sidecar lock still rejects a competing controller immediately.
+    sqlite.busy_timeout(db, 250)?
+    if strict { integrity(db)? }
+    // The paged SQLite planner conservatively treats a quoted table name
+    // in the catalog query as a reference to the entire table. Bind the
+    // name so startup only materializes the catalog, even on large stores.
+    let args = [sqlite.Value.Text("rift_state")]
+    let n = count_local(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", &args)?
+    if n == 0 {
+        if check { return Ok(false) }
+        sqlite.execute(db, CREATE_LOCAL)?
+    }
+    // Keep constant-size component checks separate from the directory.
+    let high = "SELECT COUNT(*) FROM rift_state WHERE slot>=? AND (slot>2147483647 OR format IS NOT 3 OR payload IS NULL OR length(payload)=0)"
+    if count_local(db, high, &[sqlite.Value.Integer(AUDIT_BASE)])? != 0 ||
+        count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot IS NULL")? != 0 ||
+        count_local(db, "SELECT COUNT(*) FROM rift_state WHERE slot < 4 AND (slot=0 OR slot < -2147483647 OR (slot < 0 AND format IS NOT 4) OR (slot > 0 AND format IS NOT 1) OR payload IS NULL OR length(payload) = 0)")? != 0 ||
+        !validate_history(db)? {
+        fmt.eprintln("rift: unsupported SQLite schema version or malformed row")
+        return Err(sqlite.Error.State)
+    }
+    Ok(true)
+}
+
+fn read_text(q: &mut sqlite.Statement, out: &mut [u8; >..]) -> Result<(), sqlite.Error> {
+    if sqlite.step(q)? {
+        let data = sqlite.text(q, 0)?
+        if !valid_payload(data) { return Err(sqlite.Error.InvalidInput) }
+        out.extend(data)
+        if sqlite.step(q)? { return Err(sqlite.Error.State) }
+    }
+    Ok(())
+}
+
+fn records(q: &mut sqlite.Statement, out: &mut [u8; >..], first: usize) -> Result<(), sqlite.Error> {
+    var count = first
+    while sqlite.step(q)? {
+        let row = sqlite.integer(q, 1)?
+        if !append_row(out, sqlite.text(q, 0)?, row, count) { return Err(sqlite.Error.State) }
+        count += 1
+    }
+    Ok(())
+}
+
+fn read_local(db: &mut sqlite.Database, item: Component, out: &mut [u8; >..<]) -> Result<(), sqlite.Error> {
+    if item == Component.NextExtension {
+        let row = match key(item, out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
+        out.clear()
+        let next = count_local(db, "SELECT COALESCE(-MAX(slot),0) FROM rift_state WHERE slot<=? AND format=4", &[sqlite.Value.Integer(row)])?
+        str.push_i64(out, next)
+        return Ok(())
+    }
+    if item == Component.Audit || item == Component.Extension {
+        let row = match key(item, out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
+        out.clear()
+        let args = [sqlite.Value.Integer(row), sqlite.Value.Integer(if item == Component.Audit { 3 } else { 4 })]
+        var q = sqlite.query(db, "SELECT payload FROM rift_state WHERE slot=? AND format=?", &args)?
+        let result = read_text(&mut q, out)
+        sqlite.finalize(q)?
+        return result
+    }
+    if item == Component.History {
+        let first = match page_start(out) { Some(i) => i, None => return Err(sqlite.Error.InvalidInput) }
+        out.clear()
+        let args = [sqlite.Value.Integer(slot(item) + first as i64), sqlite.Value.Integer(HISTORY_PAGE as i64)]
+        var q = sqlite.query(db, "SELECT payload,slot FROM rift_state WHERE slot>=? AND format=2 ORDER BY slot LIMIT ?", &args)?
+        let result = records(&mut q, out, first)
+        sqlite.finalize(q)?
+        return result
+    }
+    let args = [sqlite.Value.Integer(slot(item))]
+    var q = sqlite.query(db, "SELECT payload FROM rift_state WHERE slot=? AND format=1", &args)?
+    let result = read_text(&mut q, out)
+    sqlite.finalize(q)?
+    result
+}
+
+fn write_local(db: &mut sqlite.Database, item: Component, data: &[u8]) -> Result<(), sqlite.Error> {
+    let row = match key(item, data) { Some(k) => k, None => return Err(sqlite.Error.InvalidInput) }
+    let version: i64 = if item == Component.History { 2 } else if item == Component.Audit { 3 } else if item == Component.Extension { 4 } else { 1 }
+    let args = [sqlite.Value.Integer(row), sqlite.Value.Integer(version), sqlite.Value.Text(data)]
+    sqlite.execute(db, "INSERT OR REPLACE INTO rift_state(slot,format,payload) VALUES(?,?,?)", &args)
+}
+
+fn local_job(db: &mut sqlite.Database, exists: bool, job: Job, data: &mut [u8; >..<]) -> Result<(), sqlite.Error> {
+    match job.op {
+        Op.Import => import_local(db, data),
+        Op.Mirror => mirror_local(db, data),
+        Op.Put => write_local(db, job.slot, data),
+        Op.Get => if exists { read_local(db, job.slot, data) } else { data.clear(); Ok(()) },
+        Op.Count => {
+            str.push_u64(data, count_local(db, COUNT_SQL)? as u64)
+            Ok(())
+        }
+        Op.Begin => sqlite.begin(db, sqlite.Transaction.Immediate),
+        Op.Commit => sqlite.commit(db),
+        Op.Rollback => sqlite.rollback(db),
+        Op.Clear => sqlite.execute(db, "DELETE FROM rift_state"),
+        _ => Ok(()),
+    }
+}
+
+fn local_loop(db: &mut sqlite.Database, exists: bool, readonly: bool) {
+    boot(Boot.Ready)
+    loop {
+        var data: [u8; >..<] = []
+        let job = next_job(readonly)
+        if job.op == Op.Stop { break }
+        receive(job.size, &mut data)
+        let ok = match local_job(db, exists, job, &mut data) {
+            Ok(_) => true,
+            Err(e) => fail_local(e),
+        }
+        reply(job, ok, &data)
+    }
+}
+
+fn missing(name: &[u8]) -> bool {
+    match file.lstat(name) {
+        Ok(_) => false,
+        Err(e) => e.code == sys.ENOENT,
+    }
+}
+
+fn regular_or_missing(name: &[u8]) -> bool {
+    match file.lstat(name) {
+        Ok(meta) => meta.kind == file.Kind.File,
+        Err(e) => e.code == sys.ENOENT,
+    }
+}
+
+// SQLite automatically opens these names. Check them before asking the
+// engine to read a journal or acquire a lock, even on a validation pass.
+fn safe_files(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 1024 || str.eq(name, ":memory:") { return false }
+    let suffixes: [&[u8]; 6] = ["", ".lock", "-journal", "-wal", "-shm", "-gyr-lock"]
+    for suffix in suffixes {
+        var label: [u8; ..1036] = []
+        label.extend(name)
+        label.extend(suffix)
+        if !regular_or_missing(&label) { return false }
+    }
+    true
+}
+
+fn local_lock(name: &[u8]) -> Result<file.File, Boot> {
+    if !safe_files(name) { return Err(Boot.Failed) }
+    let parent = path.dirname(name)
+    if parent.len() > 0 && dir.create_all(parent).is_err() { return Err(Boot.Failed) }
+    var side: [u8; ..1029] = []
+    side.extend(name)
+    side.extend(".lock")
+    let f = match file.open_with(&side, sys.O_RDWR | sys.O_CREAT | sys.O_NONBLOCK | NOFOLLOW, 0x180) {
+        Ok(f) => f,
+        Err(_) => return Err(Boot.Failed),
+    }
+    let regular = match file.fstat(&f) { Ok(m) => m.kind == file.Kind.File, Err(_) => false }
+    if !regular { let _ = file.close(f); return Err(Boot.Failed) }
+    let status = match file.try_lock(&f) {
+        Ok(true) => return Ok(f),
+        Ok(false) => Boot.Busy,
+        Err(_) => Boot.Failed,
+    }
+    let _ = file.close(f)
+    Err(status)
+}
+
+fn open_local(name: &[u8], check: bool) -> Result<sqlite.Database, sqlite.Error> {
+    if !safe_files(name) { return Err(sqlite.Error.InvalidInput) }
+    if missing(name) {
+        if check { return sqlite.memory() }
+        // Explicit owner-only mode even under a permissive process umask.
+        let f = match file.open_with(name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | NOFOLLOW, 0x180) {
+            Ok(f) => f,
+            Err(_) => return Err(sqlite.Error.InvalidInput),
+        }
+        if file.close(f).is_err() { return Err(sqlite.Error.InvalidInput) }
+    }
+    let mode = if check { sqlite.Mode.ReadOnly } else { sqlite.Mode.ReadWrite }
+    sqlite.open(name, mode, uri = false)
+}
+
+fn start_local(name: &[u8], check: bool, strict: bool = false) {
+    var db = match open_local(name, check) {
+        Ok(d) => d,
+        Err(e) => { let _ = fail_local(e); boot(Boot.Failed); return }
+    }
+    match setup_local(&mut db, check, strict) {
+        Ok(exists) => local_loop(&mut db, exists, check),
+        Err(e) => { let _ = fail_local(e); boot(Boot.Failed) }
+    }
+    let _ = sqlite.close(db)
+}
+
+fn run_local(start: &Start) {
+    let name = &start.settings.path
+    if start.check { start_local(name, true, start.strict); return }
+    if start.source && missing(name) { fmt.eprintln("rift: missing SQLite source file"); boot(Boot.Failed); return }
+    loop {
+        match local_lock(name) {
+            Ok(lock) => {
+                start_local(name, start.source)
+                let _ = file.close(lock)
+                return
+            }
+            Err(Boot.Busy) => {
+                boot(Boot.Busy)
+                if !start.settings.standby { return }
+                clock.sleep(1.s())
+            }
+            Err(_) => {
+                fmt.eprintln("rift: cannot exclusively lock SQLite instance database")
+                boot(Boot.Failed)
+                return
+            }
+        }
+    }
+}

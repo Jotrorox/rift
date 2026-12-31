@@ -30,9 +30,9 @@ pub fn wire_default(default: &PermissionDefault) -> wire::PermissionDefault {
 }
 
 /// Longest description the proxy accepts, in bytes.
-pub const MAX_DESCRIPTION: usize = 1024;
+pub const MAX_DESCRIPTION: usize = 256;
 /// Longest plugin label the proxy accepts, in bytes.
-const MAX_LABEL: usize = 96;
+const MAX_LABEL: usize = 64;
 
 /// A Pumpkin permission as a registration, or `None` when the node is not
 /// valid in Rift's syntax. `plugin` is the node's namespace (`minecraft` in
@@ -159,11 +159,13 @@ impl Registrations {
         Some(self.known.values().cloned().collect())
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.known.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.known.is_empty()
     }
 }

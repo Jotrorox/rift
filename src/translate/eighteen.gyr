@@ -1,0 +1,144 @@
+// 1.18.2 began prefixing dimension infiniburn tags with '#', widened
+// effect IDs to VarInts, and synchronized tags of more registries.
+use link.Fault
+use str
+use wire
+
+fn infiniburn(r: &mut Reader, value: &[u8], pos: usize, mark: &mut usize, out: &mut [u8; >..]) {
+    let prefixed = value.len() > 0 && value[0] == b'#'
+    if prefixed == (r.target == 758) { return }
+    out.extend(&r.bytes[mark..pos])
+    if prefixed { put_nbt_string(out, &value[1..value.len()]) } else {
+        let n = value.len() + 1
+        if n > 65535 {
+            r.bad = true
+            return
+        }
+        out.push((n >> 8) as u8)
+        out.push(n as u8)
+        out.push(b'#')
+        out.extend(value)
+    }
+    mark = r.at
+}
+
+fn dimension(r: &mut Reader, join: bool, out: &mut [u8; >..]) {
+    var mark: usize = 0
+    if join {
+        skip(r, 4)
+        let _ = flag(r)
+        skip(r, 2)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            if r.bad { return }
+        }
+        if r.at >= r.end || r.bytes[r.at] != 10 {
+            r.bad = true
+            return
+        }
+        walk_nbt(r, true, true, &mut mark, out)
+    }
+    if r.at >= r.end || r.bytes[r.at] != 10 {
+        r.bad = true
+        return
+    }
+    walk_nbt(r, true, true, &mut mark, out)
+    let _ = string(r) // world
+    skip(r, 8)        // seed
+    if join {
+        for _i in 0..3 { let _ = vint(r) } // max players, view and simulation distances
+        for _i in 0..4 { let _ = flag(r) }
+    } else {
+        skip(r, 2)
+        for _i in 0..3 { let _ = flag(r) }
+    }
+    out.extend(&r.bytes[mark..r.at])
+}
+
+fn effect(r: &mut Reader, update: bool, out: &mut [u8; >..]) {
+    wire.put_varint(out, vint(r))
+    let effect = if r.source == 757 { byte(r) as i32 } else { vint(r) }
+    if effect < 0 || effect > 255 {
+        r.bad = true
+        return
+    }
+    if r.target == 757 { out.push(effect as u8) } else { wire.put_varint(out, effect) }
+    if update {
+        out.push(byte(r))
+        wire.put_varint(out, vint(r))
+        out.push(byte(r) & 7)
+    }
+}
+
+fn fall_blocks(out: &mut [u8; >..]) {
+    let ids: [i32; 11] = [169, 257, 680, 713, 714, 715, 716, 859, 860, 696, 100]
+    wire.put_string(out, "minecraft:fall_damage_resetting")
+    wire.put_varint(out, ids.len() as i32)
+    for i in 0..ids.len() { wire.put_varint(out, ids[i]) }
+}
+
+fn eighteen_tags(r: &mut Reader, out: &mut [u8; >..]) {
+    var kept: [u8; >..] = []
+    var registries: i32 = 0
+    var biomes = false
+    var blocks = false
+    for _i in 0..count(r) {
+        let start = r.at
+        let name = string(r)
+        let b = str.eq(name, "minecraft:block")
+        let biome = str.eq(name, "minecraft:worldgen/biome")
+        blocks = blocks || b
+        biomes = biomes || biome
+        let header = r.at
+        let n = count(r)
+        let entries = r.at
+        var has_fall = false
+        for _j in 0..n {
+            let tag = string(r)
+            if b && str.eq(tag, "minecraft:fall_damage_resetting") { has_fall = true }
+            for _k in 0..count(r) {
+                let _ = vint(r)
+                if r.bad { return }
+            }
+            if r.bad { return }
+        }
+        if r.bad { return }
+        if r.target == 757 && (biome || str.eq(name, "minecraft:worldgen/density_function_type") || str.eq(name, "minecraft:worldgen/structure_placement")) {
+            continue
+        }
+        if r.target == 758 && b && !has_fall {
+            kept.extend(&r.bytes[start..header])
+            wire.put_varint(&mut kept, n as i32 + 1)
+            kept.extend(&r.bytes[entries..r.at])
+            fall_blocks(&mut kept)
+        } else { kept.extend(&r.bytes[start..r.at]) }
+        registries += 1
+    }
+    if r.target == 758 && !blocks {
+        wire.put_string(&mut kept, "minecraft:block")
+        kept.push(1)
+        fall_blocks(&mut kept)
+        registries += 1
+    }
+    if r.target == 758 && !biomes {
+        vanilla_biomes(&mut kept)
+        registries += 1
+    }
+    wire.put_varint(out, registries)
+    out.extend(&kept)
+}
+
+fn eighteen(source: i32, to: i32, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if id != 38 && id != 61 && id != 59 && id != 101 && id != 103 {
+        out.extend(packet)
+        return Ok(())
+    }
+    var r = reader(body, source, to, out)
+    wire.put_varint(out, id)
+    match id {
+        38 | 61 => dimension(&mut r, id == 38, out),
+        59 | 101 => effect(&mut r, id == 101, out),
+        _ => eighteen_tags(&mut r, out),
+    }
+    if done(&r) { Ok(()) } else { Err(Fault.Invalid) }
+}

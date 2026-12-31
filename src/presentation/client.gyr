@@ -1,0 +1,165 @@
+// Adapt explicit vanilla components only at positions where a component
+// is expected. An opaque payload belonging to a click action, item, score
+// or profile may use the same field names without being styled text.
+use encoding.json
+use str
+
+fn property(out: &mut [u8; >..], start: usize, name: &[u8]) {
+    if out.len() != start { out.push(b',') }
+    quote(out, name)
+    out.push(b':')
+}
+
+fn click_event(out: &mut [u8; >..], start: usize, v: json.Value, protocol: i32) {
+    // When both spellings are present prefer the client's own variant.
+    let typed = protocol >= 770
+    let modern = v.has("click_event") && (typed || !v.has("clickEvent"))
+    let click = v.get(if modern { "click_event" } else { "clickEvent" })
+    let action = click.get("action")
+    if !action.is_string() || protocol < 573 && action.eq("copy_to_clipboard") { return }
+    if typed == modern {
+        if protocol < 771 && (action.eq("custom") || action.eq("show_dialog")) { return }
+        property(out, start, if typed { "click_event" } else { "clickEvent" })
+        out.extend(click.raw())
+        return
+    }
+    let field: &[u8] = if action.eq("open_url") { "url" } else if action.eq("run_command") || action.eq("suggest_command") { "command" } else if action.eq("copy_to_clipboard") { "value" } else if action.eq("change_page") { "page" } else { return }
+    let value = click.get(if modern { field } else { "value" })
+    let numeric = action.eq("change_page")
+    var page: i32 = 0
+    if numeric {
+        page = if let Some(n) = value.as_i32() { n } else if let Some(s) = value.as_str() {
+            match str.parse_i32(s) { Some(n) => n, None => return }
+        } else { return }
+    } else if !value.is_string() { return }
+    property(out, start, if typed { "click_event" } else { "clickEvent" })
+    out.extend("{\"action\":")
+    out.extend(action.raw())
+    out.push(b',')
+    quote(out, if typed { field } else { "value" })
+    out.push(b':')
+    if numeric {
+        if !typed { out.push(b'"') }
+        str.push_i32(out, page)
+        if !typed { out.push(b'"') }
+    } else { out.extend(value.raw()) }
+    out.push(b'}')
+}
+
+fn hover_item(out: &mut [u8; >..], start: usize, hover: json.Value, item: json.Value, modern: bool, protocol: i32) {
+    if protocol < 735 {
+        // Old item hovers require an explicit SNBT string.
+        if !modern && hover.get("value").is_string() {
+            property(out, start, "hoverEvent")
+            out.extend(hover.raw())
+        }
+        return
+    }
+    if !item.is_object() && !item.is_string() { return }
+    let typed = protocol >= 770
+    property(out, start, if typed { "hover_event" } else { "hoverEvent" })
+    out.extend("{\"action\":\"show_item\"")
+    if !typed { out.extend(",\"contents\":{") }
+    let begin = if typed { start } else { out.len() }
+    if item.is_string() {
+        property(out, begin, "id")
+        out.extend(item.raw())
+    } else {
+        var fields = item.iter()
+        while let Some(field) = fields.next() {
+            if field.key().eq("action") { continue }
+            if out.len() != begin { out.push(b',') }
+            out.extend(field.key().raw())
+            out.push(b':')
+            out.extend(field.raw())
+        }
+    }
+    if !typed { out.push(b'}') }
+    out.push(b'}')
+}
+
+// The renderer keeps references into the same JSON tape throughout. It
+// never reparses a child while an ancestor still points into that tape.
+#[recursive(max_depth = 40)]
+fn vanilla(out: &mut [u8; >..], v: json.Value, protocol: i32, depth: usize) -> bool {
+    if depth >= 32 { return false }
+    if v.is_array() {
+        out.push(b'[')
+        let start = out.len()
+        var children = v.iter()
+        while let Some(child) = children.next() {
+            if out.len() != start { out.push(b',') }
+            if !vanilla(out, child, protocol, depth + 1) { return false }
+        }
+        out.push(b']')
+        return true
+    }
+    if !v.is_object() { out.extend(v.raw()); return true }
+    out.push(b'{')
+    let start = out.len()
+    let object = protocol < 773 && v.has("object")
+    let binding = protocol < 335 && v.get("keybind").is_string()
+    if object { out.extend("\"text\":\"\"") } else if binding { out.extend("\"text\":"); out.extend(v.get("keybind").raw()) }
+    var fields = v.iter()
+    while let Some(field) = fields.next() {
+        let k = field.key()
+        if k.eq("click_event") || k.eq("hover_event") || k.eq("clickEvent") || k.eq("hoverEvent") { continue }
+        if protocol < 735 && k.eq("font") || protocol < 769 && k.eq("shadow_color") { continue }
+        if object && (k.eq("object") || k.eq("atlas") || k.eq("sprite") || k.eq("player") || k.eq("hat")) { continue }
+        if (object || binding) && (k.eq("keybind") || k.eq("type") || k.eq("text")) { continue }
+        if out.len() != start { out.push(b',') }
+        out.extend(k.raw())
+        out.push(b':')
+        if k.eq("extra") || k.eq("with") || k.eq("separator") {
+            if !vanilla(out, field, protocol, depth + 1) { return false }
+            continue
+        }
+        if protocol < 735 && k.eq("color") {
+            if let Some(name) = field.text(&mut ESCAPES) {
+                if name.len() == 7 && name[0] == b'#' {
+                    if let Some(rgb) = color(name) { quote(out, COLORS[nearest(rgb)]); continue }
+                }
+            }
+        }
+        out.extend(field.raw())
+    }
+    if v.has("click_event") || v.has("clickEvent") { click_event(out, start, v, protocol) }
+    if v.has("hover_event") || v.has("hoverEvent") {
+        let typed = protocol >= 770
+        let modern = v.has("hover_event") && (typed || !v.has("hoverEvent"))
+        let hover = v.get(if modern { "hover_event" } else { "hoverEvent" })
+        let action = hover.get("action")
+        let content = if modern && !action.eq("show_text") { hover } else if hover.has("contents") { hover.get("contents") } else { hover.get("value") }
+        if action.eq("show_text") && content.exists() {
+            property(out, start, if typed { "hover_event" } else { "hoverEvent" })
+            out.extend("{\"action\":\"show_text\",")
+            out.extend(if typed || protocol < 735 { "\"value\":" } else { "\"contents\":" })
+            if !vanilla(out, content, protocol, depth + 1) { return false }
+            out.push(b'}')
+        } else if action.eq("show_item") {
+            hover_item(out, start, hover, content, modern, protocol)
+        } else if action.eq("show_entity") && protocol >= 735 && content.is_object() {
+            let kind = content.get(if modern { "id" } else { "type" })
+            let uuid = content.get(if modern { "uuid" } else { "id" })
+            if kind.exists() && uuid.exists() {
+                property(out, start, if typed { "hover_event" } else { "hoverEvent" })
+                out.extend("{\"action\":\"show_entity\",")
+                out.extend(if typed { "\"id\":" } else { "\"contents\":{\"type\":" })
+                out.extend(kind.raw())
+                out.extend(if typed { ",\"uuid\":" } else { ",\"id\":" })
+                out.extend(uuid.raw())
+                if content.has("name") {
+                    out.extend(",\"name\":")
+                    if !vanilla(out, content.get("name"), protocol, depth + 1) { return false }
+                }
+                if !typed { out.push(b'}') }
+                out.push(b'}')
+            }
+        } else if !modern && protocol < 735 && action.eq("show_entity") && content.is_string() {
+            property(out, start, "hoverEvent")
+            out.extend(hover.raw())
+        }
+    }
+    out.push(b'}')
+    true
+}

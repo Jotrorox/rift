@@ -1,0 +1,3 @@
+// The isolated session-test build substitutes this file in a temporary
+// source tree. No environment variable can turn on the fixture in a release.
+const TEST_SESSION_SERVER: bool = false

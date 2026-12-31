@@ -1,0 +1,126 @@
+// The text fields carried by the wire protocol never run through script
+// shortcuts or message templates. Components are walked with a bounded
+// stack so arbitrary nesting cannot overflow the session stack.
+use encoding.json
+use str
+use wire
+
+static FLATTEN_FORMATS: [&flash [u8]; 21] = [
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+    "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple",
+    "yellow", "white", "obfuscated", "bold", "strikethrough", "underlined", "italic",
+]
+const FLATTEN_CODES: [u8] = "0123456789abcdefklmnor"
+static var FLATTEN_JSON: [json.Node; 4096] = [json.NODE; 4096]
+static var FLATTEN_ESCAPES: [u8; 65535] = [0; 65535]
+
+fn flatten_legacy_run(out: &mut [u8; >..], s: &[u8], style: usize) {
+    out.extend("{\"text\":\"")
+    wire.put_escaped(out, s)
+    out.push(b'"')
+    let color = style & 31
+    if color < 16 {
+        out.extend(",\"color\":\"")
+        out.extend(FLATTEN_FORMATS[color])
+        out.push(b'"')
+    }
+    for i in 16..21 {
+        if style & (1 << (i - 11)) != 0 {
+            out.extend(",\"")
+            out.extend(FLATTEN_FORMATS[i])
+            out.extend("\":true")
+        }
+    }
+    out.push(b'}')
+}
+
+fn flatten_as_json(out: &mut [u8; >..], text: &[u8]) {
+    var style: usize = 21
+    var i: usize = 0
+    var start: usize = 0
+    while i + 2 < text.len() {
+        if text[i] == 194 && text[i + 1] == 167 {
+            if let Some(code) = str.find(&FLATTEN_CODES, text[i + 2] | 32) {
+                if start == 0 { out.extend("[{\"text\":\"\"}") }
+                if i > start {
+                    out.push(b',')
+                    flatten_legacy_run(out, &text[start..i], style)
+                }
+                if code < 16 || code == 21 { style = code } else { style |= 1 << (code - 11) }
+                i += 3
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if start > 0 { out.push(b',') }
+    flatten_legacy_run(out, &text[start..text.len()], style)
+    if start > 0 { out.push(b']') }
+}
+
+struct FlattenTextStack { parts: json.Iter, parent: usize }
+
+fn flatten_display_style(value: json.Value, parent: usize) -> usize {
+    if !value.is_object() { return parent }
+    var style = parent
+    if let Some(name) = value.get("color").as_str() {
+        if flatten_equal(name, "reset") { style = 21 }
+        for i in 0..16 {
+            if flatten_equal(name, FLATTEN_FORMATS[i]) { style = style & ~31 | i; break }
+        }
+    }
+    for i in 16..21 {
+        if let Some(on) = value.get(FLATTEN_FORMATS[i]).as_bool() {
+            let bit: usize = 1 << (i - 11)
+            if on { style |= bit } else { style &= ~bit }
+        }
+    }
+    style
+}
+
+fn flatten_emit_style(out: &mut [u8; >..], style: usize, last: usize) {
+    if style == last { return }
+    let reset = style & 31 != last & 31 || last & ~style != 0
+    if reset {
+        out.extend(&[194, 167, FLATTEN_CODES[style & 31]])
+    }
+    let added = if reset { style } else { style & ~last }
+    for i in 16..21 {
+        if added & (1 << (i - 11)) != 0 { out.extend(&[194, 167, FLATTEN_CODES[i]]) }
+    }
+}
+
+fn flatten_as_plain(out: &mut [u8; >..], text: &[u8]) {
+    var item = match json.parse(text, &mut FLATTEN_JSON) { Ok(c) => c, Err(_) => { out.extend(text); return } }
+    var frames: [FlattenTextStack; ..65] = []
+    var parent: usize = 21
+    var last: usize = 21
+    while true {
+        let style = flatten_display_style(item, parent)
+        let literal = if item.is_object() {
+            if item.has("text") { item.get("text") } else if item.has("fallback") { item.get("fallback") } else if item.has("translate") { item.get("translate") } else if item.has("keybind") { item.get("keybind") } else { item.get("selector") }
+        } else { item }
+        if let Some(s) = literal.text(&mut FLATTEN_ESCAPES) {
+            if s.len() > 0 {
+                flatten_emit_style(out, style, last)
+                out.extend(s)
+                last = style
+            }
+        }
+        let nested = if item.is_array() { item } else { item.get("extra") }
+        if nested.is_array() && frames.len() < 65 {
+            frames.push(FlattenTextStack { parts: nested.iter(), parent: style })
+        }
+        while frames.len() > 0 {
+            let i = frames.len() - 1
+            if let Some(next) = frames[i].parts.next() {
+                parent = frames[i].parent
+                item = next
+                break
+            }
+            let _ = frames.pop()
+        }
+        if frames.len() == 0 { return }
+    }
+}

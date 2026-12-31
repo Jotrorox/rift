@@ -1,0 +1,122 @@
+// A 1.16 server checks each click against the old stack in the clicked
+// slot. A 1.17 client only reports the new stacks. Retain the inventory
+// and one open menu in backend terms, including the client's own changes.
+use link.Fault
+use wire
+
+struct CavesSlot { start: usize, stop: usize }
+const CAVES_EMPTY: CavesSlot = CavesSlot { start: 0, stop: 0 }
+
+fn caves_player_slot(n: usize) -> usize {
+    if n < 9 { return n + 36 }
+    if n < 36 { return n }
+    if n < 40 { return 44 - n }
+    if n == 40 { return 45 }
+    256
+}
+
+fn caves_save_menu(t: &mut State, table: &[CavesSlot; 512], stacks: &[u8]) -> Result<(), Fault> {
+    discard(t)
+    for i in 0..512 {
+        let span = table[i]
+        if span.start == span.stop || stacks[span.start] == 0 { continue }
+        let n = span.stop - span.start
+        let header = [(i >> 8) as u8, i as u8,
+            (n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+        extend_store(t, &header)?
+        extend_store(t, &stacks[span.start..span.stop])?
+    }
+    Ok(())
+}
+
+fn caves_menu(t: &mut State, r: &mut Reader, down: bool, kind: i32, dest: i32, stacks: &mut [u8; >..<]) -> Result<(), Fault> {
+    restore(t, stacks)
+    var table: [CavesSlot; 512] = [CAVES_EMPTY; 512]
+    var snapshot = reader(stacks, r.source, r.target, r.out)
+    while snapshot.at < snapshot.end {
+        let index = int16(&mut snapshot) as usize
+        let n = int32(&mut snapshot) as usize
+        let p = snapshot.at
+        skip(&mut snapshot, n)
+        if snapshot.bad || index >= 512 { return Err(Fault.Invalid) }
+        table[index] = CavesSlot { start: p, stop: snapshot.at }
+    }
+
+    wire.put_varint(r.out, dest)
+    var window = byte(r) as i32
+    if kind == 19 || kind == 9 {
+        if window != 0 && window == t.window {
+            for i in 256..512 { table[i] = CAVES_EMPTY }
+            t.window = 0
+        }
+        caves_finish(r)?
+    } else if down {
+        let raw = int16(r) as usize
+        let n = if kind == 20 { raw } else { 1 }
+        var index = if kind == 20 { 0 } else { raw }
+        if n > 32767 || n > r.end - r.at { return Err(Fault.Invalid) }
+        if kind == 22 && window == 254 {
+            window = 0
+            index = caves_player_slot(raw)
+        } else if kind == 22 && window >= 128 { index = 256 }
+        let base: usize = if window == 0 { 0 } else { 256 }
+        if kind == 20 || index < 256 {
+            if kind == 20 || window != 0 && window != t.window {
+                for i in base..base + 256 { table[i] = CAVES_EMPTY }
+            }
+            if window == 0 { t.slots[4] = 1 } else { t.window = window }
+        }
+        for i in 0..n {
+            if index + i < 256 {
+                // Save the backend bytes before the in-place ID rewrite.
+                let before = r.at
+                r.suppress = true
+                slot(r)
+                if r.bad { return Err(Fault.Invalid) }
+                r.suppress = false
+                let p = stacks.len()
+                stacks.extend(&r.bytes[before..r.at])
+                table[base + index + i] = CavesSlot { start: p, stop: stacks.len() }
+                r.at = before
+            }
+            slot(r)
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        caves_finish(r)?
+    } else {
+        let index = int16(r) as usize
+        let button = byte(r)
+        let mode = vint(r)
+        if r.bad { return Err(Fault.Invalid) }
+        let tracked = if window == 0 { t.slots[4] != 0 } else { window == t.window }
+        let base: usize = if window == 0 { 0 } else { 256 }
+        t.serial = if t.serial == 32767 { 1 } else { t.serial + 1 }
+        r.out.extend(&r.bytes[0..4])
+        r.out.push((t.serial >> 8) as u8)
+        r.out.push(t.serial as u8)
+        wire.put_varint(r.out, mode)
+        var picked = CAVES_EMPTY
+        if tracked && index < 256 && button <= 1 && (mode == 0 || mode == 1) {
+            picked = table[base + index]
+        }
+        if picked.start == picked.stop { r.out.push(0) } else { r.out.extend(&stacks[picked.start..picked.stop]) }
+        for _i in 0..count(r, 128) {
+            let changed = int16(r) as usize
+            if r.bad { return Err(Fault.Invalid) }
+            let p = stacks.len()
+            var change = reader(&mut r.bytes[r.at..r.end], r.source, r.target, stacks)
+            slot(&mut change)
+            flush_to(&mut change, change.at)
+            if change.bad { return Err(Fault.Invalid) }
+            r.at += change.at
+            if tracked && changed < 256 {
+                table[base + changed] = CavesSlot { start: p, stop: stacks.len() }
+            }
+        }
+        // The carried stack is already known to the backend.
+        r.suppress = true
+        slot(r)
+        if !done(r) { return Err(Fault.Invalid) }
+    }
+    caves_save_menu(t, &table, stacks)
+}

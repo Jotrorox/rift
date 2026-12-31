@@ -15,8 +15,7 @@ import org.bukkit.entity.Player;
  * Players are Bukkit {@link Player}s. Their contexts are {@code server} from the configuration,
  * {@code world} and {@code gamemode} from the player, {@code dimension} from the world's
  * environment, plus every registered calculator's pairs; they are cached for 50 ms like LuckPerms
- * does, and dropped on world and game mode changes. Custom pairs are reported to the proxy when
- * they change.
+ * does, and dropped on world and game mode changes.
  */
 final class PaperPlatform implements Platform {
     private static final long CACHE_NANOS = 50_000_000;
@@ -42,6 +41,8 @@ final class PaperPlatform implements Platform {
     @Override
     public ContextSet contexts(Object object) {
         Player player = player(object);
+        // A denied login may never emit a quit event. Its initial world can also change before join.
+        if (!player.isOnline()) return compute(player);
         long now = System.nanoTime();
         Cached cached = cache.get(player.getUniqueId());
         if (cached != null && now - cached.at() < CACHE_NANOS) {
@@ -49,9 +50,6 @@ final class PaperPlatform implements Platform {
         }
         ContextSet contexts = compute(player);
         cache.put(player.getUniqueId(), new Cached(contexts, now));
-        if (player.isOnline()) {
-            client.reportContexts(player.getUniqueId(), custom(contexts));
-        }
         return contexts;
     }
 
@@ -90,13 +88,4 @@ final class PaperPlatform implements Platform {
         }
     }
 
-    private static ContextSet custom(ContextSet contexts) {
-        ContextSet.Builder custom = ContextSet.builder();
-        for (ContextSet.Pair pair : contexts) {
-            if (!ContextSet.RESERVED.contains(pair.key())) {
-                custom.add(pair.key(), pair.value());
-            }
-        }
-        return custom.build();
-    }
 }

@@ -1,0 +1,135 @@
+use str
+use wire
+
+static SPRING_HEIGHTS: [&[u8]; 6] = [
+    "WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR",
+    "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES",
+]
+
+fn spring_heights(r: &mut Reader) {
+    flush_to(r, r.at)
+    if r.source == 769 {
+        if byte(r) != 10 { r.bad = true; return }
+        let prefix = r.out.len()
+        r.out.push(0)
+        while !r.bad {
+            let tag = byte(r)
+            if tag == 0 { break }
+            if tag != 12 || r.out[prefix] >= 6 { r.bad = true; return }
+            let name = nbt_string(r)
+            var key: usize = 0
+            while key < 6 && !str.eq(name, SPRING_HEIGHTS[key]) { key += 1 }
+            let n = int32(r)
+            if key >= 6 || n < 0 || n as usize > (r.end - r.at) / 8 { r.bad = true; return }
+            r.out[prefix] += 1
+            r.out.push(key as u8)
+            wire.put_varint(r.out, n)
+            let start = r.at
+            skip(r, (n as usize) * 8)
+            r.out.extend(&r.bytes[start..r.at])
+        }
+    } else {
+        r.out.push(10)
+        for _i in 0..count(r, 6) {
+            let key = vint(r)
+            let n = count(r)
+            if key < 0 || key >= 6 || n > (r.end - r.at) / 8 { r.bad = true; return }
+            tag_name(r.out, 12, SPRING_HEIGHTS[key as usize])
+            put_bits(r.out, n as u32)
+            let start = r.at
+            skip(r, n * 8)
+            r.out.extend(&r.bytes[start..r.at])
+        }
+        r.out.push(0)
+    }
+    r.mark = r.at
+}
+
+fn spring_palette(r: &mut Reader, blocks: bool) -> usize {
+    let kind = if blocks { Registry.BlockState } else { Registry.Plain }
+    let bits = byte(r) as usize
+    if bits > 32 || blocks && bits > 8 && bits != 15 { r.bad = true; return 0 }
+    let width: usize = if blocks && bits < 4 { 4 } else { bits }
+    let global = bits > (if blocks { 8 } else { 3 })
+    if bits == 0 {
+        let _ = registry_id(r, kind)
+    } else if !global {
+        let size = count(r, 1 << width)
+        if size == 0 { r.bad = true }
+        for _i in 0..size {
+            let _ = registry_id(r, kind)
+            if r.bad { return 0 }
+        }
+    }
+    let entries: usize = if blocks { 4096 } else { 64 }
+    let per_word = if bits == 0 { 1 } else { 64 / width }
+    let n: usize = if bits == 0 { 0 } else { (entries + per_word - 1) / per_word }
+    let size = r.at
+    if r.source == 769 {
+        if vint(r) != n as i32 { r.bad = true; return 0 }
+        replace(r, size, &[])
+    } else { replace_id(r, size, n as i32) }
+    if blocks && global { global_palette(r) } else { skip(r, n * 8) }
+    wire.varint_len(n)
+}
+
+// 1.21.5 removed container length prefixes but reserved their space at
+// the end of the enclosing section buffer. Never read beyond that buffer.
+fn spring_sections(r: &mut Reader, blocks: bool) {
+    let p = r.at
+    let size = count(r)
+    let prefix = reserve(r, p)
+    let end = r.end
+    r.end = r.at + size
+    var padding: usize = 0
+    var sections: usize = 0
+    while !r.bad && r.at < r.end {
+        if r.source == 770 && r.end - r.at == padding && all_zero(&r.bytes[r.at..r.end]) {
+            flush_to(r, r.at)
+            r.at = r.end
+            r.mark = r.at
+            break
+        }
+        sections += 1
+        if sections > 256 { r.bad = true; return }
+        if blocks {
+            if int16(r) > 4096 { r.bad = true }
+            padding += spring_palette(r, true)
+        }
+        padding += spring_palette(r, false)
+    }
+    if r.bad { return }
+    finish_size(r, prefix, if r.target == 770 { padding } else { 0 })
+    r.end = end
+}
+
+fn spring_biomes(r: &mut Reader) {
+    for _i in 0..count(r) {
+        skip(r, 8)
+        spring_sections(r, false)
+        if r.bad { return }
+    }
+}
+
+fn spring_block_entity(r: &mut Reader) {
+    let pos = r.at
+    let id = vint(r)
+    if id < 0 || id >= (if r.source == 769 { 45 } else { 47 }) { r.bad = true; return }
+    if r.source == 770 && id >= 45 {
+        replace_id(r, pos, shift(&SPRING_BLOCK_ENTITY_TYPE_DOWN, id))
+    }
+}
+
+fn spring_chunk(r: &mut Reader) {
+    skip(r, 8)
+    spring_heights(r)
+    if r.bad { return }
+    spring_sections(r, true)
+    for _i in 0..count(r) {
+        skip(r, 3)
+        spring_block_entity(r)
+        nbt(r)
+        if r.bad { return }
+    }
+    r.at = r.end
+}

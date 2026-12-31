@@ -1,0 +1,105 @@
+use presentation
+use wire
+
+fn armored_text_to_tag(r: &mut Reader) {
+    var json: [u8; >..] = []
+    var nested = reader(&mut r.bytes[r.at..r.end], 765, 764, &mut json)
+    let kind = byte(&mut nested)
+    if kind != 8 && kind != 9 && kind != 10 { r.bad = true; return }
+    armored_json(&mut nested, kind)
+    if nested.bad || !wire.mutf(r.out, &json) { r.bad = true; return }
+    r.at += nested.at
+}
+
+// NBT strings use Java's modified UTF-8. Decode it before parsing the
+// JSON inside an old display name, lore line or signed book page.
+fn armored_text_to_component(r: &mut Reader, pos: usize, plain: bool = false) -> usize {
+    var decoded: [u8; >..] = []
+    var cursor = wire.reader()
+    cursor.at = pos
+    if !wire.read_mutf(&r.bytes[0..r.end], &mut cursor, &mut decoded) { r.bad = true; return pos }
+    if plain { wire.put_string(r.out, &decoded) } else if !presentation.put_json(r.out, &decoded, true) {
+        // Old plugins sometimes wrote a plain name directly in the tag.
+        r.out.push(8)
+        r.out.extend(&r.bytes[pos..cursor.at])
+    }
+    cursor.at
+}
+
+fn armored_display_up(r: &mut Reader, display: Field, hidden: i32, b: &mut ArmoredBuilder, extra: &mut Fields) {
+    var list: Fields = []
+    children(r, display, &mut list)
+    for i in 0..list.len() {
+        let f = list[i]
+        let key = field_key(r, f)
+        if f.kind == 8 && armored_equal(key, "Name") {
+            // An item_name projected through the old Name tag keeps its
+            // original semantics in the saved patch.
+            if b.used & 64 == 0 && armored_add(r, b, 5) { let _ = armored_text_to_component(r, f.value) }
+        } else if f.kind == 9 && armored_equal(key, "Lore") {
+            let n = armored_list_count(r, f, 8)
+            if n < 0 || n > 256 { extra.push(f); continue }
+            if armored_add(r, b, 7) {
+                wire.put_varint(r.out, n)
+                var pos = f.value + 5
+                for _j in 0..n as usize {
+                    pos = armored_text_to_component(r, pos)
+                    if r.bad { return }
+                }
+            }
+        } else if f.kind == 3 && armored_equal(key, "color") {
+            if armored_add(r, b, 24) {
+                put_bits(r.out, field_bits(r, f))
+                r.out.push(if hidden & 64 == 0 { 1 } else { 0 })
+            }
+        } else if f.kind == 3 && armored_equal(key, "MapColor") {
+            if armored_add(r, b, 25) { put_bits(r.out, field_bits(r, f)) }
+        } else { extra.push(f) }
+    }
+}
+
+fn armored_display_down(r: &mut Reader, values: &mut ArmoredPatch, hidden: &mut i32, extra: Field) {
+    var opened = extra.kind == 10
+    if opened {
+        tag_name(r.out, 10, "display")
+        r.out.extend(&r.bytes[extra.value..extra.stop - 1])
+    }
+    let display: [usize; 5] = [5, 6, 7, 24, 25]
+    for key in display {
+        let i = key as usize
+        let f = values[i]
+        if f.kind != 1 || i == 6 && values[5].kind == 1 { continue }
+        if !opened { tag_name(r.out, 10, "display"); opened = true }
+        r.at = f.value
+        r.end = f.stop
+        match key {
+            5 | 6 => {
+                tag_name(r.out, 8, "Name")
+                armored_text_to_tag(r)
+            }
+            7 => {
+                let n = count(r, 256)
+                tag_name(r.out, 9, "Lore")
+                r.out.push(8)
+                put_bits(r.out, n as u32)
+                for _j in 0..n {
+                    armored_text_to_tag(r)
+                    if r.bad { return }
+                }
+            }
+            24 => {
+                tag_name(r.out, 3, "color")
+                put_bits(r.out, int32(r) as u32)
+                if !flag(r) { hidden |= 64 }
+            }
+            _ => {
+                tag_name(r.out, 3, "MapColor")
+                put_bits(r.out, int32(r) as u32)
+            }
+        }
+        if !done(r) { r.bad = true; return }
+        // Item names and custom names have different tooltip semantics.
+        if key != 6 && !(key == 5 && values[6].kind == 1) { values[i].kind = 0 }
+    }
+    if opened { r.out.push(0) }
+}

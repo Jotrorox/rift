@@ -674,19 +674,20 @@ impl Click {
 pub enum CloseReason {
     /// The player pressed Escape or the inventory key.
     Player,
-    /// A button with [`close`](Button::close), or
-    /// [`players::close_menu`](crate::players::close_menu).
+    /// A button with [`close`](Button::close).
+    Button,
+    /// The plugin called [`players::close_menu`](crate::players::close_menu).
     Plugin,
     /// Rift showed another menu (a different id, or another plugin's) or a
     /// dialog.
     Replaced,
     /// The backend opened a screen of its own, closed the player's screens,
     /// or the player died or changed worlds.
-    Server,
+    Backend,
     /// The player is switching servers.
     Switch,
     /// The player left.
-    Disconnect,
+    Quit,
     /// A reason this SDK does not know, from a newer Rift.
     Other,
 }
@@ -696,11 +697,12 @@ impl CloseReason {
     pub fn from_name(name: &str) -> Self {
         match name {
             "player" => Self::Player,
+            "button" => Self::Button,
             "plugin" => Self::Plugin,
             "replaced" => Self::Replaced,
-            "server" => Self::Server,
+            "backend" => Self::Backend,
             "switch" => Self::Switch,
-            "disconnect" => Self::Disconnect,
+            "quit" => Self::Quit,
             _ => Self::Other,
         }
     }
@@ -861,7 +863,7 @@ mod tests {
             json!({
                 "item": "player_head", "count": 3,
                 "name": {"text": "Alex", "color": "gold"},
-                "lore": ["one", {"legacy": "&7two", "marker": "&"}],
+                "lore": ["one", {"legacy": "&7two"}],
                 "glint": true,
                 "model": {"floats": [1.5], "flags": [true], "strings": ["a"], "colors": [16746496]},
                 "item_model": "rift:menu/head",
@@ -1061,11 +1063,12 @@ mod tests {
 
         for (name, reason) in [
             ("player", CloseReason::Player),
+            ("button", CloseReason::Button),
             ("plugin", CloseReason::Plugin),
             ("replaced", CloseReason::Replaced),
-            ("server", CloseReason::Server),
+            ("backend", CloseReason::Backend),
             ("switch", CloseReason::Switch),
-            ("disconnect", CloseReason::Disconnect),
+            ("quit", CloseReason::Quit),
             ("timeout", CloseReason::Other),
         ] {
             let close = MenuEvent {

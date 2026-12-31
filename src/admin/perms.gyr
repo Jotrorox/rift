@@ -1,0 +1,104 @@
+// The operator grant is checked after reading the body as well, so account
+// rotation during a long import cannot reuse an obsolete authorization.
+use bus
+use cluster
+use config
+use http
+use hal.timer
+use mem
+use permissions
+use str
+
+const PERMS_PATH: &[u8] = "/api/perms/"
+
+// Console permission administration is an explicit grant on the local
+// listener. On the web listener it is part of configuration management.
+fn may_edit_permissions(who: &Actor) -> bool {
+    !scoped(who) && who.grants & (if who.web { CONFIG } else { PERMS }) != 0
+}
+
+fn permission_grant(web: bool, read: bool) -> u32 {
+    if !web { PERMS } else if read { CONFIG | PERMS } else { CONFIG }
+}
+
+fn permission_read(req: &http.MessageHead) -> bool {
+    req.method == http.Get || req.method == http.Head ||
+        (req.method == http.Post && str.eq(req.path, "/api/perms/trace"))
+}
+
+fn permission_limit(req: &http.MessageHead) -> usize {
+    if req.method == http.Post && config.equal(req.path, "/api/perms/import") { return permissions.IMPORT_UPLOAD_LIMIT }
+    1024 * 1024
+}
+
+async fn permission_route(who: &Actor, req: &http.MessageHead, body: &mem.Buffer<u8>, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    let read = permission_read(req)
+    if who.grants & permission_grant(who.web, read) == 0 || scoped(who) { return fail(reply, 403, "Permission denied.") }
+    if cluster.is_witness() { return fail(reply, 409, "A witness cannot manage permissions.") }
+    let path = &req.path[PERMS_PATH.len()..req.path.len()]
+    if read { return permission_response(who, req.method, path, req.query, mem.values(body), reply, binary) }
+    let status = await permission_change(who, req.method, path, req.query, mem.values(body), false, reply, binary)
+    audit(who, "perms", path, status)
+    bus.flush_permissions()
+    status
+}
+
+// Replay only when a different writer demonstrably won this revision.
+// Rechecking authorization and if_revision on each pass prevents a stale
+// request succeeding after account rotation or a conditional edit.
+async fn permission_change(who: &Actor, method: http.Method, path: &[u8], query: &[u8], body: &[u8],
+    command: bool, reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    for _ in 0..32 {
+        if !await cluster.permission_begin() { return fail(reply, 503, "Permission writer unavailable. Check cluster quorum.") }
+        if !still_allowed(who) {
+            cluster.cancel_permission()
+            return fail(reply, 403, "Permission denied.")
+        }
+        let status = if command {
+            var line: [u8; ..8192] = []
+            line.extend(body)
+            run_now(who, "perms", &line, "", reply)
+        } else {
+            permission_response(who, method, path, query, body, reply, binary)
+        }
+        let result = await cluster.permission_finish()
+        if result == cluster.PermissionResult.Applied { return status }
+        mem.clear(reply)
+        if result == cluster.PermissionResult.Invalid { return fail(reply, 409, "Leader rejected the permission image.") }
+        if result != cluster.PermissionResult.Retry {
+            return fail(reply, 503, "Could not confirm the permission revision. Check the change log before retrying.")
+        }
+        await timer.after(10.ms())
+    }
+    fail(reply, 409, "Concurrent permission changes. Retry the request.")
+}
+
+async fn permission_command(who: &Actor, args: &[u8], reply: &mut mem.Buffer<u8>) -> u16 {
+    var binary = false
+    let code = await permission_change(who, http.Post, "", "", args, true, reply, &mut binary)
+    bus.flush_permissions()
+    code
+}
+
+fn permission_response(who: &Actor, method: http.Method, path: &[u8], query: &[u8], body: &[u8],
+    reply: &mut mem.Buffer<u8>, binary: &mut bool) -> u16 {
+    var actor: [u8; ..64] = []
+    actor.extend("operator:")
+    actor.extend(&who.name)
+    var out: [u8; >..] = []
+    let status = permissions.http_request(method, path, query, body, &actor, &mut out)
+    if status >= 400 {
+        if out.len() > 0 { return fail(reply, status, &out) }
+        return fail(reply, status, match status {
+            403 => "Permission denied.",
+            404 => "Permission resource not found.",
+            405 => "Unsupported permission method.",
+            409 => "Conflicting permission change.",
+            503 => "Permission store unavailable.",
+            _ => "Invalid permission request.",
+        })
+    }
+    if mem.try_extend(reply, &out).is_err() { return 503 }
+    binary = config.equal(path, "export") && out.len() >= 2 && out[0] == 0x1f && out[1] == 0x8b
+    status
+}

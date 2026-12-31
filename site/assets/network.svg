@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 600 432" fill="none">
+  <title>Rift routing players to two game servers</title>
+  <defs>
+    <pattern id="grid" width="56" height="28" patternUnits="userSpaceOnUse">
+      <path d="M0 0 56 28M0 28 56 0" stroke="#718c98" stroke-opacity=".20" stroke-width=".7"/>
+    </pattern>
+    <radialGradient id="fade"><stop offset=".58" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <mask id="paper"><ellipse cx="300" cy="215" rx="340" ry="260" fill="url(#fade)"/></mask>
+    <g id="island">
+      <path d="M-96 14 0-34l96 48L0 62z" fill="#648d8b" opacity=".14"/>
+      <path d="M-92 0 0 46v27l-92-46z" fill="#8d6856"/>
+      <path d="M92 0 0 46v27l92-46z" fill="#ac8066"/>
+      <path d="M-80 22l16 8v11l-16-8zM-36 43l18 9v11l-18-9zM22 44l22-11v8L22 52zM63 27l16-8v13l-16 8z" fill="#694c42" opacity=".55"/>
+      <path d="M-92 0 0 46v15l-16-8v-4l-21-10.5v4l-20-10v-4L-92 11z" fill="#277c67"/>
+      <path d="M92 0 0 46v15l38-19v-5l22-11v5l32-16z" fill="#4a9d77"/>
+      <path d="M-92 0 0-46 92 0 0 46z" fill="#96d5a5"/>
+      <path d="M-15-38 0-46l29 14-16 8zm-62 45 15-8 31 16-15 8zm106 8L44 8l16 8-16 7z" fill="#77c28a"/>
+    </g>
+    <g id="tree">
+      <path d="M-12 0 0-6 34-1 16 8z" fill="#245e4b" opacity=".22"/>
+      <path d="M-4-20 1-17V2L-4 0z" fill="#744934"/>
+      <path d="M5-20 1-17V2L5 0z" fill="#986147"/>
+      <path d="M-14-36 0-29v23l-14-7z" fill="#156554"/>
+      <path d="M14-36 0-29v23l14-7z" fill="#269178"/>
+      <path d="M-14-36 0-43l14 7-14 7z" fill="#58b77e"/>
+      <path d="M-10-47 0-42v9l-10-5z" fill="#1b775b"/>
+      <path d="M10-47 0-42v9l10-5z" fill="#359d76"/>
+      <path d="M-10-47 0-52l10 5-10 5z" fill="#73c98b"/>
+    </g>
+    <g id="turret">
+      <path d="M-20 0 0 10 20 0V-56H-20z" fill="#c1bba8"/>
+      <path d="M0 10 20 0V-56L0-46z" fill="#eee5cd"/>
+      <path d="M-23-61 0-49v14l-23-11z" fill="#a69e91"/>
+      <path d="M23-61 0-49v14l23-11z" fill="#ddd4bb"/>
+      <path d="M-23-61 0-72l23 11L0-49z" fill="#f3ecd7"/>
+      <path d="M-13-30l6 3v12l-6-3zm20 3 6-3v12l-6 3z" fill="#405462"/>
+      <path d="M-24-61 0-92v43z" fill="#24425e"/>
+      <path d="M24-61 0-92v43z" fill="#416788"/>
+      <path d="M0-90v-18" stroke="#334559" stroke-width="2"/>
+      <path d="M1-109 20-103 1-97z" fill="#e66839"/>
+    </g>
+    <g id="block">
+      <path d="M-12 0 0 6 12 0v-15h-24z" fill="#af5632"/>
+      <path d="M0 6 12 0v-15L0-9z" fill="#e58445"/>
+      <path d="M-12-15 0-21l12 6L0-9z" fill="#ffc16b"/>
+    </g>
+    <g id="marker">
+      <path d="M-11 0 0-5.5 11 0 0 5.5z" fill="#f9faf7" stroke="#098774" stroke-width="2.5"/>
+      <path d="M-5 0 0-2.5 5 0 0 2.5z" fill="#098774"/>
+    </g>
+  </defs>
+
+  <path fill="url(#grid)" mask="url(#paper)" d="M0 0h600v432H0z"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M99 143 47 169q-8 4 0 8l170 85m284-119 52 26q8 4 0 8l-170 85M300 349v61" stroke="#068276" stroke-width="4"/>
+    <path d="M86 180l-17 8 17 9m428-17 17 8-17 9m-225 191 11-7 11 7" stroke="#068276" stroke-width="3"/>
+  </g>
+  <use xlink:href="#marker" x="143" y="225"/>
+  <use xlink:href="#marker" x="457" y="225"/>
+  <use xlink:href="#marker" x="300" y="410"/>
+
+  <!-- Lobby and gatehouse -->
+  <g transform="translate(134 130)">
+    <use xlink:href="#island"/>
+    <path d="M-44 24 6-1l21 11-50 24z" fill="#ebe1bf"/>
+    <use xlink:href="#tree" x="53" y="-3"/>
+    <use xlink:href="#tree" x="-54" y="-6"/>
+    <path d="M-29 0 6 18 42 0v-30h-71z" fill="#b9af9a"/>
+    <path d="M6 18 42 0v-30L6-12z" fill="#eee5cd"/>
+    <path d="M-29-30 6-48l36 18L6-12z" fill="#f9f3db"/>
+    <path d="M-14 8V-7l5-3 6 6v17z" fill="#415563"/>
+    <use xlink:href="#turret" x="-20"/>
+    <use xlink:href="#turret" transform="translate(26 8) scale(.71)"/>
+    <use xlink:href="#tree" transform="translate(-41 14) scale(.75)"/>
+    <use xlink:href="#tree" transform="translate(7 32) scale(.52)"/>
+  </g>
+  <!-- Games and jumping blocks -->
+  <g transform="translate(466 130)">
+    <use xlink:href="#island"/>
+    <path d="M-50 20 16-13l34 17-65 33z" fill="#ebd5a4"/>
+    <use xlink:href="#tree" x="-45" y="-9"/>
+    <use xlink:href="#tree" transform="translate(-59 5) scale(.7)"/>
+    <use xlink:href="#tree" transform="translate(59 8) scale(.87)"/>
+    <use xlink:href="#block" x="-24" y="22"/>
+    <use xlink:href="#block" x="-6" y="-2"/>
+    <use xlink:href="#block" x="12" y="-26"/>
+    <use xlink:href="#block" x="30" y="-50"/>
+    <path d="M30-65v-35" stroke="#314e60" stroke-width="3"/>
+    <path d="M31-100 64-91 31-82z" fill="#e66839"/>
+    <path d="m-2-10 14 7 11-5-14-7zm18 10 14 7 11-5-14-7z" fill="#735e46" opacity=".22"/>
+    <use xlink:href="#block" x="35" y="18"/>
+    <use xlink:href="#block" x="20" y="26"/>
+    <use xlink:href="#block" x="32" y="0"/>
+  </g>
+  <!-- Rift's portal -->
+  <g transform="translate(300 273)">
+    <g transform="scale(1.23)">
+      <use xlink:href="#island"/>
+      <path d="M-57 17-5-9 49 18-3 44z" fill="#e9ddbd"/>
+      <path d="M-38 26 12 1m-16 42 51-25M-56 17l53 26" stroke="#c6b999" stroke-width="2"/>
+    </g>
+    <use xlink:href="#tree" x="71" y="-3"/>
+    <use xlink:href="#tree" transform="translate(56 12) scale(.7)"/>
+    <use xlink:href="#tree" transform="translate(-74 -1) scale(.75)"/>
+    <path d="M-39-95 34-59V21L-39-16z" fill="#4acebf"/>
+    <path d="M-34-79 9-57v22l14 7V0L-3-13v-16l-31-15z" fill="#1ab2a7"/>
+    <path d="M-27-67-9-58v12l-18-9zm32 47 10 5v8L5-12z" fill="#b9f4d8"/>
+    <path d="M-49-108 31-68v99l-80-40zm16 25v65l48 24v-65z" fill-rule="evenodd" fill="#1a3848"/>
+    <path d="M-49-108-29-118 51-78 31-68z" fill="#648399"/>
+    <path d="M31-68 51-78v99L31 31z" fill="#35596c"/>
+    <path d="M-33-83-19-76v51l-14 7z" fill="#35596c"/>
+    <path d="M-33-18-19-25 15-8V6z" fill="#7997a5"/>
+    <path d="M-49-81-33-73M-49-33-33-25M15-38 31-30 51-40M15-2 31 6 51-4" stroke="#67818b" stroke-width="2"/>
+    <path d="M-9-58 6-39-3-36 6-16-14-39-5-41z" fill="#effffb"/>
+    <use xlink:href="#tree" transform="translate(-51 26) scale(.56)"/>
+    <use xlink:href="#tree" transform="translate(-35 37) scale(.42)"/>
+  </g>
+  <g font-family="ui-monospace, monospace" font-size="16" font-weight="600" text-anchor="middle" fill="#1b4e50">
+    <rect x="177" y="36" width="78" height="30" rx="5" fill="#d4f1e6"/><text x="216" y="57">Lobby</text>
+    <rect x="341" y="36" width="78" height="30" rx="5" fill="#d4f1e6"/><text x="380" y="57">Games</text>
+    <rect x="337" y="367" width="76" height="30" rx="5" fill="#d4f1e6"/><text x="375" y="388">Rift</text>
+  </g>
+</svg>

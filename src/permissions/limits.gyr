@@ -1,0 +1,123 @@
+// Optional, per-store limits can lower the fixed capacities. Validate the
+// complete candidate so a rejected edit or reload cannot alter live grants.
+use cluster
+use fmt
+use logger
+use lua
+use lua.HostValue
+use os.clock
+
+struct Limits {
+    groups: usize, group_nodes: usize, user_nodes: usize, parents: usize,
+    contexts: usize, tracks: usize, compiled_entries: usize, batch: usize, sweep_ms: usize,
+}
+// Keep both large static state banks in zero-filled storage. fresh()
+// installs the operating limits before a bank is used.
+const EMPTY_LIMITS: Limits = Limits {
+    groups: 0, group_nodes: 0, user_nodes: 0, parents: 0,
+    contexts: 0, tracks: 0, compiled_entries: 0, batch: 0, sweep_ms: 0,
+}
+const DEFAULT_LIMITS: Limits = Limits {
+    groups: GROUPS, group_nodes: DIRECT_NODES, user_nodes: DIRECT_NODES, parents: DIRECT_NODES,
+    contexts: MAX_PAIRS, tracks: TRACKS, compiled_entries: MAX_ENTRIES, batch: 16, sweep_ms: 60000,
+}
+
+fn same_limits(a: &Limits, b: &Limits) -> bool {
+    a.groups == b.groups && a.group_nodes == b.group_nodes && a.user_nodes == b.user_nodes &&
+        a.parents == b.parents && a.contexts == b.contexts && a.tracks == b.tracks &&
+        a.compiled_entries == b.compiled_entries && a.batch == b.batch && a.sweep_ms == b.sweep_ms
+}
+
+fn bound(m: &mut lua.VM, t: HostValue, field: &[u8], maximum: usize, fallback: usize) -> Result<usize, lua.Error> {
+    let v = lua.get_field(m, t, field)?
+    if nil(v) { return Ok(fallback) }
+    if let HostValue.Integer(n) = v { if n > 0 && n <= maximum as i64 { return Ok(n as usize) } }
+    Ok(0)
+}
+
+fn read_limits(s: &mut State, m: &mut lua.VM, section: HostValue) -> Result<bool, lua.Error> {
+    let t = lua.get_field(m, section, "limits")?
+    if !nil(t) {
+        if !fields(m, t, "groups group_nodes user_nodes parents contexts tracks compiled_entries batch")? { return Ok(false) }
+        let v = &mut s.limits
+        v.groups = bound(m, t, "groups", GROUPS, GROUPS)?
+        v.group_nodes = bound(m, t, "group_nodes", DIRECT_NODES, DIRECT_NODES)?
+        v.user_nodes = bound(m, t, "user_nodes", DIRECT_NODES, DIRECT_NODES)?
+        v.parents = bound(m, t, "parents", DIRECT_NODES, DIRECT_NODES)?
+        v.contexts = bound(m, t, "contexts", MAX_PAIRS, MAX_PAIRS)?
+        v.tracks = bound(m, t, "tracks", TRACKS, TRACKS)?
+        v.compiled_entries = bound(m, t, "compiled_entries", MAX_ENTRIES, MAX_ENTRIES)?
+        v.batch = bound(m, t, "batch", 256, DEFAULT_LIMITS.batch)?
+        if v.groups == 0 || v.group_nodes == 0 || v.user_nodes == 0 || v.parents == 0 ||
+            v.contexts == 0 || v.tracks == 0 || v.compiled_entries == 0 || v.batch == 0 { return Ok(false) }
+    }
+    s.limits.sweep_ms = bound(m, section, "sweep_interval_ms", 86400000, DEFAULT_LIMITS.sweep_ms)?
+    Ok(s.limits.sweep_ms >= 1000)
+}
+
+fn write_limits(limits: &Limits, out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"groups\":{},\"group_nodes\":{},\"user_nodes\":{},\"parents\":{},",
+        limits.groups, limits.group_nodes, limits.user_nodes, limits.parents)
+    fmt.push(out, "\"contexts\":{},\"tracks\":{},\"compiled_entries\":{},\"batch\":{},\"register\":{}}}",
+        limits.contexts, limits.tracks, limits.compiled_entries, limits.batch, MAX_PER_BACKEND)
+}
+
+pub fn batch_limit() -> usize { STATES[LIVE].limits.batch }
+
+static var NODE_COUNTS: [u32; OWNERS] = [0; OWNERS]
+static var PARENT_COUNTS: [u32; OWNERS] = [0; OWNERS]
+
+fn within_limits(s: &State) -> bool {
+    let limits = &s.limits
+    if s.groups.len() > limits.groups || s.tracks.len() > limits.tracks { return false }
+    if s.nodes.len() <= limits.group_nodes.min(limits.user_nodes).min(limits.parents) && limits.contexts == MAX_PAIRS { return true }
+    for i in 0..s.nodes.len() {
+        let owner = s.nodes[i].owner
+        NODE_COUNTS[owner] = 0
+        PARENT_COUNTS[owner] = 0
+    }
+    let nodes = &mut NODE_COUNTS
+    let parents = &mut PARENT_COUNTS
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.ctx.count > limits.contexts { return false }
+        let count = if n.owner < GROUPS { limits.group_nodes } else { limits.user_nodes }
+        nodes[n.owner] += 1
+        if nodes[n.owner] as usize > count { return false }
+        if n.kind == PARENT {
+            parents[n.owner] += 1
+            if parents[n.owner] as usize > limits.parents { return false }
+        }
+    }
+    true
+}
+
+static var NEXT_SWEEP: u64 = 0
+
+fn schedule_sweep(interval: usize) {
+    NEXT_SWEEP = clock.monotonic_us() + interval as u64 * 1000
+}
+
+// Expiry is enforced by the resolver immediately, independent of cleanup.
+// Only a current Raft leader may originate a replicated sweep. Retry failed
+// proposals on the next maintenance interval just like local I/O failures.
+fn sweep_expired() {
+    if clock.monotonic_us() < NEXT_SWEEP { return }
+    let s = &STATES[LIVE]
+    schedule_sweep(s.limits.sweep_ms)
+    if s.replicated && !cluster.job_leader() { return }
+    let at = now()
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.source == CONFIG || n.exp == 0 || n.exp > at { continue }
+        let next = &mut STATES[1 - LIVE]
+        if !copy_state(next, s) { return }
+        if !sweep(next, at) { return }
+        collect_effects(s, next)
+        var message: [u8; >..] = []
+        if !publish_change(next, "system:sweep", "sweep", "expired", &mut message) {
+            logger.warn(fmt.text(n = 320, "permission sweep failed: {}", &message).bytes())
+        }
+        return
+    }
+}

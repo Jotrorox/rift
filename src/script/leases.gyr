@@ -1,0 +1,127 @@
+// Lease calls are asynchronous. The interpreter owns the Lua callbacks and
+// can continue answering players while a peer waits for the replicated log.
+use bus
+use cluster
+use control
+use lua
+use lua.HostValue
+use os.clock
+use str
+
+const LEASE: u32 = 47
+const RENEW: u32 = 48
+const RELEASE: u32 = 49
+struct LeaseCall {
+    id: u64, name: [u8; ..64], deadline: u64, until: u64, sent: bool, job: JobRun,
+}
+const NO_LEASE_CALL: LeaseCall = LeaseCall { id: 0, name: [], deadline: 0, until: 0, sent: false, job: NO_JOB }
+static var LEASE_OPS: [LeaseCall; cluster.LEASE_CALLS] = [NO_LEASE_CALL; cluster.LEASE_CALLS]
+static var LAST_LEASE: u64 = 0
+static var LEASE_CURSOR: usize = 0
+
+fn lease_key(i: usize) -> HostValue { HostValue.Integer((MAX_TIMERS + HTTP_QUEUE + i + 1) as i64) }
+
+fn lease_busy(name: &[u8]) -> bool {
+    for q in &LEASE_OPS {
+        if q.id != 0 && str.eq(&q.job.name, name) { return true }
+    }
+    false
+}
+
+fn next_lease() -> Option<u64> {
+    var due: u64 = 0
+    for i in 0..cluster.LEASE_CALLS {
+        let q = &LEASE_OPS[i]
+        if q.id == 0 { continue }
+        if !q.sent || cluster.lease_result(i).is_some() { return Some(0) }
+        if due == 0 || q.deadline < due { due = q.deadline }
+    }
+    if due == 0 { None } else { Some(due) }
+}
+
+fn lease_call(m: &mut lua.VM, rt: &Runtime, req: lua.Request, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if control.DRAINING || cluster.is_witness() { return Err(error("leases unavailable")) }
+    let renew = req.id == RENEW
+    if (renew && req.count != 4) || (!renew && req.count != 3) { return Err(error("invalid lease arguments")) }
+    let callback = if renew { lua.arg_value(m, 3)? } else { c }
+    if !is_function(m, callback) { return Err(error("expected a lease completion function")) }
+    let name = lua.value_bytes(m, a)?
+    if !bus.valid_name(name) { return Err(error("invalid lease name")) }
+    var token: u64 = 0
+    if req.id != LEASE {
+        let value = match b { HostValue.Integer(n) => n, _ => 0 }
+        if value < 1 || value > MAX_EXACT { return Err(error("invalid lease token")) }
+        token = value as u64
+    }
+    var ttl: u32 = 0
+    if req.id != RELEASE {
+        let ms = if renew { c } else { b }
+        let value = match ms { HostValue.Integer(n) => n, _ => 0 }
+        if value < 100 || value > 3600000 { return Err(error("lease duration must be 100 to 3600000 milliseconds")) }
+        ttl = value as u32
+    }
+    let now = clock.monotonic_us()
+    var q = NO_LEASE_CALL
+    q.name.extend(name)
+    q.job = rt.current_job
+    q.deadline = now + 5000000
+    if ttl != 0 {
+        q.until = now + ttl as u64 * 1000
+        q.deadline = q.deadline.min(q.until)
+    }
+    if q.job.until != 0 {
+        if now >= q.job.until { return Err(error("job time budget exhausted")) }
+        q.deadline = q.deadline.min(q.job.until)
+    }
+    for i in 0..cluster.LEASE_CALLS {
+        if LEASE_OPS[i].id != 0 { continue }
+        lua.table_set(m, rt.functions, lease_key(i), callback)?
+        LAST_LEASE += 1
+        q.id = LAST_LEASE
+        q.sent = cluster.request_lease(i, q.id, name, token, ttl)
+        LEASE_OPS[i] = q
+        return Ok(HostValue.Integer(q.id as i64))
+    }
+    Err(error("lease queue is full"))
+}
+
+fn lease_failure(q: &LeaseCall, now: u64, token: u64) -> &[u8] {
+    if !q.sent { return "unavailable" }
+    if now >= q.deadline || (q.until != 0 && q.until - now < 1000) { return "timeout" }
+    if token == 0 { return "denied" }
+    if q.until != 0 && !cluster.holds_lease(&q.name, token) { return "unavailable" }
+    ""
+}
+
+fn lease_complete(m: &mut lua.VM, rt: &mut Runtime) -> Result<Invocation, lua.Error> {
+    let now = clock.monotonic_us()
+    // A standalone lease can complete immediately. Advance past this slot
+    // before invoking Lua, since its callback can immediately reuse it.
+    for offset in 0..cluster.LEASE_CALLS {
+        let i = (LEASE_CURSOR + offset) % cluster.LEASE_CALLS
+        let q = LEASE_OPS[i]
+        if q.id == 0 { continue }
+        let result = cluster.lease_result(i)
+        if q.sent && now < q.deadline && result.is_none() { continue }
+        LEASE_OPS[i] = NO_LEASE_CALL
+        let callback = lua.table_get(m, rt.functions, lease_key(i))?
+        lua.table_set(m, rt.functions, lease_key(i), HostValue.Nil)?
+        if !job_valid(&q.job) { continue }
+        let token = result.unwrap_or(0)
+        LEASE_CURSOR = i + 1
+        let failure = lease_failure(&q, now, token)
+        let reply = lua.new_table(m)?
+        lua.set_field(m, reply, "id", HostValue.Integer(q.id as i64))?
+        put(m, reply, "name", &q.name)?
+        lua.set_field(m, reply, "ok", HostValue.Bool(failure.len() == 0))?
+        if failure.len() != 0 {
+            put(m, reply, "error", failure)?
+        } else {
+            lua.set_field(m, reply, "token", HostValue.Integer(token as i64))?
+            if q.until != 0 { lua.set_field(m, reply, "remaining_ms", HostValue.Integer(((q.until - now) / 1000) as i64))? }
+        }
+        rt.current_job = q.job
+        return Ok(Invocation.Single(Reply.Timer, callback, reply))
+    }
+    Ok(Invocation.Pass)
+}

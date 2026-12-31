@@ -10,6 +10,7 @@ import base64
 from contextlib import ExitStack
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -28,7 +30,8 @@ import zipfile
 import minecraft as mc
 import online_evidence as evidence
 import online_plugins
-import operations as op
+from operations import wait
+from prometheus import parse_metrics
 
 
 SECRET_ENV = "RIFT_FORWARDING_SECRET"
@@ -184,7 +187,7 @@ def switch_failures(log, target):
 def snapshot(server, directory, name):
     before = len(records(directory))
     console(server, f"riftprobe snapshot {name}")
-    return op.eventually(lambda: next((row for row in records(directory)[before:]
+    return wait(lambda: next((row for row in records(directory)[before:]
                                       if row["event"] == "snapshot" and row["name"] == name), None),
                          f"Paper profile/inventory snapshot for {name}", timeout=10)
 
@@ -192,7 +195,7 @@ def snapshot(server, directory, name):
 def plugin_checkpoint(server, directory, expected):
     before = len(records(directory))
     console(server, "riftprobe plugins")
-    record = op.eventually(lambda: next((row for row in records(directory)[before:]
+    record = wait(lambda: next((row for row in records(directory)[before:]
                                         if row["event"] == "plugins"), None),
                            "enabled Paper plugin inventory", timeout=15)
     evidence.verify_plugins(record, expected)
@@ -208,7 +211,7 @@ def signed_checkpoint(result, phase, directory, expected):
             "Check both chat messages are visible and the signed command succeeds.")
     observations = []
     for event, message in (("chat", marker), ("signed_command", marker), ("chat", marker + "_after")):
-        record = op.eventually(lambda: next((row for row in records(directory)[before:]
+        record = wait(lambda: next((row for row in records(directory)[before:]
                                             if row["event"] == event and row.get("message") == message
                                             and row.get("uuid") == expected["id"]), None),
                                f"Paper {event} observation for {message}", timeout=10)
@@ -225,7 +228,7 @@ def pack_checkpoint(result, phase, server, directory, expected, pack, required=F
     print("\nResource-pack test: select " + ("No / Decline" if decline else "Yes / Accept")
           + " if prompted (Minecraft may remember your choice for this connection).", flush=True)
     console(server, f"riftprobe pack {expected['name']} {pack_id} {pack['url']} {pack['sha1']} {str(required).lower()}")
-    request = op.eventually(lambda: next((row for row in records(directory)[before:]
+    request = wait(lambda: next((row for row in records(directory)[before:]
                                          if row.get("event") == "resource_pack_request"
                                          and row.get("pack_id") == pack_id), None),
                             "Paper resource-pack request", timeout=10)
@@ -250,7 +253,7 @@ def pack_checkpoint(result, phase, server, directory, expected, pack, required=F
             "outcome": "operator_confirmed_refusal_disconnect"}
         save_result(result)
         return
-    op.eventually(lambda: any(row.get("event") == "resource_pack_status" and row.get("pack_id") == pack_id
+    wait(lambda: any(row.get("event") == "resource_pack_status" and row.get("pack_id") == pack_id
                              and row.get("uuid") == expected["id"] and row.get("status") == status
                              for row in records(directory)[before:]), "Paper resource-pack response", timeout=10)
     result.setdefault("pack_checks", {})[phase] = {
@@ -271,13 +274,13 @@ def permission_checkpoint(result, phase, server, directory, expected):
         def observe():
             before = len(records(directory))
             console(server, f"riftprobe permission {expected['name']} {node}")
-            record = op.eventually(lambda: next((row for row in records(directory)[before:]
+            record = wait(lambda: next((row for row in records(directory)[before:]
                                                 if row["event"] == "permission" and row.get("permission") == node
                                                 and row.get("uuid") == expected["id"]), None),
                                    "Paper permission observation", timeout=5)
             return record if record["allowed"] is allowed and record["is_set"] is True else None
 
-        checks.append(op.eventually(observe, "LuckPerms permission update", timeout=15))
+        checks.append(wait(observe, "LuckPerms permission update", timeout=15))
     console(server, f"lp user {expected['id']} permission unset {node}")
     result.setdefault("permission_checks", {})[phase] = checks
     save_result(result)
@@ -310,17 +313,38 @@ def checkpoint(result, phase, server, directory, expected, ip, item=None, count=
     return record
 
 
+def metrics(port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/metrics")
+        response = connection.getresponse()
+        assert response.status == 200, response.status
+        return {key.removeprefix("rift_"): value
+                for key, value in parse_metrics(response.read().decode()).items()}
+    finally:
+        connection.close()
+
+
+def ports(count):
+    # Reserve together so ephemeral port reuse cannot give two fixtures one port.
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
 def assert_continuity(monitor, baseline, current):
-    value = op.metrics(monitor)
+    value = metrics(monitor)
     assert value["connections_active"] == 1, "expected the original player connection"
-    assert value["connections_accepted_total"] == baseline["connections_accepted_total"], "client reconnected during transfer"
-    assert value[f'backend_players_online{{backend="{current}"}}'] == 1
+    assert value["connections_total"] == baseline["connections_total"], "client reconnected during transfer"
+    assert value[f'backend_players{{backend="{current}"}}'] == 1
     return value
 
 
 def run(args, binary, directory, result):
     protocol = mc.SERVERS["paper"]["protocol"]
-    primary_port, lobby_port, random_front, monitor = op.ports(4)
+    primary_port, lobby_port, random_front, monitor = ports(4)
     front = args.port or random_front
     secret = secrets.token_hex(32)
     result.update(server="paper", version=mc.SERVERS["paper"]["version"],
@@ -342,6 +366,9 @@ def run(args, binary, directory, result):
             server_dir.mkdir()
             command = mc.configure_server("paper", server_dir, port, role == "lobby",
                                           motd=f"rift-online-{role}", online=False)
+            cache = server_dir / "cache"
+            cache.mkdir(exist_ok=True)
+            shutil.copyfile(mc.download("vanilla"), cache / "mojang_1.21.11.jar")
             properties = server_dir / "server.properties"
             properties.write_text(properties.read_text().replace(
                 "enforce-secure-profile=false", "enforce-secure-profile=true"))
@@ -365,7 +392,7 @@ def run(args, binary, directory, result):
         path = directory / "rift.lua"
         path.write_text(configuration(front, monitor, primary_port, lobby_port))
         proxy = stack.enter_context(mc.process([str(binary), "--config", str(path)], directory, "proxy.log",
-                                               env={**os.environ, SECRET_ENV: secret}))
+                                               env={**os.environ, SECRET_ENV: secret, "RIFT_LOG_LEVEL": "info", "RIFT_LOG_FORMAT": "plain"}))
         mc.wait_ready(proxy, lambda: "metrics on" in (directory / "proxy.log").read_text(), directory / "proxy.log")
         result["encryption_probe"] = encryption_challenge(front, protocol)
         save_result(result)
@@ -388,7 +415,7 @@ def run(args, binary, directory, result):
         confirm(result, "initial_login",
                 f"Join the lobby as {username}. Check your usual skin (F5), load chunks, move, place/break blocks, "
                 "and send chat. Keep this connection open until the final disconnect instruction.")
-        baseline = op.metrics(monitor)
+        baseline = metrics(monitor)
         result["initial_metrics"] = baseline
         checkpoint(result, "lobby_initial", servers["lobby"], directories["lobby"], expected, args.expected_ip)
         console(servers["lobby"], f"minecraft:give {username} minecraft:diamond 7")
@@ -476,7 +503,7 @@ def run(args, binary, directory, result):
         properties = result["checkpoints"]["lobby_initial"]["properties"]
         assert all(record["properties"] == properties for record in result["checkpoints"].values()), "profile properties changed across replacement"
         confirm(result, "disconnect", "All transfer checks are complete. Disconnect normally from Minecraft.")
-        op.eventually(lambda: op.metrics(monitor)["connections_active"] == 0, "client disconnected")
+        wait(lambda: metrics(monitor)["connections_active"] == 0, "client disconnected")
         for role in ("primary", "lobby"):
             assert (directories[role] / "world/playerdata" / f"{expected['id']}.dat").exists(), "playerdata did not use the Mojang UUID"
         # Vanilla remembers pack consent for the connection. Test refusal on a
@@ -484,7 +511,7 @@ def run(args, binary, directory, result):
         confirm(result, "decline_login",
                 "In the server-list entry set Server Resource Packs back to Prompt, then join the lobby again. "
                 "This separate connection tests refusal; confirm your 7 diamonds and gameplay work.")
-        decline_baseline = op.metrics(monitor)
+        decline_baseline = metrics(monitor)
         assert decline_baseline["connections_active"] == 1
         checkpoint(result, "lobby_decline_login", servers["lobby"], directories["lobby"], expected,
                    args.expected_ip, "minecraft:diamond", 7)
@@ -494,9 +521,9 @@ def run(args, binary, directory, result):
         signed_checkpoint(result, "optional_decline", directories["lobby"], expected)
         pack_checkpoint(result, "lobby_required_declined", servers["lobby"], directories["lobby"], expected,
                         packs["lobby"], required=True, decline=True)
-        op.eventually(lambda: op.metrics(monitor)["connections_active"] == 0, "required pack refusal disconnected client")
-        result["decline_metrics"] = op.metrics(monitor)
-        assert result["decline_metrics"]["connections_accepted_total"] == decline_baseline["connections_accepted_total"]
+        wait(lambda: metrics(monitor)["connections_active"] == 0, "required pack refusal disconnected client")
+        result["decline_metrics"] = metrics(monitor)
+        assert result["decline_metrics"]["connections_total"] == decline_baseline["connections_total"]
         assert proxy.poll() is None
     result["authenticated_acceptance"] = "passed"
     result["passed"] = True
@@ -518,6 +545,8 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled (do not use python -O)")
+    if os.environ.get("RIFT_TEST_SESSION_URL"):
+        parser.error("Unset RIFT_TEST_SESSION_URL for acceptance with the Mojang session service.")
     if not args.accept_eula:
         parser.error("--accept-eula is required (https://aka.ms/MinecraftEULA)")
     if not 0 <= args.port <= 65535 or not 0 <= args.pack_port <= 65535:
@@ -526,11 +555,9 @@ def main():
         parser.error("--port and --pack-port must differ")
     if not shutil.which("java") or not shutil.which("javac"):
         parser.error("Java JDK 21+ must supply java and javac on PATH")
-    if args.binary:
-        binary = args.binary.resolve(strict=True)
-    else:
-        subprocess.run(["cargo", "build", "--release", "--locked"], cwd=mc.ROOT, check=True)
-        binary = mc.ROOT / "target/release/rift"
+    binary = (args.binary or mc.ROOT / "rift").resolve()
+    if not binary.is_file():
+        parser.error(f"Build Rift with make proxy or provide --binary. Missing {binary}")
     runs = mc.CACHE / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="manual-online-", dir=runs))

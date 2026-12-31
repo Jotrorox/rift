@@ -1,0 +1,61 @@
+// Local observers listen to the producer, never to messages received from
+// the broker. Mark recipients at production time so no event is replayed to
+// a newly loaded interpreter, newly installed observer or recovered worker.
+use exec.event
+
+pub const PLAYER_SUBJECT: &[u8] = "rift.events.players"
+// A complete membership change can include 255 distinct 64-byte names,
+// the quotes and comma for each name, and the JSON object around them.
+pub const NOTICE_LIMIT: usize = 20 * 1024
+pub struct Notice { pub script: bool, pub audience: u64, pub subject: [u8; ..128], pub payload: [u8; ..NOTICE_LIMIT] }
+const CAPACITY: usize = 128
+static var NOTICES: [Notice; CAPACITY] = [Notice { script: false, audience: 0, subject: [], payload: [] }; CAPACITY]
+static var HEAD: usize = 0
+static var USED: usize = 0
+static var AUDIENCE: u64 = 0
+static var SCRIPT_OBSERVER: bool = false
+static var OWNER: u32 = 0
+pub static var EVENT_DROPS: u64 = 0
+
+pub fn observe(id: usize, active: bool) {
+    if id > MAX_COMPONENTS { return }
+    if id == 0 {
+        OWNER = event.me()
+        SCRIPT_OBSERVER = active
+        for n in 0..USED { NOTICES[(HEAD + n) % CAPACITY].script = false }
+        return
+    }
+    let bit = (1 as u64) << ((id - 1) as u32)
+    if AUDIENCE & bit != 0 {
+        for n in 0..USED { NOTICES[(HEAD + n) % CAPACITY].audience &= ~bit }
+    }
+    if active { AUDIENCE |= bit } else { AUDIENCE &= ~bit }
+}
+
+pub fn observing() -> bool { SCRIPT_OBSERVER || AUDIENCE != 0 }
+pub fn notices() -> bool { USED != 0 }
+pub fn player_event(body: &[u8]) { local_event(PLAYER_SUBJECT, body) }
+
+pub fn local_event(subject: &[u8], body: &[u8]) {
+    if !observing() { return }
+    if USED == CAPACITY || subject.len() > 128 || body.len() > NOTICE_LIMIT { EVENT_DROPS += 1; return }
+    let notice = &mut NOTICES[(HEAD + USED) % CAPACITY]
+    notice.script = SCRIPT_OBSERVER
+    notice.audience = AUDIENCE
+    notice.subject.clear()
+    notice.subject.extend(subject)
+    notice.payload.clear()
+    notice.payload.extend(body)
+    USED += 1
+    event.wake_set(OWNER)
+}
+
+pub fn take_notice() -> Option<Notice> {
+    while USED > 0 {
+        let i = HEAD
+        HEAD = (HEAD + 1) % CAPACITY
+        USED -= 1
+        if NOTICES[i].script || NOTICES[i].audience != 0 { return Some(NOTICES[i]) }
+    }
+    None
+}

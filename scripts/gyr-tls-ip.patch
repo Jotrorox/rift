@@ -1,0 +1,31 @@
+--- a/tls/tls.gyr
++++ b/tls/tls.gyr
+@@ -914,5 +914,6 @@
+     w8(&mut m, &mut n, 1)
+     w8(&mut m, &mut n, 0)
+-    let sni = if cfg.host.len() > 0 { 9 + cfg.host.len() } else { 0 }
++    // SNI HostName only carries DNS names. Still verify the caller's IP.
++    let sni = if cfg.host.len() > 0 && parse_ip(cfg.host).is_none() { 9 + cfg.host.len() } else { 0 }
+     let extra = if alpn.len() > 0 { 7 + alpn.len() } else { 0 }
+     w16(&mut m, &mut n, sni + extra + 8 + 16 + 7 + 10 + size + (if allow12 { 14 } else { 0 }))
+--- a/tls/x509.gyr
++++ b/tls/x509.gyr
+@@ -10,3 +10,4 @@
+ use std.time
++use std.ipaddr.IpAddr
+ use std.encoding.der.same
+ use std.crypto.rsa.{RSA_KEY, rsa_params, verify_pkcs1_digest}
+@@ -366,5 +367,11 @@
+-// Whether the certificate names host among its subjectAltName's dNSNames
+-// (the subject's common name is not looked at, RFC 6125 §6.4.4).
++// Match the reference identity to a SAN of its own type. An IP
++// literal cannot be authenticated by a textual or wildcard dNSName.
+ pub fn x509_names(cert: &Cert, host: &[u8]) -> bool {
++    if let Some(ip) = parse_ip(host) {
++        return match ip {
++            IpAddr.V4(b) => x509_ip(cert, &b),
++            IpAddr.V6(b) => x509_ip(cert, &b),
++        }
++    }
+     let d = cert.names
+     var at: usize = 0

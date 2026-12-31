@@ -1,0 +1,65 @@
+// Nested inventory entries use resource locations instead of numeric
+// registry IDs. Visit only the recognised stack and spawner containers.
+// An unrelated custom compound containing a field called "id" is opaque.
+use str
+
+enum CavesPath { Tag, List, Stack, Mob }
+struct CavesLevel { kind: CavesPath, remaining: usize }
+
+fn caves_inventory_key(key: &[u8]) -> bool {
+    str.eq(key, "Items") || str.eq(key, "ChargedProjectiles")
+}
+
+fn caves_nested(r: &mut Reader, out: &mut [u8; >..], f: Field, mob: bool) {
+    let save = r.at
+    let end = r.end
+    r.at = f.value
+    r.end = f.stop
+    var mark = f.start
+    var path: [CavesLevel; ..513] = []
+    if f.kind == 9 {
+        if byte(r) == 10 {
+            let count = int32(r)
+            if count < 0 { r.bad = true }
+            path.push(CavesLevel { kind: CavesPath.List, remaining: count as usize })
+        } else { r.at = f.stop }
+    } else {
+        path.push(CavesLevel { kind: if mob { CavesPath.Mob } else { CavesPath.Tag }, remaining: 0 })
+    }
+    while !r.bad && path.len() > 0 {
+        let i = path.len() - 1
+        let kind = path[i].kind
+        if kind == CavesPath.List {
+            if path[i].remaining == 0 { let _ = path.pop(); continue }
+            path[i].remaining -= 1
+            if path.len() == 513 { r.bad = true; break }
+            path.push(CavesLevel { kind: CavesPath.Stack, remaining: 0 })
+            continue
+        }
+        let entry = caves_field(r)
+        if entry.kind == 0 { let _ = path.pop(); continue }
+        let key = field_key(r, entry)
+        if (kind == CavesPath.Stack || kind == CavesPath.Mob) && entry.kind == 8 && str.eq(key, "id") {
+            let name = nbt_string(r)
+            let alias = if kind == CavesPath.Mob { caves_mob_alias(r.source, name) } else { caves_item_alias(r.source, name) }
+            if alias.len() > 0 && !r.bad {
+                out.extend(&r.bytes[mark..entry.value])
+                put_nbt_string(out, alias)
+                mark = r.at
+            }
+        } else if entry.kind == 10 && (kind == CavesPath.Stack && str.eq(key, "tag") ||
+            kind == CavesPath.Tag && str.eq(key, "BlockEntityTag")) {
+            if path.len() == 513 { r.bad = true; break }
+            path.push(CavesLevel { kind: CavesPath.Tag, remaining: 0 })
+        } else if kind == CavesPath.Tag && entry.kind == 9 && caves_inventory_key(key) &&
+            r.at < r.end && r.bytes[r.at] == 10 {
+            skip(r, 1)
+            let count = int32(r)
+            if count < 0 || path.len() == 513 { r.bad = true; break }
+            path.push(CavesLevel { kind: CavesPath.List, remaining: count as usize })
+        } else { caves_skip_field(r, entry) }
+    }
+    if done(r) { out.extend(&r.bytes[mark..r.at]) } else { r.bad = true }
+    r.at = save
+    r.end = end
+}

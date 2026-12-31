@@ -1,0 +1,256 @@
+// A host check must distinguish sockets owned by this running configuration
+// from conflicts. An advisory lock supplies liveness. The atomically replaced
+// record contains digests, never source, environment values or credentials.
+// This also works without an HTTP listener or an operator bearer token.
+use bus
+use bytes
+use cluster
+use collections.vec
+use config
+use control
+use crypto.sha256
+use exec.event
+use fmt
+use hal.timer
+use logger
+use lua
+use managed
+use os.dir
+use os.file
+use os.socket
+use os.stdio
+use os.sys
+use str
+
+pub fn operator_bound(web: bool) -> Option<socket.SocketAddr> {
+    ACTIVE[if web { WEB } else { ADMIN }].bound
+}
+
+// A full deployment can report both game hosts and cluster peers, including
+// per-peer release warnings, alongside all backend and listener digests.
+const FILE_LIMIT: usize = 256 * 1024
+const MAGIC: &[u8] = "RFP2"
+const BINDS: usize = config.MAX_LISTENERS + 7
+const FIELDS: usize = 10
+static RESTART: [&[u8]; FIELDS] = [
+    "listeners", "database", "managed_state", "storage", "messaging", "cluster", "backups",
+    "authentication.online_mode", "managed server identity or host limits", "messaging credentials",
+]
+static var PREPARED_ID: [[u8; 32]; FIELDS] = [[0; 32]; FIELDS]
+static var PUBLISHED_ID: [[u8; 32]; FIELDS] = [[0; 32]; FIELDS]
+static var HELD: [[u8; 32]; ..BINDS] = []
+static var TRACKING: bool = false
+static var LAST_REPORT: [u8; 32] = [0; 32]
+static var PREVIOUS_VALID: bool = true
+
+// Use the same resolved addresses as the listener comparison on reload.
+// The order of keys in the Lua table has no bearing on the result.
+fn listener_digest() -> [u8; 32] {
+    var entries: [[u8; 32]; ..config.MAX_LISTENERS] = []
+    for i in 0..config.NLISTENERS {
+        let l = &config.LISTENERS[i]
+        var entry = sha256.new()
+        sha256.update(&mut entry, &l.name)
+        sha256.update(&mut entry, &bind_id(l.addr, false))
+        entries.push(sha256.finish(&mut entry))
+    }
+    vec.sort(&mut entries[0..entries.len()], fn(a: [u8; 32], b: [u8; 32]) -> bool { str.less(&a, &b) })
+    var state = sha256.new()
+    for entry in entries { sha256.update(&mut state, &entry) }
+    sha256.finish(&mut state)
+}
+
+fn prepare_preflight(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> {
+    PREPARED_ID[0] = listener_digest()
+    for i in 1..7 { PREPARED_ID[i] = cluster.local_digest(m, t, RESTART[i])? }
+    PREPARED_ID[7] = sha256.digest_of(if config.ONLINE { "online" } else { "offline" })
+    PREPARED_ID[8] = managed.launch_digest()
+    PREPARED_ID[9] = bus.grant_digest()
+    Ok(())
+}
+
+pub fn record_path(name: &[u8]) -> [u8; ..RECORD_PATH] {
+    var p: [u8; ..RECORD_PATH] = []
+    p.extend(&record_directory(&config.PATH))
+    if name.len() > 0 { p.push(b'/'); p.extend(name) }
+    p
+}
+
+fn bind_id(addr: socket.SocketAddr, datagram: bool) -> [u8; 32] {
+    let v = fmt.text(n = 96, "{} {}", if datagram { "udp" } else { "tcp" }, addr)
+    sha256.digest_of(v.bytes())
+}
+
+fn encode_record(out: &mut [u8; >..]) {
+    out.extend(MAGIC)
+    for digest in PUBLISHED_ID { out.extend(&digest) }
+    var buf: [u8; 2] = [0; 2]
+    bytes.set_u16be(&mut buf, 0, config.backend_count() as u16)
+    out.extend(&buf)
+    for i in 0..config.NBACKENDS { if config.present(i) { out.extend(&sha256.digest_of(&config.BACKENDS[i].name)) } }
+    let at = out.len()
+    out.extend(&[0, 0])
+    if !cluster.is_witness() {
+        for i in 0..config.NLISTENERS {
+            if let Some(addr) = config.BOUND[i] { out.extend(&bind_id(addr, false)) }
+        }
+        if let Some(addr) = bus.active_address() { out.extend(&bind_id(addr, true)) }
+        if let Some(addr) = cluster.node_listener() { out.extend(&bind_id(addr, true)) }
+    }
+    for i in 0..4 {
+        if let Some(addr) = ACTIVE[i].bound { out.extend(&bind_id(addr, false)) }
+    }
+    if let Some(addr) = cluster.active_address() { out.extend(&bind_id(addr, true)) }
+    bytes.set_u16be(out, at, ((out.len() - at - 2) / 32) as u16)
+}
+
+fn write_record(force: bool) {
+    var health: [u8; >..] = []
+    let ok = cluster.check_health(&mut health)
+    let digest = sha256.digest_of(&health)
+    if !force && str.eq(&LAST_REPORT, &digest) { return }
+    var data: [u8; >..] = []
+    encode_record(&mut data)
+    data.push(if ok { 1 } else { 0 })
+    data.extend(&health)
+    let checksum = sha256.digest_of(&data)
+    data.extend(&checksum)
+    LAST_REPORT = digest
+    if data.len() > FILE_LIMIT || file.write_atomic_mode(&record_path("deployment"), &data, 0x180).is_err() {
+        logger.warn("cannot save the deployment record for strict checks")
+    }
+}
+
+fn publish_preflight() {
+    PUBLISHED_ID = PREPARED_ID
+    if TRACKING { write_record(true) }
+}
+
+async fn monitor(owner: file.File) {
+    while !control.CLOSING {
+        if cluster.monitoring() {
+            await timer.after(500.ms())
+            if !config.PENDING && !control.DRAINING { write_record(false) }
+        } else { await event.pending() }
+    }
+    let _ = file.close(owner)
+}
+
+fn begin_monitor() -> bool {
+    let folder = record_path("")
+    if file.is_link(&folder) { return false }
+    if !file.is_dir(&folder) && (dir.create(&folder).is_err() || file.chmod(&folder, 0x1C0).is_err()) { return false }
+    let path = record_path("running")
+    if file.is_link(&path) || (file.exists(&path) && !file.is_file(&path)) { return false }
+    let owner = match file.open_with(&path, sys.O_RDWR | sys.O_CREAT | sys.O_NONBLOCK, 0x180) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    if !file.try_lock(&owner).unwrap_or(false) {
+        let _ = file.close(owner)
+        return false
+    }
+    if let Err(busy) = spawn monitor(owner) {
+        let _ = file.close(busy.owner)
+        return false
+    }
+    TRACKING = true
+    write_record(true)
+    true
+}
+
+pub fn track_deployment() {
+    if config.PATH.len() == 0 { return }
+    if !VOLATILE && !LIVE.records.memory && !begin_monitor() { logger.warn("cannot track this deployment for strict checks") }
+    // Binding gameplay listeners and starting managed games may still fail
+    // after Lua has published. Archive the startup version only when ready.
+    // With no operator listeners, keep history if the host allows writes.
+    if cluster.distributed() { return }
+    if !has_records() && !init_records(&config.PATH) { return }
+    if !stage_history(&ACTIVE_SOURCE) { logger.warn("cannot archive the active configuration") }
+    finish_history(true)
+}
+
+fn incompatible(setting: &[u8], running: bool) {
+    fmt.eprintln("rift: {}: changing {} since the last deployment requires a restart", if running { "error" } else { "warning" }, setting)
+    if running { PREVIOUS_VALID = false }
+}
+
+fn compare(data: &[u8], running: bool) -> Result<bool, bytes.Error> {
+    if data.len() < 36 { return Ok(false) }
+    let end = data.len() - 32
+    let body = &data[0..end]
+    if !str.eq(&sha256.digest_of(body), &data[end..data.len()]) { return Ok(false) }
+    var r = bytes.reader(body)
+    let version = r.read_bytes(4)?
+    let prior = str.eq(version, "RFP1")
+    if !prior && !str.eq(version, MAGIC) { return Ok(false) }
+    for i in 0..FIELDS {
+        if !str.eq(r.read_bytes(32)?, &PREPARED_ID[i]) { incompatible(RESTART[i], running) }
+    }
+    let n = r.read_u16be()? as usize
+    if n > config.MAX_BACKENDS { return Ok(false) }
+    // A static backend can retire without invalidating existing sessions.
+    // The managed launch and replicated queue digests guard fixed layouts.
+    let _ = r.read_bytes(n * 32)?
+    let count = if prior { r.read_u8()? as usize } else { r.read_u16be()? as usize }
+    if count > BINDS { return Ok(false) }
+    for _ in 0..count {
+        let raw = r.read_bytes(32)?
+        var key: [u8; 32] = [0; 32]
+        for j in 0..32 { key[j] = raw[j] }
+        if running { HELD.push(key) }
+    }
+    let healthy = r.read_u8()?
+    if healthy > 1 { return Ok(false) }
+    let report = r.read_bytes(r.remaining())?
+    for c in report { if c != 10 && (c < 32 || c > 126) { return Ok(false) } }
+    if running {
+        if healthy == 0 { PREVIOUS_VALID = false }
+        if report.len() > 0 { stdio.err(report) }
+    }
+    Ok(true)
+}
+
+fn held_lock() -> Option<bool> {
+    let path = record_path("running")
+    if file.is_link(&path) || !file.is_file(&path) { return None }
+    let f = match file.open(&path) { Ok(f) => f, Err(_) => return None }
+    let free = file.try_lock_shared(&f)
+    let _ = file.close(f)
+    match free { Ok(b) => Some(!b), Err(_) => None }
+}
+
+pub fn strict_reload() -> bool {
+    if memory_records() { return true }
+    let path = record_path("deployment")
+    if file.is_link(&record_path("")) || file.is_link(&path) { return invalid("refusing symlinked deployment records") }
+    if let Err(e) = file.lstat(&path) {
+        if e.code != sys.ENOENT { return invalid("cannot inspect the deployment record") }
+        fmt.println("rift: no previous deployment found for reload checks")
+        return true
+    }
+    let running = match held_lock() { Some(b) => b, None => return invalid("cannot inspect the deployment lock") }
+    if !file.is_file(&path) { return invalid("invalid deployment record") }
+    var f = match file.open(&path) { Ok(f) => f, Err(_) => return invalid("cannot read the deployment record") }
+    var buf: [u8; FILE_LIMIT + 1] = [0; FILE_LIMIT + 1]
+    let n = file.read_all(&mut f, &mut buf).unwrap_or(buf.len())
+    let _ = file.close(f)
+    HELD.clear()
+    if n > FILE_LIMIT || !compare(&buf[0..n], running).unwrap_or(false) { return invalid("corrupt deployment record") }
+    fmt.println("rift: checked {} deployment for reload compatibility", if running { "running" } else { "last" })
+    PREVIOUS_VALID
+}
+
+pub fn strict_bind_held(addr: socket.SocketAddr, datagram: bool) -> bool {
+    if HELD.len() == 0 || addr.port == 0 { return false }
+    let id = bind_id(addr, datagram)
+    for held in HELD { if str.eq(&id, &held) { return true } }
+    false
+}
+
+pub fn check_service(index: usize) -> Option<socket.SocketAddr> {
+    NEXT.services[index].addr
+}
+
+pub fn has_owner() -> bool { HELD.len() > 0 }

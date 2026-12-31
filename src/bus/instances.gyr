@@ -1,0 +1,263 @@
+// Server identities are independent of operator-defined principals. Only
+// the owner of the launch publishes a credential digest, and revocation
+// invalidates established connections before a slot can be reused.
+use config
+use crypto.hkdf
+use crypto.sha256
+use exec.event
+use fmt
+use lua
+use lua.HostValue
+use managed
+use os.socket
+use str
+
+const TOTAL: usize = IDENTITIES + config.MAX_BACKENDS
+static var INSTANCES: [Principal; config.MAX_BACKENDS] = [ANONYMOUS; config.MAX_BACKENDS]
+static var PROPOSED: [Principal; config.MAX_BACKENDS] = [ANONYMOUS; config.MAX_BACKENDS]
+static var ISSUED: [bool; config.MAX_BACKENDS] = [false; config.MAX_BACKENDS]
+static var EPOCHS: [u64; config.MAX_BACKENDS] = [0; config.MAX_BACKENDS]
+static var ADVERTISED: [u8; ..255] = []
+static var HOST: [u8; ..255] = []
+
+fn backend_grants(p: &mut Principal) -> bool {
+    let sends: [&[u8]; 12] = [
+        "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
+        "rift.perms.groups.get", "rift.perms.group.get", "rift.perms.context", "rift.perms.register",
+        "rift.perms.command", "rift.perms.apply", "rift.network.*", "rift.server.state",
+    ]
+    let receives: [&[u8]; 4] = ["rift.perms.update", "rift.perms.update.>", "rift.events.permissions", "rift.perms.changes"]
+    for grant in sends { if !add_grant(&mut p.publish, grant) { return false } }
+    for grant in receives { if !add_grant(&mut p.subscribe, grant) { return false } }
+    true
+}
+
+// What checks on a backend need at least. An operator who wrote a grant
+// list without the preset has left out /perms and network requests.
+fn replica_grants(p: &mut Principal) -> bool {
+    let sends: [&[u8]; 6] = [
+        "rift.perms.revision", "rift.perms.hello", "rift.perms.subject.get", "rift.perms.subject.batch",
+        "rift.perms.groups.get", "rift.perms.group.get",
+    ]
+    for grant in sends { if !add_grant(&mut p.publish, grant) { return false } }
+    add_grant(&mut p.subscribe, "rift.perms.update") && add_grant(&mut p.subscribe, "rift.perms.update.>")
+}
+
+fn read_grants(m: &mut lua.VM, t: HostValue, p: &mut Principal) -> Result<bool, lua.Error> {
+    let v = lua.get_field(m, t, "preset")?
+    if !nil(v) {
+        if !str.eq(lua.value_bytes(m, v)?, "backend") || !str.starts_with(&p.name, "server.") || p.name.len() <= 7 {
+            return Ok(bad("preset must be backend on a server.NAME principal"))
+        }
+        if !backend_grants(p) { return Ok(false) }
+    }
+    Ok(grants(m, t, "publish", &mut p.publish)? && grants(m, t, "subscribe", &mut p.subscribe)?)
+}
+
+pub fn clear_candidates() {
+    WANTED = false
+    for i in 0..config.MAX_BACKENDS {
+        if PROPOSED[i].name.len() != 0 { PROPOSED[i] = ANONYMOUS }
+    }
+}
+
+pub fn instance_settings(m: &mut lua.VM, t: HostValue, i: usize, name: &[u8], stage: bool = true) -> Result<bool, lua.Error> {
+    let item = lua.get_field(m, t, "messaging")?
+    let permissions = wants_permissions(m, t)?
+    if nil(item) && !permissions { return Ok(true) }
+    if let HostValue.Bool(false) = item {
+        return Ok(!permissions || bad("permissions = true needs the server's messaging, which is set to false"))
+    }
+    let result = instance_grants(m, item, i, name, permissions)
+    if permissions && stage { WANTED = true }
+    // Validate shared launch settings on an ingress without provisioning
+    // an automatic login or requiring an instance listener there.
+    if !stage { PROPOSED[i] = ANONYMOUS }
+    result
+}
+
+fn instance_grants(m: &mut lua.VM, item: HostValue, i: usize, name: &[u8], permissions: bool) -> Result<bool, lua.Error> {
+    let allowed: [&[u8]; 3] = ["preset", "publish", "subscribe"]
+    if !nil(item) && !fields(m, item, &allowed, "instance messaging")? { return Ok(false) }
+    if name.len() > NAME - 7 || !valid_name(name) { return Ok(bad("invalid instance name")) }
+    let p = &mut PROPOSED[i]
+    principal_rows(p, MANUAL_ROWS * 2 + INSTANCE_STAGE * INSTANCE_ROWS + i * 2)
+    p.name.extend("server.")
+    p.name.extend(name)
+    if nil(item) {
+        if !backend_grants(p) { return Ok(false) }
+    } else if !read_grants(m, item, p)? || permissions && !replica_grants(p) { return Ok(false) }
+    var private: [u8; ..SUBJECT] = []
+    private.extend("_INBOX.")
+    private.extend(&p.name)
+    private.extend(".>")
+    for j in 0..p.subscribe.count {
+        let grant = grant_at(&p.subscribe, j)
+        if intersects(&grant, "_INBOX.>") && !covers(&private, &grant) {
+            return Ok(bad("instances may subscribe only to their own inbox"))
+        }
+    }
+    if !add_grant(&mut p.publish, "_INBOX.>") || !add_grant(&mut p.publish, SERVER_STATE) ||
+        !add_grant(&mut p.subscribe, &private) { return Ok(bad("too many instance grants")) }
+    Ok(true)
+}
+
+fn validate_instances() -> bool {
+    var count: usize = 0
+    for i in 0..config.MAX_BACKENDS {
+        if PROPOSED[i].name.len() == 0 { continue }
+        count += 1
+        for j in 0..NEXT.principals.len() {
+            if str.eq(&PROPOSED[i].name, &NEXT.principals[j].name) { return bad("duplicate manual and automatic server login") }
+        }
+        if INITIALIZED && ISSUED[i] && INSTANCES[i].name.len() == 0 { return bad("restart the server before adding messaging") }
+    }
+    if NEXT.listen.len() == 0 && count != 0 { return bad("instance messaging requires messaging.listen") }
+    if NEXT.listen.len() > 0 && count == 0 && NEXT.principals.len() == 0 { return bad("no principal configured") }
+    true
+}
+
+fn commit_instances() {
+    for i in 0..config.MAX_BACKENDS {
+        let p = &mut INSTANCES[i]
+        let q = &PROPOSED[i]
+        if p.name.len() == 0 && q.name.len() == 0 { continue }
+        if !str.eq(&p.name, &q.name) {
+            revoke_login(i)
+            drop_remote_login(i)
+        } else if !same_grants(&p.publish, &q.publish) || !same_grants(&p.subscribe, &q.subscribe) {
+            // A live owner can already have supplied the verifier for
+            // this grant set. Detached authority needs a new delegation.
+            if ROUTES[i] != 0 && KEEPERS[i].port != 0 { drop_remote_login(i) } else { expire_sessions(i) }
+        }
+        let token = p.token
+        INSTANCES[i] = PROPOSED[i]
+        INSTANCES[i].token = token
+        update_export(i)
+    }
+    INSTANCE_STAGE = 1 - INSTANCE_STAGE
+}
+
+fn principal_at(id: usize) -> &Principal {
+    if id < IDENTITIES { return &LIVE.principals[id] }
+    &INSTANCES[id - IDENTITIES]
+}
+
+fn instance_token(token: &[u8], digest: &[u8]) -> Option<usize> {
+    // The public routing hint selects one verifier. Check the digest of
+    // the *entire* login, so altering the hint never changes its authority.
+    if token.len() < 70 || !str.starts_with(token, "ri2.") || token[token.len() - 65] != b'.' { return None }
+    let i = match config.backend(&token[4..token.len() - 65]) { Some(j) => j, None => return None }
+    if (ISSUED[i] && hkdf.ct_eq(&INSTANCES[i].token, digest) && managed.owns(i)) || failover_token(i, digest) {
+        return Some(IDENTITIES + i)
+    }
+    None
+}
+
+// Capture the generation without side effects. An expiry racing a login
+// must never issue a ticket for the generation after revocation.
+fn epoch(id: usize) -> u64 {
+    if id < IDENTITIES { 0 } else { EPOCHS[id - IDENTITIES] }
+}
+
+fn session_access(id: usize, generation: u64) -> Access {
+    if id < IDENTITIES { return Access.Granted }
+    let i = id - IDENTITIES
+    if EPOCHS[i] != generation { return Access.Withdrawn }
+    if ISSUED[i] { return if managed.owns(i) { Access.Granted } else { Access.Withdrawn } }
+    remote_login(i)
+}
+
+fn valid_epoch(id: usize, generation: u64) -> bool {
+    session_access(id, generation) == Access.Granted
+}
+
+fn expire_sessions(i: usize) {
+    EPOCHS[i] += 1
+    event.wake()
+}
+
+pub fn revoke_login(i: usize) {
+    if !ISSUED[i] { return }
+    ISSUED[i] = false
+    KEEPERS[i] = NO_KEEPER
+    VERIFIERS[i] = [0; 32]
+    INSTANCES[i].token = [0; 32]
+    expire_sessions(i)
+}
+
+pub fn issue_login(i: usize, token: &[u8]) {
+    revoke_login(i)
+    drop_remote_login(i)
+    INSTANCES[i].token = sha256.digest_of(token)
+    ISSUED[i] = true
+    update_export(i)
+}
+
+pub fn instance_enabled(i: usize) -> bool { INSTANCES[i].name.len() != 0 }
+
+fn remember_bound(addr: socket.SocketAddr) {
+    ADVERTISED.clear()
+    HOST.clear()
+    if LIVE.advertise.len() != 0 {
+        ADVERTISED.extend(&LIVE.advertise)
+        HOST.extend(config.host_part(&LIVE.advertise).unwrap_or("localhost"))
+    } else {
+        let zeros: [u8; 16] = [0; 16]
+        var local = addr
+        match addr.ip {
+            socket.IpAddr.V4(b) => if str.eq(&b, &zeros[0..4]) { local.ip = socket.IpAddr.V4([127, 0, 0, 1]) },
+            socket.IpAddr.V6(b) => if str.eq(&b, &zeros) {
+                var ip: [u8; 16] = [0; 16]
+                ip[15] = 1
+                local.ip = socket.IpAddr.V6(ip)
+            },
+        }
+        ADVERTISED.extend(fmt.text(n = 255, "{}", local).bytes())
+        HOST.extend("localhost")
+    }
+    broker_addresses()
+    if LIVE.server_name.len() != 0 { HOST.clear(); HOST.extend(&LIVE.server_name) }
+}
+
+pub fn instance_address() -> &[u8] { &ADVERTISED }
+pub fn instance_host() -> &[u8] { &HOST }
+pub fn instance_cert() -> &[u8] { if LIVE.ca.len() > 0 { &LIVE.ca } else { &LIVE.certificate } }
+
+pub fn reserved_logins() -> usize { LIVE.principals.len() }
+
+pub fn can_name_instance(i: usize, name: &[u8]) -> bool {
+    if !instance_enabled(i) { return true }
+    if name.len() > NAME - 7 || !valid_name(name) { return false }
+    let principal = fmt.text(n = 64, "server.{}", name)
+    for j in 0..LIVE.principals.len() {
+        if str.eq(&LIVE.principals[j].name, principal.bytes()) { return false }
+    }
+    true
+}
+
+// A replacement server must not inherit credentials or inbox access from
+// the previous occupant of its endpoint. The broad, generated private
+// grant covers any narrower subscriptions to the old private inbox.
+pub fn rename_instance(i: usize, name: &[u8]) {
+    if !instance_enabled(i) { return }
+    revoke_login(i)
+    drop_remote_login(i)
+    let p = &mut INSTANCES[i]
+    p.name = []
+    p.name.extend("server.")
+    p.name.extend(name)
+    var grants_ = NO_GRANTS
+    grants_.row = RENAME_ROW
+    for j in 0..p.subscribe.count {
+        let grant = grant_at(&p.subscribe, j)
+        if !intersects(&grant, "_INBOX.>") && !add_grant(&mut grants_, &grant, false) {
+            p.subscribe.count = 0
+            p.subscribe.first.clear()
+            return
+        }
+    }
+    let private = fmt.text(n = 80, "_INBOX.{}.>", &p.name)
+    if !add_grant(&mut grants_, private.bytes()) { p.subscribe.count = 0; p.subscribe.first.clear(); return }
+    replace_grants(&mut p.subscribe, grants_)
+}

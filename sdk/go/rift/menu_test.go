@@ -96,7 +96,7 @@ func TestMenuEnums(t *testing.T) {
 			t.Errorf("click %d: name %q parses to %d", c, c.String(), got)
 		}
 	}
-	for r := CloseReasonPlayer; r <= CloseReasonDisconnect; r++ {
+	for r := CloseReasonPlayer; r <= CloseReasonQuit; r++ {
 		if got := parseCloseReason(r.String()); got != r || r.String() == "" {
 			t.Errorf("reason %d: name %q parses to %d", r, r.String(), got)
 		}
@@ -104,7 +104,8 @@ func TestMenuEnums(t *testing.T) {
 	if parseClick("triple") != ClickOther || parseCloseReason("lava") != CloseReasonOther || ClickOther.String() != "" {
 		t.Error("an unknown name is not the Other case")
 	}
-	if ClickShiftLeft.String() != "shift_left" || CloseReasonDisconnect.String() != "disconnect" {
+	if ClickShiftLeft.String() != "shift_left" || CloseReasonQuit.String() != "quit" ||
+		CloseReasonButton.String() != "button" || CloseReasonBackend.String() != "backend" {
 		t.Error("wrong host spelling")
 	}
 }

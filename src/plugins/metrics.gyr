@@ -1,0 +1,135 @@
+// Fixed label sets keep a plugin from creating an unbounded number of
+// series. Charge a waited call once, including time queued and deferred.
+// Observer counters describe admission to the mailbox, not execution.
+use component_io as ipc
+use config
+use os.clock
+use str
+
+const METRIC_WORK: usize = ipc.JOB_DONE + 1
+const METRIC_HOOKS: usize = METRIC_WORK + 1
+const SUCCESS: usize = 0
+const ERROR: usize = 1
+const TIMEOUT: usize = 2
+const QUEUED: usize = 3
+const DROPPED: usize = 4
+const OUTCOMES: [&[u8]; 5] = ["ok", "error", "timeout", "queued", "dropped"]
+const UPPER_US: [u64; 14] = [500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000]
+const UPPER: [&[u8]; 14] = ["0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10"]
+
+struct Measurements { calls: [u64; 5], buckets: [u64; 14], count: u64, micros: u64 }
+const NO_MEASUREMENTS: Measurements = Measurements { calls: [0; 5], buckets: [0; 14], count: 0, micros: 0 }
+static var MEASURED: [[Measurements; METRIC_HOOKS]; MAX] = [[NO_MEASUREMENTS; METRIC_HOOKS]; MAX]
+
+fn hook_label(kind: usize) -> &[u8] {
+    match kind {
+        ipc.CONSOLE => "console",
+        ipc.JOB_DONE => "job-done",
+        METRIC_WORK => "work",
+        _ => ipc.HOOKS[kind],
+    }
+}
+
+fn observer_metric(i: usize, kind: usize, accepted: bool) {
+    if i < MAX && kind < METRIC_HOOKS { MEASURED[i][kind].calls[if accepted { QUEUED } else { DROPPED }] += 1 }
+}
+
+fn call_metric(i: usize, kind: usize, since: u64, outcome: usize) {
+    if i >= MAX || kind >= METRIC_HOOKS { return }
+    let elapsed = clock.monotonic_us() - since
+    let m = &mut MEASURED[i][kind]
+    m.calls[outcome] += 1
+    m.count += 1
+    m.micros += elapsed
+    for b in 0..UPPER_US.len() { if elapsed <= UPPER_US[b] { m.buckets[b] += 1 } }
+}
+
+fn record_request(k: usize) {
+    let q = &REQUESTS[k]
+    let i = q.owner
+    if i >= MAX || q.caller == 0 || q.tag != ipc.CALL { return }
+    let kind = q.kind as usize
+    let outcome = if q.bad { ERROR } else if q.expired || q.state != Status.Done { TIMEOUT } else if q.action == ipc.FAIL { ERROR } else { SUCCESS }
+    call_metric(i, kind, q.since, outcome)
+}
+
+fn metric_labels(out: &mut [u8; >..], i: usize, kind: usize) {
+    out.extend("{plugin=\"")
+    out.extend(&LIVE[i].name)
+    if kind < METRIC_HOOKS {
+        out.extend("\",hook=\"")
+        out.extend(hook_label(kind))
+    }
+    out.push(b'"')
+}
+
+fn metric_count(out: &mut [u8; >..], count: u64) {
+    out.extend("} ")
+    str.push_u64(out, count)
+    out.push(b'\n')
+}
+
+fn histogram(out: &mut [u8; >..], i: usize, kind: usize, m: &Measurements) {
+    for b in 0..UPPER.len() {
+        out.extend("rift_plugin_call_seconds_bucket")
+        metric_labels(out, i, kind)
+        out.extend(",le=\"")
+        out.extend(UPPER[b])
+        out.push(b'"')
+        metric_count(out, m.buckets[b])
+    }
+    out.extend("rift_plugin_call_seconds_bucket")
+    metric_labels(out, i, kind)
+    out.extend(",le=\"+Inf\"")
+    metric_count(out, m.count)
+    out.extend("rift_plugin_call_seconds_sum")
+    metric_labels(out, i, kind)
+    out.extend("} ")
+    str.push_u64(out, m.micros / 1000000)
+    out.push(b'.')
+    var divisor: u64 = 100000
+    while divisor > 0 {
+        out.push(b'0' + ((m.micros / divisor) % 10) as u8)
+        divisor /= 10
+    }
+    out.extend("\nrift_plugin_call_seconds_count")
+    metric_labels(out, i, kind)
+    metric_count(out, m.count)
+}
+
+pub fn metrics(out: &mut [u8; >..]) {
+    out.extend("# TYPE rift_plugin_calls_total counter\n")
+    for i in &ORDER {
+        for kind in 0..METRIC_HOOKS {
+            for j in 0..OUTCOMES.len() {
+                let count = MEASURED[i][kind].calls[j]
+                if count == 0 { continue }
+                out.extend("rift_plugin_calls_total")
+                metric_labels(out, i, kind)
+                out.extend(",outcome=\"")
+                out.extend(OUTCOMES[j])
+                out.push(b'"')
+                metric_count(out, count)
+            }
+        }
+    }
+    out.extend("# TYPE rift_plugin_call_seconds histogram\n")
+    for i in &ORDER {
+        for kind in 0..METRIC_HOOKS {
+            let m = &MEASURED[i][kind]
+            if m.count != 0 { histogram(out, i, kind, m) }
+        }
+    }
+    out.extend("# TYPE rift_plugin_restarts_total counter\n")
+    for i in &ORDER {
+        out.extend("rift_plugin_restarts_total")
+        metric_labels(out, i, METRIC_HOOKS)
+        metric_count(out, config.COMPONENTS[i].restarts)
+    }
+    out.extend("# TYPE rift_plugin_up gauge\n")
+    for i in &ORDER {
+        out.extend("rift_plugin_up")
+        metric_labels(out, i, METRIC_HOOKS)
+        metric_count(out, if config.COMPONENTS[i].running { 1 } else { 0 })
+    }
+}

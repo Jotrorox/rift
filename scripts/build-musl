@@ -1,0 +1,47 @@
+#!/bin/sh
+# Keep the normal compiler and stdlib preparation shared with the Make targets.
+set -eu
+case "${1-}" in
+    linux-x86_64|linux-aarch64) host=$1 ;;
+    *) echo "usage: scripts/build-musl linux-{x86_64,aarch64} OUT [PROGRAM]" >&2; exit 2 ;;
+esac
+test "$#" -ge 2 && test "$#" -le 3 && test -n "$2" || { echo "Provide an output directory." >&2; exit 2; }
+out=$2
+case "${3-all}" in
+    all) set -- rift rift-component rift-database ;;
+    rift|rift-component|rift-database) set -- "$3" ;;
+    *) echo "Unknown program: $3" >&2; exit 2 ;;
+esac
+if [ -z "${GYR:-}" ]; then
+    ./scripts/bootstrap-gyr
+    GYR=$(./scripts/bootstrap-gyr --path)
+fi
+if [ -z "${STD:-}" ]; then
+    ./scripts/prepare-std "$GYR"
+    STD=$PWD/build/.rift-std/std
+fi
+# A custom compiler installation may set GYR_LIB. After preparation the
+# component must use the sibling library with Rift's WASI extensions.
+if [ "$STD" = "$PWD/build/.rift-std/std" ]; then
+    export GYR_LIB="$PWD/build/.rift-std/lib"
+fi
+python=${PYTHON:-python3}
+zig=${ZIG:-zig}
+"$zig" version >/dev/null
+mkdir -p "$out"
+work=$(mktemp -d "$out/.musl.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+for name do
+    case "$name" in
+        rift) project=. ;;
+        rift-component) project=components ;;
+        rift-database) project=database ;;
+    esac
+    "$GYR" build --release --locked --std "$STD" --host "$host" \
+        --wake "${LINUX_WAKE:-epoll}" -o "$work/input" "$project"
+    "$python" scripts/link-musl.py "$host" "$work/input" "$work/$name" --zig "$zig"
+done
+for name do
+    mv -f "$work/$name" "$out/$name"
+done

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.jotrorox.rift.permissions.Actor;
+import io.github.jotrorox.rift.permissions.Resolver;
 import io.github.jotrorox.rift.permissions.CompiledSubject;
 import io.github.jotrorox.rift.permissions.CompiledSubject.Entry;
 import io.github.jotrorox.rift.permissions.CompiledSubject.EntryKind;
@@ -79,7 +80,11 @@ class ReplicaTest {
         replica.syncRevision(1);
         PermissionChangeEvent withGroups = new PermissionChangeEvent(2, 0, Actor.SYSTEM, null, List.of(), false,
                 List.of(), List.of("vip"));
-        assertEquals(new UpdateOutcome.Applied(List.of(), true), replica.applyUpdate(withGroups));
+        replica.insert(subject(1, 1, true));
+        assertEquals(new UpdateOutcome.Applied(List.of(uuid(1)), true), replica.applyUpdate(withGroups));
+        var truncated = new PermissionChangeEvent(3, 0, Actor.SYSTEM, null, List.of(), false,
+                List.of(), List.of(), true);
+        assertEquals(new UpdateOutcome.Gap(List.of(uuid(1))), replica.applyUpdate(truncated));
     }
 
     @Test

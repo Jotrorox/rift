@@ -1,0 +1,106 @@
+// Item display names, entity names, objective displays and team strings
+// cross the section-sign/JSON boundary. Keep literal ampersands intact.
+use str
+use str.utf8
+use wire
+
+const FLATTEN_COLORS: [u8] = "0123456789abcdef"
+
+fn flatten_prefix_color(prefix: &[u8]) -> u8 {
+    var color: u8 = 21
+    for i in 2..prefix.len() {
+        if prefix[i - 2] != 194 || prefix[i - 1] != 167 { continue }
+        let code = prefix[i] | 32
+        if code == b'r' { color = 21 }
+        if let Some(index) = str.find(&FLATTEN_COLORS, code) { color = index as u8 }
+    }
+    color
+}
+
+// Measure and truncate at UTF-16 boundaries. A dangling formatting marker
+// must not absorb the first character of a player's name after a prefix.
+fn flatten_truncate(s: &[u8], limit: usize) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < s.len() && n < limit {
+        let (cp, width) = match utf8.decode(&s[i..s.len()]) { Some(v) => v, None => break }
+        if cp > 65535 { n += 1 }
+        if n == limit || cp == 167 && n + 1 == limit { break }
+        n += 1
+        i += width
+    }
+    i
+}
+
+fn flatten_text(r: &mut Reader, text: &[u8], json: bool, named: bool, limit: usize = 32767, color: u8 = 255) {
+    if r.bad || r.suppress { return }
+    var result: [u8; >..] = []
+    if json { flatten_as_json(&mut result, text) } else { flatten_as_plain(&mut result, text) }
+    let n = if json { result.len() } else { flatten_truncate(&result, limit) }
+    if named {
+        if n > 65535 { r.bad = true; return }
+        put_nbt_string(r.out, &result[0..n])
+    } else if color < 16 {
+        wire.put_varint(r.out, (n + 3) as i32)
+        r.out.extend(&result[0..n])
+        r.out.extend(&[194, 167, FLATTEN_COLORS[color as usize]])
+    } else { wire.put_string(r.out, &result[0..n]) }
+}
+
+fn flatten_plain(r: &mut Reader, text: &[u8]) {
+    flatten_text(r, text, false, false)
+}
+
+fn flatten_score(r: &mut Reader, id: u8) {
+    let old = r.source == 340
+    let team = id == 71
+    r.out.push(if old { id } else if team { 68 } else { 66 })
+    let _ = string(r, 64)
+    let action = byte(r)
+    if action > (if team { 4 } else { 2 }) { r.bad = true; return }
+    if action == 0 || action == 2 {
+        flush_to(r, r.at)
+        let display = string(r, if old { 128 } else { 262144 })
+        flatten_text(r, display, old, false, 32)
+        if !team {
+            if old {
+                r.out.push(if flatten_equal(string(r, 64), "hearts") { 1 } else { 0 })
+            } else {
+                wire.put_string(r.out, if vint(r) == 1 { "hearts" } else { "integer" })
+            }
+        } else if old {
+            let prefix = string(r, 64)
+            let suffix = string(r, 64)
+            let at = r.at
+            skip(r, 1)
+            let _ = string(r, 160)
+            let _ = string(r, 160)
+            r.out.extend(&r.bytes[at..r.at])
+            let color = byte(r)
+            r.out.push(if color < 16 { color } else { flatten_prefix_color(prefix) })
+            flatten_text(r, prefix, true, false)
+            flatten_text(r, suffix, true, false)
+        } else {
+            let at = r.at
+            skip(r, 1)
+            let _ = string(r, 160)
+            let _ = string(r, 160)
+            let stop = r.at
+            let raw = vint(r)
+            let color: u8 = if raw >= 0 && raw < 16 { raw as u8 } else { 255 }
+            let prefix = string(r, 262144)
+            let suffix = string(r, 262144)
+            flatten_text(r, prefix, false, false, if color < 16 { 14 } else { 16 }, color)
+            flatten_text(r, suffix, false, false, 16)
+            r.out.extend(&r.bytes[at..stop])
+            r.out.push(color)
+        }
+        r.mark = r.at
+    }
+    if team && (action == 0 || action == 3 || action == 4) {
+        for _i in 0..count(r) {
+            let _ = string(r, 160)
+            if r.bad { return }
+        }
+    }
+}

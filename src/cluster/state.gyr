@@ -1,0 +1,316 @@
+// Replicated operator settings. Commands are accepted asynchronously and
+// visible only after the consensus owner has applied the committed entry.
+use bus
+use bytes
+use config
+use control
+use managed
+use policy
+use str
+use str.utf8
+
+// Custom values must never consume the space for maintenance or drains.
+// Each slot can have both a stable group alias and a numbered occupant.
+const SHARED_KEYS: usize = 128
+const CONTROL_KEYS: usize = 1 + 2 * config.MAX_BACKENDS
+const KEYS: usize = SHARED_KEYS + CONTROL_KEYS
+const VALUE: usize = 1024
+const CHANGE: usize = VALUE + 69
+const ASSIGN: u8 = 1
+const ACCESS: u8 = 2
+const ADMISSION: u8 = 3
+const VERSION: [u8] = "RCSC"
+static var COMPACT_NOW: bool = false
+static var LEGACY_ADMISSION: u64 = 0
+struct Entry { key: [u8; ..64], value: [u8; ..VALUE] }
+// The committed vectors are reconstructed together on snapshot install.
+// Keep them separate from speculative requests and per-connection state.
+struct Committed {
+    entries: [Entry; ..KEYS],
+    permissions: [u8; ..PERMISSION_LIMIT], advertised: [u8; ..255],
+}
+static var IMAGE: Committed = Committed { entries: [], permissions: [], advertised: [] }
+static var REQUESTS: [[u8; ..CHANGE]; ..64] = []
+static var LEADER: usize = 0
+static var TERM: u64 = 0
+static var APPLIED: u64 = 0
+static var COMPACTED: u64 = 0
+
+pub fn get(key: &[u8]) -> Option<&[u8]> {
+    if DIVERGED != 0 { return None }
+    committed_value(key)
+}
+
+fn committed_value(key: &[u8]) -> Option<&[u8]> {
+    for i in 0..IMAGE.entries.len() {
+        if equal_bytes(&IMAGE.entries[i].key, key) { return Some(&IMAGE.entries[i].value) }
+    }
+    None
+}
+
+fn state_json(out: &mut [u8; >..]) {
+    out.push(b'{')
+    for i in 0..IMAGE.entries.len() {
+        if i != 0 { out.push(b',') }
+        quoted(out, &IMAGE.entries[i].key)
+        out.push(b':')
+        quoted(out, &IMAGE.entries[i].value)
+    }
+    out.push(b'}')
+}
+
+fn cordon_generation(value: &[u8]) -> Option<u64> {
+    if equal_bytes(value, "on") || equal_bytes(value, "off") { return Some(0) }
+    let (state, raw) = match str.split_once(value, b':') { Some(v) => v, None => return None }
+    if !equal_bytes(state, "on") && !equal_bytes(state, "off") { return None }
+    let id = str.parse_u64(raw).unwrap_or(0)
+    if id == 0 { None } else { Some(id) }
+}
+
+fn valid_change(key: &[u8], value: &[u8]) -> bool {
+    if !bus.valid_name(key) || !utf8.valid(value) || value.len() > VALUE { return false }
+    if str.starts_with(key, "control.") {
+        if equal_bytes(key, "control.maintenance") { return equal_bytes(value, "on") || equal_bytes(value, "off") }
+        if key.len() <= 15 { return false }
+        let id = match cordon_generation(value) { Some(v) => v, None => return false }
+        return str.starts_with(key, "control.cordon.") || id != 0 && str.starts_with(key, "control.member.")
+    }
+    true
+}
+
+pub fn set(key: &[u8], value: &[u8]) -> bool {
+    !str.starts_with(key, "control.") && propose(key, value)
+}
+
+fn propose(key: &[u8], value: &[u8]) -> bool {
+    if LIVE.store.len() == 0 || !recent_quorum() || !valid_change(key, value) { return false }
+    if LEADER != LIVE.id {
+        let peer = match member(label(LEADER)) { Some(x) => x, None => return false }
+        return bus.send_action(peer, "propose", key, value)
+    }
+    enqueue(key, value)
+}
+
+// Short log entries use the same u16 length prefix as bus.read_string.
+// Build directly in the bounded proposal buffer.
+fn command_string(out: &mut [u8; ..CHANGE], value: &[u8]) {
+    out.push((value.len() >> 8) as u8)
+    out.push(value.len() as u8)
+    out.extend(value)
+}
+
+fn key_room(key: &[u8], pending: usize) -> bool {
+    let operator = str.starts_with(key, "control.")
+    let limit = if operator { CONTROL_KEYS } else { SHARED_KEYS }
+    if IMAGE.entries.len() + pending < limit { return true }
+    var used: usize = 0
+    for row in &IMAGE.entries {
+        if str.starts_with(&row.key, "control.") == operator { used += 1 }
+    }
+    used + pending < limit
+}
+
+fn enqueue(key: &[u8], value: &[u8]) -> bool {
+    if LIVE.store.len() == 0 || LEADER != LIVE.id || !recent_quorum() || REQUESTS.len() == 64 || !valid_change(key, value) { return false }
+    // Reserve room conservatively for other queued insertions.
+    if value.len() != 0 && !key_room(key, REQUESTS.len()) && get(key).is_none() { return false }
+    var entry: [u8; ..CHANGE] = []
+    entry.push(ASSIGN)
+    command_string(&mut entry, key)
+    command_string(&mut entry, value)
+    REQUESTS.push(entry)
+    true
+}
+
+fn restore_control(key: &[u8], value: &[u8]) {
+    let enabled = equal_bytes(value, "on") || str.starts_with(value, "on:")
+    if equal_bytes(key, "control.maintenance") { control.MAINTENANCE = enabled }
+    if str.starts_with(key, "control.cordon.") || str.starts_with(key, "control.member.") {
+        if let Some(i) = config.backend_slot(&key[15..key.len()]) {
+            let id = cordon_generation(value).unwrap_or(0)
+            if id == 0 { control.cordon(i, enabled, false) } else if id == managed.instance_id(i) && managed.slot_active(i) {
+                control.cordon(i, enabled, false, managed.group_base(i) == i)
+            }
+        }
+    }
+}
+
+// Snapshot replay precedes recovery of the owners' instance numbers.
+// Reconcile only the affected slot as each newer identity becomes known.
+pub fn rebind_cordon(i: usize) {
+    // The group route and the numbered occupant of its first slot are
+    // independent controls. Keep one bounded generation record per slot.
+    var key: [u8; ..64] = []
+    key.extend("control.cordon.")
+    key.extend(&config.BACKENDS[i].name)
+    control.restore_drain(i, policy.CURRENT.draining[i])
+    if let Some(value) = get(&key) { restore_control(&key, value) }
+    key.clear()
+    key.extend("control.member.")
+    key.extend(&config.BACKENDS[i].name)
+    if let Some(value) = get(&key) { restore_control(&key, value) }
+}
+
+fn update(key: &[u8], value: &[u8]) {
+    var at = IMAGE.entries.len()
+    for i in 0..IMAGE.entries.len() {
+        if equal_bytes(&IMAGE.entries[i].key, key) { at = i; break }
+    }
+    if value.len() == 0 {
+        if at != IMAGE.entries.len() {
+            let last = IMAGE.entries.pop().unwrap()
+            if at < IMAGE.entries.len() { IMAGE.entries[at] = last }
+        }
+        return
+    }
+    if at < IMAGE.entries.len() && (str.starts_with(key, "control.cordon.") || str.starts_with(key, "control.member.")) {
+        // Compare only replicated numbers. Peers can learn about a new
+        // occupant at different times while the log must stay identical.
+        let id = cordon_generation(value).unwrap_or(0)
+        if id != 0 && id < cordon_generation(&IMAGE.entries[at].value).unwrap_or(0) { return }
+    }
+    if at == IMAGE.entries.len() {
+        // Simultaneous proposals can fill the last free slot. All replicas
+        // reject the same overflow entry after nonblocking admission.
+        if !key_room(key, 0) { return }
+        IMAGE.entries.push(Entry { key: [], value: [] })
+        IMAGE.entries[at].key.extend(key)
+    }
+    IMAGE.entries[at].value.clear()
+    IMAGE.entries[at].value.extend(value)
+    restore_control(key, value)
+}
+
+fn put_number(buf: &mut [u8; >..], n: u64) {
+    var word: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut word, 0, n)
+    buf.extend(&word)
+}
+
+fn apply_change(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    match r.read_u8()? {
+        ASSIGN => {
+            let key = bus.read_string(&mut r)?
+            let value = bus.read_string(&mut r)?
+            if !valid_change(key, value) || !r.is_done() { return Err(bytes.Error.Tag) }
+            update(key, value)
+        }
+        ACCESS => return apply_permission(&mut r),
+        DEPLOY => return apply_deployment(r.rest(), index),
+        QUEUE_LAYOUT => return apply_layout(&mut r, index),
+        NETWORK_LIMITS => return apply_limits(r.rest(), index),
+        ENABLE_FEATURES => {
+            let tracking = feature(QUEUE_FEATURE)
+            apply_features(&mut r)?
+            if LIVE.queues && !tracking && feature(QUEUE_FEATURE) { start_tracking(index) }
+        }
+        BACKUP_BARRIER => return apply_barrier(r.rest(), index),
+        EXPIRE_OWNER => return apply_expiry(&mut r),
+        ADMISSION => {
+            if LIMITS_INDEX == 0 {
+                // A legacy prefix predates explicit log entries for the
+                // player cap. Give new learners the decided seats instead
+                // of replaying this prefix against their own disk anchor.
+                LEGACY_ADMISSION = index
+                COMPACT_NOW = true
+            }
+            return apply_admission(r.rest(), index)
+        }
+        SHARED => return apply_shared(&mut r),
+        BATCHED => return apply_batch(&mut r),
+        RELOCATE => return apply_relocation(&mut r),
+        STREAM => return apply_stream_request(&mut r),
+        LUA_LEASE => return apply_lua_lease(&mut r),
+        MEMBERSHIP => return apply_membership(&mut r),
+        _ => return Err(bytes.Error.Tag),
+    }
+    Ok(())
+}
+
+fn restore_checkpoint(data: &[u8]) -> Result<(), bytes.Error> {
+    var r = bytes.reader(data)
+    let version = r.read_bytes(4)?
+    if equal_bytes(version, &VERSION) {
+        enable_features(r.read_u64be()?)?
+        restore_limits(&mut r)?
+    } else if equal_bytes(version, "RCSB") && ENABLED == 0 {
+        restore_limits(&mut r)?
+    } else if equal_bytes(version, "RCSA") && LIMITS_INDEX == 0 && ENABLED == 0 {
+        use_limits(LIVE.anchor)
+    } else { return Err(bytes.Error.Tag) }
+    restore_membership(&mut r)?
+    read_payload(&mut r, false)
+}
+
+fn read_payload(r: &mut bytes.Reader, portable: bool) -> Result<(), bytes.Error> {
+    var keys = r.read_u8()? as usize
+    if keys == 255 {
+        keys = r.read_u16be()? as usize
+        if keys < 255 { return Err(bytes.Error.Tag) }
+    }
+    if keys > KEYS { return Err(bytes.Error.Tag) }
+    IMAGE.entries.clear()
+    for _ in 0..keys {
+        let key = bus.read_string(r)?
+        let value = bus.read_string(r)?
+        if !valid_change(key, value) || value.len() == 0 || committed_value(key).is_some() { return Err(bytes.Error.Tag) }
+        update(key, value)
+    }
+    if IMAGE.entries.len() != keys { return Err(bytes.Error.Tag) }
+    let size = r.read_u32be()? as usize
+    let image = r.read_bytes(size)?
+    if !portable && LIVE.permissions { read_permission_prefix(r)? }
+    if size != 0 && !restore_permissions(image) { return Err(bytes.Error.Tag) }
+    if !portable && LIVE.queues && feature(QUEUE_FEATURE) { restore_layout(r)? }
+    if !portable && coordinated() { restore_admission(r)? }
+    if LIVE.configuration { restore_deployment(r)? }
+    restore_leases(r)?
+    restore_shared(r, portable)?
+    restore_placements(r)?
+    bus.restore_streams(r)?
+    STREAM_LOG_BYTES = 0
+    if !r.is_done() { return Err(bytes.Error.Tag) }
+    Ok(())
+}
+
+fn checkpoint(buf: &mut [u8; >..]) {
+    if ENABLED == 0 { buf.extend("RCSB") } else { buf.extend(&VERSION); put_number(buf, ENABLED) }
+    write_limits(buf)
+    membership_image(buf)
+    write_payload(buf, false)
+    // Bound the dirty log without hashing hundreds of MiB for every
+    // couple of maximum-sized publications on a full journal.
+    STREAM_COMPACT_AT = (buf.len() / 16).max(2 * BLOCK).min(8 * BLOCK)
+    STREAM_LOG_BYTES = 0
+}
+
+fn write_payload(buf: &mut [u8; >..], portable: bool) {
+    // Keep small checkpoints compact. The escape byte introduces a u16 count.
+    if IMAGE.entries.len() >= 255 {
+        buf.push(255)
+        buf.push((IMAGE.entries.len() >> 8) as u8)
+    }
+    buf.push(IMAGE.entries.len() as u8)
+    for i in 0..IMAGE.entries.len() {
+        bus.put_string(buf, &IMAGE.entries[i].key)
+        bus.put_string(buf, &IMAGE.entries[i].value)
+    }
+    var size: [u8; 4] = [0; 4]
+    initial_permission_image()
+    bytes.set_u32be(&mut size, 0, IMAGE.permissions.len() as u32)
+    buf.extend(&size)
+    buf.extend(&IMAGE.permissions)
+    if !portable && LIVE.permissions { write_permission_prefix(buf) }
+    if !portable && LIVE.queues && feature(QUEUE_FEATURE) { layout_image(buf) }
+    if !portable && coordinated() { admission_image(buf) }
+    if LIVE.configuration { put_deployment(buf) }
+    if portable {
+        // Preserve the high-water mark but never restore a live holder.
+        put_number(buf, FENCE)
+        buf.push(0)
+    } else { lease_image(buf) }
+    shared_image(buf, portable)
+    placement_image(buf, portable)
+    bus.stream_image(buf)
+}

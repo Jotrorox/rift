@@ -246,7 +246,28 @@ def read_frame(sock, compression=-1):
 
 
 class RelayTest(unittest.TestCase):
-    """A scripted 1.12.2-style (protocol 340) session through the relay."""
+    """Scripted sessions through the relay."""
+
+    def test_compression_starts_after_plain_options_and_ack(self):
+        relay = rc.Relay("localhost", 25565)
+        self.addCleanup(relay.close)
+        for protocol, option, ack in [(778, 2, 3), (779, 6, 5)]:
+            with self.subTest(protocol=protocol):
+                relay.protocol = protocol
+                session = {"state": "login", "compression": -1}
+                relay.frame(b"\x03\x10", b"", True, session)
+                self.assertEqual(session["compression"], -1)
+                relay.frame(bytes([option, 2]), b"", True, session)
+                self.assertEqual(session["compression"], 16)
+                relay.frame(bytes([ack]), b"", False, session)
+                if option == 6:
+                    relay.frame(b"\0\x02\0", b"", True, session)
+                self.assertEqual(session["state"], "configuration")
+                self.assertNotIn("plain_ack", session)
+                join = bytes([rc.protocol_table(protocol)["join"]]) + bytes(32)
+                relay.frame(rc.encode_varint(len(join)) + zlib.compress(join), b"", True, session)
+                self.assertEqual(session["state"], "play")
+                relay.joined_at = None
 
     def session(self, corrupt=None):
         server = socket.create_server(("127.0.0.1", 0))

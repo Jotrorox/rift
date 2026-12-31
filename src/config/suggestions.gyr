@@ -1,0 +1,121 @@
+// Only fixed lists allocate long-lived storage. Preserve every published
+// list while loading the candidate, including lists owned by reused workers.
+use collections.vec
+use component_io as ipc
+use mem
+use str
+use wire
+
+const LISTS: usize = MAX_COMMANDS * 2
+static var FIXED: Option<mem.Rows<u8>> = None
+static var OCCUPIED: [bool; LISTS] = [false; LISTS]
+
+fn take_lists() -> mem.Rows<u8> {
+    let rows = FIXED
+    FIXED = None
+    match rows { Some(r) => r, None => mem.rows<u8>() }
+}
+
+pub fn prepare_lists() {
+    OCCUPIED = [false; LISTS]
+    for k in 0..NCOMMANDS {
+        let row = COMMAND_INFO[k].fixed
+        if row < LISTS { OCCUPIED[row] = true }
+    }
+    var rows = take_lists()
+    for i in 0..mem.count(&rows) {
+        if OCCUPIED[i] { continue }
+        var old = mem.empty<u8>()
+        mem.swap_row(&mut rows, i, &mut old)
+        let _ = mem.release(old)
+    }
+    FIXED = Some(rows)
+}
+
+pub fn save_list(input: &[u8]) -> Option<usize> {
+    for i in 0..LISTS {
+        if OCCUPIED[i] { continue }
+        var rows = take_lists()
+        var page = mem.empty<u8>()
+        var ok = mem.try_extend(&mut page, input).is_ok()
+        while ok && mem.count(&rows) <= i { ok = mem.add_row(&mut rows).is_ok() }
+        if ok { mem.swap_row(&mut rows, i, &mut page) }
+        let _ = mem.release(page)
+        FIXED = Some(rows)
+        if !ok { return None }
+        OCCUPIED[i] = true
+        return Some(i)
+    }
+    None
+}
+
+pub fn same_list(row: usize, data: &[u8]) -> bool {
+    let rows = take_lists()
+    let ok = row < mem.count(&rows) && str.eq(mem.row(&rows, row), data)
+    FIXED = Some(rows)
+    ok
+}
+
+// Read the registered list in place. A single keypress must only copy
+// the matches, even when the list is much larger than the wire reply.
+pub fn fixed_matches(out: &mut [u8; >..], row: usize, prefix: &[u8]) -> i32 {
+    let rows = take_lists()
+    var count: i32 = 0
+    if row < mem.count(&rows) {
+        let list = mem.row(&rows, row)
+        var i: usize = 0
+        while i + 2 <= list.len() && count < ipc.MATCHES as i32 {
+            let size = (list[i] as usize) * 256 + list[i + 1] as usize
+            i += 2
+            if size > list.len() - i { break }
+            if prefix.len() <= size && str.eq_ignore_case(&list[i..i + prefix.len()], prefix) {
+                wire.put_string(out, &list[i..i + size])
+                out.push(0)
+                count += 1
+            }
+            i += size
+        }
+    }
+    FIXED = Some(rows)
+    count
+}
+
+fn folded_before(a: &[u8], b: &[u8]) -> bool {
+    for i in 0..a.len().min(b.len()) {
+        let left = str.lower(a[i])
+        let right = str.lower(b[i])
+        if left != right { return left < right }
+    }
+    a.len() < b.len()
+}
+
+pub fn word_before(a: &[u8], b: &[u8]) -> bool {
+    if str.eq_ignore_case(a, b) { str.less(a, b) } else { folded_before(a, b) }
+}
+
+// Normalize once at registration. Each word has a two-byte length, so
+// spaces and supplementary Unicode characters survive the round trip.
+pub fn encode_list(words: &mut [[u8; ..ipc.WORD_BYTES]; >..<], out: &mut [u8; >..]) {
+    vec.sort_stable(words, fn(a: [u8; ..ipc.WORD_BYTES], b: [u8; ..ipc.WORD_BYTES]) -> bool { folded_before(&a, &b) })
+    var start: usize = 0
+    for i in 0..words.len() {
+        if i > 0 && !str.eq_ignore_case(&words[i], &words[i - 1]) { start = i }
+        var duplicate = false
+        for j in start..i {
+            if equal(&words[i], &words[j]) { duplicate = true; break }
+        }
+        if duplicate { continue }
+        out.push((words[i].len() >> 8) as u8)
+        out.push(words[i].len() as u8)
+        out.extend(&words[i])
+    }
+}
+
+pub fn push_suggestion(out: &mut Suggestions, tips: &mut mem.Buffer<u8>, word: &[u8], tip: &[u8]) -> bool {
+    if out.values.len() >= ipc.MATCHES || tip.len() > ipc.TIP_BYTES || mem.try_extend(tips, tip).is_err() { return false }
+    var value: [u8; ..ipc.WORD_BYTES] = []
+    value.extend(word)
+    out.ends[out.values.len()] = mem.len(tips) as u32
+    out.values.push(value)
+    true
+}

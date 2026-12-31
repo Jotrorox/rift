@@ -1,0 +1,48 @@
+// The aggregate counters remain useful for coarse alerts, while the
+// individual reasons tell operators which admission policy was applied.
+use link
+
+pub static var CONNECT_FAILURES: u64 = 0
+pub static var FORCED_SHUTDOWNS: u64 = 0
+pub static var CONNECTION_ERRORS: u64 = 0
+pub static var HEALTH_CHECKS: u64 = 0
+pub static var FAILED_CHECKS: u64 = 0
+pub static var INITIAL_FALLBACKS: u64 = 0
+static var PROXY_REJECTIONS: u64 = 0
+static var ROUTE_REJECTIONS: u64 = 0
+static var ACCESS_REJECTIONS: u64 = 0
+static var CAPACITY_REJECTIONS: u64 = 0
+static var CONNECTION_THROTTLES: u64 = 0
+static var LOGIN_THROTTLES: u64 = 0
+
+pub fn rejected(reason: &[u8]) {
+    match reason {
+        "proxy_untrusted" | "proxy_header" => { PROXY_REJECTIONS += 1 }
+        "capacity_exhausted" | "address_capacity_exhausted" => { CAPACITY_REJECTIONS += 1 }
+        "route_denied" | "login.missing" | "login.route" | "no_route" => { ROUTE_REJECTIONS += 1 }
+        "rate_limited" => { CONNECTION_THROTTLES += 1 }
+        "login_rate_limited" => { LOGIN_THROTTLES += 1 }
+        _ => { ACCESS_REJECTIONS += 1 }
+    }
+}
+
+fn outcomes(out: &mut [u8; >..]) {
+    metric(out, "rift_connections_accepted_total", CONNECTIONS)
+    metric(out, "rift_connection_errors_total", CONNECTION_ERRORS)
+    metric(out, "rift_connections_proxy_rejected_total", PROXY_REJECTIONS)
+    metric(out, "rift_connections_route_rejected_total", ROUTE_REJECTIONS)
+    metric(out, "rift_connections_access_rejected_total", ACCESS_REJECTIONS)
+    metric(out, "rift_connections_capacity_rejected_total", CAPACITY_REJECTIONS)
+    metric(out, "rift_connections_rate_limited_total", CONNECTION_THROTTLES)
+    metric(out, "rift_logins_rate_limited_total", LOGIN_THROTTLES)
+    metric(out, "rift_backend_connect_failures_total", CONNECT_FAILURES)
+    metric(out, "rift_fallbacks_total", INITIAL_FALLBACKS + RECOVERED)
+    metric(out, "rift_health_checks_total", HEALTH_CHECKS)
+    metric(out, "rift_health_check_failures_total", FAILED_CHECKS)
+    metric(out, "rift_forced_shutdowns_total", FORCED_SHUTDOWNS)
+    metric(out, "rift_client_bytes_read_total", link.CLIENT_READ)
+    metric(out, "rift_client_bytes_written_total", link.CLIENT_WRITTEN)
+    let resident = resident_memory()
+    metric(out, "rift_process_resident_memory_available", if resident.is_some() { 1 } else { 0 })
+    if let Some(size) = resident { metric(out, "rift_process_resident_memory_bytes", size) }
+}

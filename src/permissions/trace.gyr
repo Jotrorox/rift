@@ -1,0 +1,87 @@
+use encoding.json
+use fmt
+
+fn why_lost(i: usize, best: &Match, spec: usize, ctx: &Context) -> &flash [u8] {
+    let e = &SCRATCH.entries[i]
+    if !subset(&e.ctx, ctx) { return "inactive contexts" }
+    if best.index == i { return "won" }
+    if best.index == NO { return "undefined" }
+    if spec < best.spec { return "less specific" }
+    let top = &SCRATCH.entries[best.index]
+    if e.ctx.count < top.ctx.count { return "fewer contexts" }
+    if e.rank > top.rank { return "lower priority" }
+    if !best.allow && (e.index == NO || STATES[LIVE].nodes[e.index].allow) { return "deny wins" }
+    "duplicate"
+}
+
+fn write_trace_entry(s: &State, i: usize, reason: &[u8], out: &mut [u8; >..]) {
+    let e = &SCRATCH.entries[i]
+    out.extend("{\"subject\":")
+    subject_json(s, e.owner, out)
+    out.extend(",\"reason\":")
+    quote(out, reason)
+    out.extend(",\"pattern\":")
+    if e.index == NO {
+        fmt.push(out, "\"group.{}\"", &s.groups[e.owner].name)
+    } else { quote(out, &blob_text(s.nodes[e.index].key)) }
+    fmt.push(out, ",\"rank\":{},\"value\":{},\"contexts\":", e.rank, e.index == NO || s.nodes[e.index].allow)
+    write_contexts(out, &e.ctx)
+    if e.exp > 0 { fmt.push(out, ",\"expires_at\":{}", e.exp) }
+    out.push(b'}')
+}
+
+fn trace_json(req: json.Value, out: &mut [u8; >..]) -> u16 {
+    if !json_fields(req, "user node contexts") { return 400 }
+    let s = current()
+    let target = req.get("user").as_str().unwrap_or("")
+    let key = req.get("node").as_str().unwrap_or("")
+    if !valid_node(key) || (!valid_username(target) && uuid(target).is_none()) { return 400 }
+    var ctx = builder(ACTIVE_POOL)
+    let explicit = json.has(req, "contexts")
+    if explicit {
+        if !read_contexts(req.get("contexts"), &mut ctx) { return 400 }
+    } else { ctx = match active_context(target) { Some(ctx) => ctx, None => return 400 } }
+    let owner = user(s, target)
+    if !compile_subject(s, owner, now()) || !report_fits(s, key) { return 409 }
+    let best = winner(s, key, &ctx)
+    fmt.push(out, "{{\"revision\":{},\"node\":", s.revision)
+    quote(out, key)
+    out.extend(",\"uuid\":")
+    let id = uuid(target).unwrap_or([])
+    if owner == NO { quote(out, &id) } else { quote(out, &s.users[owner - GROUPS].uuid) }
+    out.extend(",\"contexts\":")
+    write_contexts(out, &ctx)
+    out.extend(",\"contexts_from\":")
+    quote(out, if explicit { "request" } else { "proxy" })
+    out.extend(",\"result\":")
+    if best.index == NO { out.extend("null") } else { boolean(out, best.allow) }
+    out.extend(",\"winner\":")
+    if best.index == NO { out.extend("null") } else { write_trace_entry(s, best.index, "won", out) }
+    out.extend(",\"losers\":[")
+    var comma = false
+    for i in 0..SCRATCH.entries.len() {
+        let spec = score(s, &SCRATCH.entries[i], key)
+        if spec == 0 || best.index == i { continue }
+        if comma { out.push(b',') }
+        comma = true
+        write_trace_entry(s, i, why_lost(i, &best, spec, &ctx), out)
+    }
+    out.extend("],\"ranks\":{\"0\":\"user:")
+    if owner != NO { out.extend(subject_key(s, owner)) } else if id.len() > 0 { out.extend(&id) } else { out.extend(target) }
+    out.push(b'"')
+    group_ranks(s, out)
+    out.extend("}}")
+    200
+}
+
+// Rank zero is the user. Both traces and the compiled subject inspector
+// need the same mapping from inherited ranks to their source groups.
+fn group_ranks(s: &State, out: &mut [u8; >..]) {
+    var previous: usize = 0
+    for i in 0..SCRATCH.entries.len() {
+        let e = &SCRATCH.entries[i]
+        if e.rank == previous || e.owner >= GROUPS { continue }
+        previous = e.rank
+        fmt.push(out, ",\"{}\":\"group:{}\"", e.rank, &s.groups[e.owner].name)
+    }
+}

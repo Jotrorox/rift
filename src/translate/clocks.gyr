@@ -1,0 +1,112 @@
+// 1.21.11 and 26.1. Use the 26.1 packet numbers internally.
+use link.Fault
+use presentation
+use str
+use wire
+
+fn clocks_pair(source: i32, to: i32) -> bool {
+    source == 774 && to == 775 || source == 775 && to == 774
+}
+
+fn clocks(t: &mut State, source: i32, to: i32, down: bool, phase: u8, sent: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if phase == CONFIG { return clocks_config(t, source, to, down, sent, packet, body, out, cuts) }
+    if !down { return clocks_input(t, source, to, sent, body, out, cuts) }
+    if source == 775 && (sent == 39 || sent == 50) { return Ok(()) }
+    if sent >= (if source == 775 { 141 } else { 139 }) { return Err(Fault.Invalid) }
+    let id = if source == 775 || sent < 39 { sent } else if sent < 49 { sent + 1 } else { sent + 2 }
+    let target = if to == 775 || id < 39 { id } else if id < 50 { id - 1 } else { id - 2 }
+    wire.put_varint(out, target)
+    var r = reader(body, source, to, out)
+    r.enchantments = &t.saved
+    match id {
+        1 => clocks_spawn(t, &mut r),
+        16 => commands(&mut r),
+        36 => explosion(&mut r),
+        38 => {
+            let event = byte(&mut r)
+            let value = angle(&mut r)
+            if event == 3 && value >= 0.0 && value <= 3.0 { t.mode = value as u8 }
+        }
+        45 => chunk(&mut r),
+        49 | 82 => {
+            sulfur_world(t, &mut r, id == 49)
+            t.sneaking = false
+            t.serial = 0
+        }
+        99 => clocks_metadata(t, &mut r),
+        113 => clocks_time(t, &mut r),
+        121 => clocks_message(&mut r),
+        134 => clocks_tags(&mut r),
+        3 | 7 | 8 | 18 | 20 => client_packet(t, &mut r, id, cuts),
+        46 | 47 => client_packet(t, &mut r, id - 6, cuts),
+        52 | 63 | 74 | 77 | 84 | 96 | 102 | 108 | 116 | 117 | 130 | 133 => client_packet(t, &mut r, id - 7, cuts),
+        _ => { r.at = r.end }
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+// 26.1 names the affected player in a new spawn-protection message.
+// Keep the original NBT and overlay flag unless a complete replacement
+// component can be written. Unknown server keys are left untouched.
+fn clocks_message(r: &mut Reader) {
+    r.at = r.end
+    if r.target != 774 || !str.contains(r.bytes, "build.spawn_protection") { return }
+    var json: [u8; >..] = []
+    var text = reader(r.bytes, r.source, r.target, &mut json)
+    let root = byte(&mut text)
+    if root != 9 && root != 10 { return }
+    armored_json(&mut text, root)
+    if text.bad || text.at + 1 != text.end { return }
+    var localized: [u8; >..] = []
+    if localize(&mut localized, &json, LanguageChange.BeforeClocks) &&
+        presentation.put_json(r.out, &localized, true) {
+        r.mark = text.at
+    }
+}
+
+// The old single clock drives both the overworld and the end. New
+// servers can omit a clock until its rate or day time changes.
+fn clocks_time(t: &mut State, r: &mut Reader) {
+    let now = block_position(r) as i64
+    flush_to(r, r.at)
+    if r.source == 774 {
+        let ticks = block_position(r)
+        let advances = flag(r)
+        if r.bad { return }
+        r.out.push(2)
+        for i in 0..2 {
+            wire.put_varint(r.out, t.slots[i] + i as i32)
+            var day = ticks
+            while day >= 128 {
+                r.out.push((day as u8) | 128)
+                day >>= 7
+            }
+            r.out.push(day as u8)
+            put_bits(r.out, 0)
+            put_bits(r.out, if advances { 1065353216 } else { 0 })
+        }
+    } else {
+        var found = false
+        for _i in 0..count(r) {
+            let id = vint(r)
+            let day = read_long(r)
+            skip(r, 4)
+            let rate = int32(r)
+            if r.bad || id < 0 { r.bad = true; return }
+            if id == t.slots[0] {
+                t.pending[0] = day
+                t.immediate = rate & 2147483647 != 0
+                found = true
+            }
+        }
+        if !found && t.immediate { t.pending[0] +%= now -% t.clock }
+        t.clock = now
+        let day = t.pending[0] as u64
+        put_bits(r.out, (day >> 32) as u32)
+        put_bits(r.out, day as u32)
+        r.out.push(if t.immediate { 1 } else { 0 })
+    }
+    r.mark = r.at
+}

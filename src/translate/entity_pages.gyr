@@ -1,0 +1,87 @@
+// The first 512 entries are inline. Additional pages hold sorted six-byte
+// records (signed entity ID, class and sleeping flag). Search individual
+// pages by ID so lookup stays bounded even in crowded worlds. A position
+// is valid only until the next insert, removal or world reset.
+const ENTITY_STRIDE: usize = 6
+const ENTITY_PAGES: usize = 96
+
+fn entity_offset(bytes: &[u8], entity: i32) -> usize {
+    var lo: usize = 0
+    var hi = bytes.len() / ENTITY_STRIDE
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if flatten_read_int(bytes, mid * ENTITY_STRIDE) < entity { lo = mid + 1 } else { hi = mid }
+    }
+    lo * ENTITY_STRIDE
+}
+
+fn find_extra(t: &State, entity: i32) -> usize {
+    var page = t.extra_entities
+    while page != 0 {
+        let data = &ARENA[page - 1].bytes
+        let p = entity_offset(data, entity)
+        if p < data.len() && flatten_read_int(data, p) == entity { return page * PAGE_SIZE + p }
+        page = ARENA[page - 1].next
+    }
+    0
+}
+
+fn extra_class(pos: usize) -> u8 {
+    ARENA[pos / PAGE_SIZE - 1].bytes[pos % PAGE_SIZE + 4]
+}
+
+// Callers have already removed any previous use of this ID.
+fn track_extra(t: &mut State, entity: i32, class: u8) -> usize {
+    var page = t.extra_entities
+    var full: usize = 0
+    while page != 0 && ARENA[page - 1].bytes.len() + ENTITY_STRIDE > PAGE_SIZE {
+        full += 1
+        page = ARENA[page - 1].next
+    }
+    if page == 0 {
+        if full >= ENTITY_PAGES || FREE_PAGES == 0 { return 0 }
+        page = acquire_page()
+        ARENA[page - 1].next = t.extra_entities
+        t.extra_entities = page
+    }
+    let data = &mut ARENA[page - 1].bytes
+    let p = entity_offset(data, entity)
+    let end = data.len()
+    data.extend(&[0, 0, 0, 0, 0, 0])
+    for i in (p..end).rev() { data[i + ENTITY_STRIDE] = data[i] }
+    flatten_set_int(data, p, entity)
+    data[p + 4] = class
+    data[p + 5] = 0
+    page * PAGE_SIZE + p
+}
+
+fn untrack_extra(t: &mut State, entity: i32) {
+    var previous: usize = 0
+    var page = t.extra_entities
+    while page != 0 {
+        let next = ARENA[page - 1].next
+        let data = &mut ARENA[page - 1].bytes
+        let p = entity_offset(data, entity)
+        if p < data.len() && flatten_read_int(data, p) == entity {
+            for i in p + ENTITY_STRIDE..data.len() { data[i - ENTITY_STRIDE] = data[i] }
+            for _i in 0..ENTITY_STRIDE { let _ = data.pop() }
+            if data.len() == 0 {
+                if previous == 0 { t.extra_entities = next } else { ARENA[previous - 1].next = next }
+                release_page(page)
+            }
+            return
+        }
+        previous = page
+        page = next
+    }
+}
+
+fn clear_tracking(t: &mut State) {
+    standin_clear(t)
+    t.tracked.clear()
+    while t.extra_entities != 0 {
+        let page = t.extra_entities
+        t.extra_entities = ARENA[page - 1].next
+        release_page(page)
+    }
+}

@@ -1,0 +1,75 @@
+use translate
+use wire
+use str
+
+fn old_column(out: &mut [u8; >..], x: u8, block: u8, sky: u8) {
+    out.extend(&[34, 0, 0, 0, x, 0, 0, 0, 7, 0, 1])
+    wire.put_varint(out, 6151)
+    out.extend(&[4, 2, 0, 236, 5, 128, 2])
+    for _i in 0..2048 { out.push(17) }
+    for _i in 0..2048 { out.push(block) }
+    for _i in 0..2048 { out.push(sky) }
+    out.push(0)
+}
+
+#[test]
+fn village_lighting_heightmaps_and_eviction() {
+    var up = translate.new(477, 404)
+    var down = translate.new(404, 477)
+    var old: [u8; >..] = []
+    old_column(&mut old, 3, 119, 238)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2 && cuts[0] == 3)
+    assert(str.eq(&out[0..3], &[64, 3, 7]))
+    let light = &out[cuts[0]..cuts[1]]
+    let chunk = &out[cuts[1]..out.len()]
+    assert(str.eq(&light[0..10], &[36, 3, 7, 2, 2, 0, 0, 128, 16, 238]))
+    assert(light[light.len() - 1] == 119)
+    assert(chunk[0] == 33 && chunk[11] == 10)
+    assert(str.contains(chunk, "MOTION_BLOCKING") && str.contains(chunk, "WORLD_SURFACE"))
+    // Every column reaches block 16, and the section contains 4096 blocks.
+    assert(chunk[42] == 32 && chunk[43] == 16)
+    assert(str.contains(chunk, &[16, 0, 4, 2, 0, 152, 8, 128, 2]))
+    let baseline = translate.retained_bytes()
+    converted(&mut down, true, light, &[])
+    assert(translate.retained_bytes() > baseline)
+    converted(&mut down, true, &[36, 6, 7, 0, 0, 2, 2], &[])
+    // A partial later update overrides just the sky mask.
+    converted(&mut down, true, &[36, 3, 7, 0, 0, 2, 0], &[])
+    var dark: [u8; >..] = []
+    old_column(&mut dark, 3, 119, 0)
+    converted(&mut down, true, chunk, &dark)
+    assert(translate.retained_bytes() > baseline)
+    converted(&mut down, true, &[29, 0, 0, 0, 6, 0, 0, 0, 7], &[31, 0, 0, 0, 6, 0, 0, 0, 7])
+    assert(translate.retained_bytes() == baseline)
+    converted(&mut down, true, light, &[])
+    converted(&mut down, true, chunk, &old)
+    assert(translate.retained_bytes() == baseline)
+    invalid(&mut down, true, &[36, 4, 1, 2, 0, 0, 0, 3, 0, 0, 0])
+    invalid(&mut down, true, &[36, 4, 1, 2, 0, 2, 0, 3, 0, 0, 0])
+    invalid(&mut up, true, &old[0..old.len() - 1])
+}
+
+#[test]
+fn village_global_palette_across_words() {
+    var up = translate.new(477, 404)
+    var down = translate.new(404, 477)
+    var old: [u8; >..] = []
+    old.extend(&[34, 0, 0, 0, 5, 0, 0, 0, 3, 0, 1])
+    wire.put_varint(&mut old, 11267)
+    old.extend(&[14, 128, 7])
+    // State 748 occurs at bit 56. Both words change on the way to 1048.
+    old.extend(&[236, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2])
+    for _i in 16..11264 { old.push(0) }
+    old.push(0)
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 2)
+    let chunk = &out[cuts[1]..out.len()]
+    assert(str.contains(chunk, &[0, 2, 14, 128, 7, 24, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4]))
+    converted(&mut down, true, &out[cuts[0]..cuts[1]], &[])
+    converted(&mut down, true, chunk, &old)
+}

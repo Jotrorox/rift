@@ -1,0 +1,86 @@
+use wire
+
+#[test]
+fn signed_varints_consume_exactly_their_own_bytes() {
+    let edge: [i32; 10] = [0, 1, 127, 128, 16383, 16384, 2147483647, -1, -128, -2147483647 - 1]
+    var packet: [u8; >..] = []
+    for value in edge { wire.put_varint(&mut packet, value) }
+    var r = wire.reader()
+    for value in edge { assert(wire.varint(&packet, &mut r) == value) }
+    assert(!r.bad && wire.left(&packet, &r) == 0)
+    let _ = wire.varint(&packet, &mut r)
+    assert(r.bad && wire.left(&packet, &r) == 0)
+}
+
+#[test]
+fn reject_varint_overflow_truncation_and_invalid_string_lengths() {
+    var r = wire.reader()
+    let _ = wire.varint(&[128, 128, 128, 128, 16], &mut r)
+    assert(r.bad)
+    r = wire.reader()
+    let _ = wire.varint(&[128], &mut r)
+    assert(r.bad)
+    r = wire.reader()
+    let _ = wire.string(&[255, 255, 255, 255, 15], &mut r, 999)
+    assert(r.bad)
+    r = wire.reader()
+    let _ = wire.string(&[2, b'x'], &mut r, 2)
+    assert(r.bad)
+    r = wire.reader()
+    let _ = wire.string(&[2, b'x', b'y'], &mut r, 1)
+    assert(r.bad)
+}
+
+#[test]
+fn uuid_accepts_only_canonical_or_compact_hex() {
+    let canonical = wire.uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap()
+    let compact = wire.uuid("00112233445566778899AABBCCDDEEFF").unwrap()
+    assert(wire.equal(&canonical, &compact))
+    assert(canonical[15] == 255 && canonical[12] == 204)
+    assert(wire.uuid("00112233445566778899aabbccddeef").is_none())
+    assert(wire.uuid("00112233445566778899aabbccddeefg").is_none())
+    assert(wire.uuid("001122334-455-6677-8899-aabbccddeeff").is_none())
+}
+
+#[test]
+fn login_success_rejects_bad_names_properties_and_trailing_bytes() {
+    var packet: [u8; >..] = [2]
+    for _i in 0..16 { packet.push(0x1f) }
+    wire.put_string(&mut packet, "Player")
+    assert(wire.login_profile(758, &packet, "Player").is_some())
+    assert(wire.login_profile(758, &packet, "Other").is_none())
+    assert(wire.login_profile(759, &packet, "Player").is_none())
+    packet.push(1)
+    wire.put_string(&mut packet, "textures")
+    wire.put_string(&mut packet, "profile")
+    packet.push(1)
+    wire.put_string(&mut packet, "signature")
+    for n in 0..packet.len() {
+        assert(wire.login_profile(774, &packet[0..n], "Player").is_none())
+    }
+    assert(wire.login_profile(774, &packet, "Player").is_some())
+    assert(wire.login_profile(766, &packet, "Player").is_none())
+    assert(wire.login_profile(776, &packet, "Player").is_none())
+    packet.push(0)
+    assert(wire.login_profile(766, &packet, "Player").is_some())
+    assert(wire.login_profile(774, &packet, "Player").is_none())
+    for _i in 0..15 { packet.push(0) }
+    assert(wire.login_profile(776, &packet, "Player").is_some())
+    packet.push(0)
+    assert(wire.login_profile(776, &packet, "Player").is_none())
+}
+
+#[test]
+fn login_success_rejects_invalid_utf8_and_bad_booleans() {
+    var packet: [u8; >..] = [2]
+    for _i in 0..16 { packet.push(0) }
+    wire.put_string(&mut packet, "Player")
+    packet.push(1)
+    wire.put_string(&mut packet, "skin")
+    wire.put_string(&mut packet, &[255])
+    packet.push(0)
+    assert(wire.login_profile(774, &packet, "Player").is_none())
+    packet[packet.len() - 2] = b'x'
+    packet[packet.len() - 1] = 2
+    assert(wire.login_profile(774, &packet, "Player").is_none())
+}

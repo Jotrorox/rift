@@ -1,0 +1,165 @@
+// A full context can span 82 KiB. Store only offsets with a node, path or
+// report. The byte columns grow on demand and a move of the underlying
+// mapping leaves every offset valid. These helpers never cross an await.
+use mem
+use str
+
+struct Blob { pool: u32, at: u32, size: u32 }
+const EMPTY_BLOB: Blob = Blob { pool: 0, at: 0, size: 0 }
+const STORE_POOL: usize = 1 // 1 and 2 hold the two policy images.
+const RULE_POOL: usize = 3  // Independent Lua layer during a Raft rebase.
+const COMPILED_POOL: usize = 4
+const IMPORT_POOL: usize = 5
+const VALUE_POOL: usize = 6
+const ACTIVE_POOL: usize = 7
+const TARGET_POOL: usize = 8
+const FILTER_POOL: usize = 9
+const ACTOR_POOL: usize = 10
+const COMBINED_POOL: usize = 11
+const KEY_POOL: usize = 12
+const DISPLAY_POOL: usize = 13
+const PLUGIN_POOL: usize = 14
+const REPORT_POOL: usize = 15
+const POOL_LIMIT: usize = 256 * 1024 * 1024
+static var PAYLOADS: Option<mem.Rows<u8>> = None
+
+fn take_payloads() -> mem.Rows<u8> {
+    let owned = PAYLOADS
+    PAYLOADS = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn reset_payload(pool: usize, release: bool = false) {
+    var rows = take_payloads()
+    if pool < mem.count(&rows) {
+        var old = mem.empty<u8>()
+        mem.swap_row(&mut rows, pool, &mut old)
+        if !release && mem.capacity(&old) <= 4 * 1024 * 1024 {
+            mem.clear(&mut old)
+            mem.swap_row(&mut rows, pool, &mut old)
+        }
+        let _ = mem.release(old)
+    }
+    PAYLOADS = Some(rows)
+}
+
+fn payload_data(rows: &mem.Rows<u8>, b: Blob) -> &mapped [u8] {
+    let start = b.at as usize
+    &mem.row(rows, b.pool as usize)[start..start + b.size as usize]
+}
+
+fn load_bytes(b: Blob, out: &mut [u8; >..]) {
+    if b.size == 0 { return }
+    let rows = take_payloads()
+    out.extend(payload_data(&rows, b))
+    PAYLOADS = Some(rows)
+}
+
+fn same_bytes(a: Blob, b: Blob) -> bool {
+    if a.size != b.size { return false }
+    if a.size == 0 || (a.pool == b.pool && a.at == b.at) { return true }
+    let rows = take_payloads()
+    let same = equal(payload_data(&rows, a), payload_data(&rows, b))
+    PAYLOADS = Some(rows)
+    same
+}
+
+fn hash_bytes(b: Blob) -> u64 {
+    if b.size == 0 { return 0 }
+    let rows = take_payloads()
+    let hash = str.hash(payload_data(&rows, b))
+    PAYLOADS = Some(rows)
+    hash
+}
+
+fn payload_room(rows: &mut mem.Rows<u8>, pool: usize) -> bool {
+    while mem.count(rows) <= pool { if mem.add_row(rows).is_err() { return false } }
+    true
+}
+
+// Mutable builders own a single row. Retained values are appended to
+// the destination bank instead. Reserve first so a failed allocation
+// preserves the previous contents, including an active player report.
+fn save_bytes(pool: usize, data: &[u8]) -> Option<Blob> {
+    let b = Blob { pool: pool as u32, at: 0, size: data.len() as u32 }
+    if data.len() == 0 { return Some(b) }
+    var rows = take_payloads()
+    if !payload_room(&mut rows, pool) { PAYLOADS = Some(rows); return None }
+    var buf = mem.empty<u8>()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    let ok = data.len() <= POOL_LIMIT && (data.len() <= mem.capacity(&buf) || mem.try_reserve(&mut buf, data.len() - mem.len(&buf)).is_ok())
+    if ok {
+        mem.clear(&mut buf)
+        // The source may be a slice of a short-lived Raft snapshot.
+        // Store only its bytes in the owned row.
+        mem.try_extend_zeroed(&mut buf, data.len()).unwrap()
+        let dst = mem.values_mut(&mut buf)
+        for i, b in data { dst[i] = b }
+    }
+    mem.swap_row(&mut rows, pool, &mut buf)
+    PAYLOADS = Some(rows)
+    let _ = mem.release(buf)
+    if ok { Some(b) } else { None }
+}
+
+fn retain_blob(pool: usize, b: &mut Blob) -> bool {
+    if b.size == 0 || b.pool as usize == pool { return true }
+    var rows = take_payloads()
+    if !payload_room(&mut rows, pool) { PAYLOADS = Some(rows); return false }
+    var buf = mem.empty<u8>()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    let at = mem.len(&buf)
+    let ok = at + b.size as usize <= POOL_LIMIT && mem.try_extend(&mut buf, payload_data(&rows, b)).is_ok()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    PAYLOADS = Some(rows)
+    let _ = mem.release(buf)
+    if ok { b.pool = pool as u32; b.at = at as u32 }
+    ok
+}
+
+fn retain_node(s: &State, n: &mut Node) -> bool {
+    retain_blob(s.pool, &mut n.key) && retain_blob(s.pool, &mut n.ctx.data) &&
+        retain_blob(s.pool, &mut n.text) && retain_blob(s.pool, &mut n.plugin)
+}
+
+fn set_key(n: &mut Node, data: &[u8]) -> bool {
+    if data.len() > MAX_TEXT { return false }
+    n.key = match save_bytes(KEY_POOL, &lower_text(data)) { Some(b) => b, None => return false }
+    true
+}
+
+fn set_display(s: &mut State, index: usize, data: &[u8]) -> bool {
+    if data.len() > MAX_TEXT { return false }
+    var b = match save_bytes(DISPLAY_POOL, data) { Some(b) => b, None => return false }
+    if !retain_blob(s.pool, &mut b) { return false }
+    s.groups[index].display = b
+    true
+}
+
+fn blob_text(b: Blob) -> Text {
+    var value: Text = []
+    if b.size != 0 {
+        let rows = take_payloads()
+        value.extend(payload_data(&rows, b))
+        PAYLOADS = Some(rows)
+    }
+    value
+}
+
+type MetaValue = [u8; ..MAX_META]
+
+fn node_text(n: &Node) -> MetaValue {
+    var result: MetaValue = []
+    if n.text.size != 0 {
+        let rows = take_payloads()
+        result.extend(payload_data(&rows, n.text))
+        PAYLOADS = Some(rows)
+    }
+    result
+}
+
+fn set_text(n: &mut Node, data: &[u8]) -> bool {
+    if data.len() > MAX_META || (n.kind != META && data.len() > MAX_TEXT) { return false }
+    n.text = match save_bytes(VALUE_POOL, data) { Some(b) => b, None => return false }
+    true
+}

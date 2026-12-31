@@ -1,0 +1,205 @@
+// Named proxy bars live across backend switches. The session that owns
+// the link emits only changed properties and removes only its own UUIDs.
+use encoding.json
+use fmt.float
+use link
+use lua
+use lua.HostValue
+use mem
+use players
+use wire
+
+const PER_PLAYER_BARS: usize = 8
+struct Bar {
+    uuid: [u8; 16],
+    name: [u8; 64],
+    name_len: usize,
+    text: [u8; 4096],
+    text_len: usize,
+    progress: u32,
+    color: u8,
+    style: u8,
+    flags: u8,
+    dirty: u8,
+    sent: u8,
+}
+const NO_BAR: Bar = Bar {
+    uuid: [0; 16], name: [0; 64], name_len: 0, text: [0; 4096], text_len: 0, progress: 0,
+    color: 0, style: 0, flags: 0, dirty: 0, sent: 0,
+}
+static var BARS: Option<mem.Rows<Bar>> = None
+static var SHOWN: [bool; players.MAX] = [false; players.MAX]
+static var BAR_SERIAL: u64 = 0
+
+fn swap_bars(slot: usize, page: &mut mem.Buffer<Bar>) -> bool {
+    let owned = BARS
+    BARS = None
+    var rows = match owned { Some(r) => r, None => mem.rows<Bar>() }
+    let ok = exchange(&mut rows, slot, page)
+    BARS = Some(rows)
+    ok
+}
+
+fn publish_bars(slot: usize, page: mem.Buffer<Bar>) {
+    var bars = page
+    SHOWN[slot] = mem.len(&bars) != 0
+    if SHOWN[slot] { let _ = swap_bars(slot, &mut bars) }
+    let _ = mem.release(bars)
+}
+
+fn boss_id(protocol: i32) -> i32 {
+    if protocol < 107 { -1 } else if protocol < 759 {
+        if protocol >= 573 && protocol <= 578 || protocol >= 755 { 13 } else { 12 }
+    } else if protocol <= 761 { 10 } else if protocol <= 763 { 11 } else if protocol <= 769 || protocol >= 778 { 10 } else { 9 }
+}
+
+fn choice(m: &lua.VM, v: HostValue, names: &[&[u8]]) -> Option<u8> {
+    if absent(v) { return Some(0) }
+    let raw = match lua.value_bytes(m, v) { Ok(s) => s, Err(_) => return None }
+    for i, label in names { if equal(raw, label) { return Some(i as u8) } }
+    None
+}
+
+fn new_bar(page: &mut mem.Buffer<Bar>, name: &[u8]) -> bool {
+    if mem.len(page) == PER_PLAYER_BARS { return false }
+    var bar = NO_BAR
+    bar.name_len = name.len()
+    for i in 0..name.len() { bar.name[i] = name[i] }
+    BAR_SERIAL +%= 1
+    // Disjoint IDs for the lifetime of this process. No backend
+    // information or user-supplied UUID is used as a boss identifier.
+    bar.uuid = [0x52, 0x69, 0x66, 0x74, 0x42, 0x61, 0x42, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
+    for j in 0..8 { bar.uuid[15 - j] = (BAR_SERIAL >> (j * 8) as u32) as u8 }
+    bar.uuid[8] = (bar.uuid[8] & 63) | 128
+    mem.try_push(page, bar).is_ok()
+}
+
+fn set_bar(m: &mut lua.VM, slot: usize, name: &[u8], opts: HostValue) -> Result<bool, lua.Error> {
+    if slot >= players.MAX || !players.SLOTS[slot].joined || players.SLOTS[slot].protocol < 107 || !screen_id(name) { return Ok(false) }
+    var page = mem.empty<Bar>()
+    if !swap_bars(slot, &mut page) { let _ = mem.release(page); return Ok(false) }
+    let result = change_bar(m, slot, &mut page, name, opts)
+    publish_bars(slot, page)
+    result
+}
+
+fn change_bar(m: &mut lua.VM, slot: usize, page: &mut mem.Buffer<Bar>, name: &[u8], opts: HostValue) -> Result<bool, lua.Error> {
+    var index = mem.len(page)
+    for i in 0..index {
+        let bar = &mem.values(page)[i]
+        if equal(&bar.name[0..bar.name_len], name) { index = i; break }
+    }
+    if absent(opts) {
+        if index == mem.len(page) { return Ok(false) }
+        mem.values_mut(page)[index].dirty = 1
+        players.wake(slot)
+        return Ok(true)
+    }
+    if !fields(m, opts, &["text", "progress", "color", "style", "darken_screen", "play_music", "create_fog"])? { return Ok(false) }
+    let value = lua.get_field(m, opts, "text")?
+    var text: [u8; >..] = []
+    if !text_value(m, value, &mut text)? || text.len() > 4096 { return Ok(false) }
+    let progress = lua.get_field(m, opts, "progress")?
+    let n: f32 = if absent(progress) { 1.0 } else { model_float(progress).unwrap_or(-1.0) }
+    if n < 0.0 || n > 1.0 { return Ok(false) }
+    let color = lua.get_field(m, opts, "color")?
+    let shade = choice(m, color, &["pink", "blue", "red", "green", "yellow", "purple", "white"]).unwrap_or(255)
+    let style = lua.get_field(m, opts, "style")?
+    let shape = choice(m, style, &["progress", "notched_6", "notched_10", "notched_12", "notched_20"]).unwrap_or(255)
+    if shade == 255 || shape == 255 { return Ok(false) }
+    var flags: u8 = 0
+    let names: [&[u8]; 3] = ["darken_screen", "play_music", "create_fog"]
+    for i in 0..3 {
+        let on = match bool_field(m, opts, names[i], false)? { Some(b) => b, None => return Ok(false) }
+        if on { flags |= 1 << (i as u32) }
+    }
+    if index == mem.len(page) && !new_bar(page, name) { return Ok(false) }
+    let item = &mut mem.values_mut(page)[index]
+    item.dirty &= 254
+    if item.progress != float.f32_bits(n) { item.dirty |= 2; item.progress = float.f32_bits(n) }
+    if !equal(&item.text[0..item.text_len], &text) {
+        item.dirty |= 4
+        item.text_len = text.len()
+        for i in 0..text.len() { item.text[i] = text[i] }
+    }
+    if item.color != shade || item.style != shape { item.dirty |= 8; item.color = shade; item.style = shape }
+    if item.flags != flags { item.dirty |= 16; item.flags = flags }
+    if item.sent == 0 || item.dirty != 0 { players.wake(slot) }
+    Ok(true)
+}
+
+pub fn boss_bar(m: &mut lua.VM, slot: usize, name: &[u8], spec: &[u8]) -> bool {
+    if spec.len() == 0 { return set_bar(m, slot, name, HostValue.Nil).unwrap_or(false) }
+    if spec.len() > BODY_LIMIT { return false }
+    let root = match json.parse(spec, &mut NODES) { Ok(v) => v, Err(_) => return false }
+    if !root.is_object() { return false }
+    let mark = lua.value_mark(m)
+    let result = match as_lua(m, root, 0) {
+        Ok(v) => set_bar(m, slot, name, v).unwrap_or(false),
+        Err(_) => false,
+    }
+    let _ = lua.release_values(m, mark)
+    result
+}
+
+fn bar_packet(c: &mut link.Link, p: &players.Player, item: &Bar, action: u8) -> Result<(), link.Fault> {
+    var data: [u8; >..] = []
+    wire.put_varint(&mut data, boss_id(p.protocol))
+    data.extend(&item.uuid)
+    data.push(action)
+    if action == 0 || action == 3 {
+        var text: [u8; >..] = []
+        text.extend(&item.text[0..item.text_len])
+        put_text(&mut data, &text, p.protocol, p.protocol >= 765, players.language(p))
+    }
+    if action == 0 || action == 2 { be32(&mut data, item.progress) }
+    if action == 0 || action == 4 { data.push(item.color); data.push(item.style) }
+    if action == 0 || action == 5 { data.push(item.flags) }
+    link.queue(c, &data)
+}
+
+fn refresh_bars(slot: usize, c: &mut link.Link, clear: bool) -> Result<(), link.Fault> {
+    if !SHOWN[slot] { return Ok(()) }
+    var page = mem.empty<Bar>()
+    let _ = swap_bars(slot, &mut page)
+    let result = send_bars(&mut page, c, &players.SLOTS[slot], clear)
+    publish_bars(slot, page)
+    result
+}
+
+fn send_bars(page: &mut mem.Buffer<Bar>, c: &mut link.Link, p: &players.Player, clear: bool) -> Result<(), link.Fault> {
+    var i: usize = 0
+    while i < mem.len(page) {
+        let item = &mut mem.values_mut(page)[i]
+        if item.dirty & 1 != 0 {
+            if item.sent != 0 { bar_packet(c, p, item, 1)? }
+            let last = mem.pop(page).unwrap()
+            if i < mem.len(page) { mem.values_mut(page)[i] = last }
+            continue
+        }
+        if clear {
+            if item.sent != 0 { bar_packet(c, p, item, 1)? }
+            item.sent = 0
+        } else if item.sent == 0 {
+            bar_packet(c, p, item, 0)?
+            item.sent = 1
+        } else if item.dirty != 0 {
+            for op in 2..6 {
+                if item.dirty & (1 << (op - 1) as u32) != 0 { bar_packet(c, p, item, op as u8)? }
+            }
+        }
+        item.dirty = 0
+        i += 1
+    }
+    Ok(())
+}
+
+fn forget_bars(slot: usize, leave: bool) {
+    if !SHOWN[slot] { return }
+    var page = mem.empty<Bar>()
+    let _ = swap_bars(slot, &mut page)
+    if leave { mem.clear(&mut page) } else {
+        for i in 0..mem.len(&page) { mem.values_mut(&mut page)[i].sent = 0 }
+    }
+    publish_bars(slot, page)
+}

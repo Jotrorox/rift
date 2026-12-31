@@ -1,0 +1,196 @@
+use auth
+use bus
+use config
+use control
+use fmt
+use managed
+use players
+use str
+use wire
+
+// Peer metadata, commands and replicated images use exact byte
+// equality. Keep this helper scoped to the cluster's buffer lifetimes.
+fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn quoted(out: &mut [u8; >..], value: &[u8]) {
+    out.push(b'"')
+    wire.put_escaped(out, value)
+    out.push(b'"')
+}
+
+fn label(id: usize) -> &[u8] {
+    if id == LIVE.id { return &LIVE.name }
+    if LIVE.id == 0 || id == 0 || id > LIVE.members.len() + 1 { return "" }
+    &LIVE.members[route_index(id)].name
+}
+
+pub fn snapshot(out: &mut [u8; >..]) {
+    out.extend("{\"enabled\":")
+    out.extend(if LIVE.name.len() > 0 { "true" } else { "false" })
+    out.extend(",\"peer\":")
+    quoted(out, &LIVE.name)
+    let leading = active_leader()
+    role_json(out, LIVE.id, leading)
+    fmt.push(out, ",\"max_players\":{},\"admission_slots\":{},\"peer_timeout_ms\":{},\"partitioned\":{}", LIVE.max_players, SEATS, LIVE.timeout / 1000, partitioned())
+    fmt.push(out, ",\"partition_grace_ms\":{},\"limits_index\":{},\"limits_pending\":{}", LIVE.grace / 1000, LIMITS_INDEX, limits_pending())
+    let limits = network_limits(&LIVE)
+    fmt.push(out, ",\"effective_partition_grace_ms\":{},\"owner_expiry_ms\":{}", effective_grace(limits) / 1000, owner_hold(limits) / 1000)
+    if LIVE.queues {
+        fmt.push(out, ",\"queue_index\":{},\"queue_pending\":{},\"max_waiting\":{}", QUEUE_INDEX, layout_pending(), QUEUE_LIMIT)
+    }
+    out.extend(",\"public_address\":")
+    quoted(out, &LIVE.public_address)
+    out.extend(",\"players\":")
+    str.push_u32(out, (count() + players.count(config.NONE)) as u32)
+    out.extend(",\"remote_players\":")
+    str.push_u32(out, count() as u32)
+    out.extend(",\"peers\":[")
+    var comma = false
+    for i in 0..LIVE.members.len() {
+        if retired(LIVE.members[i].id) { continue }
+        if comma { out.push(b',') }
+        comma = true
+        let link = &LINKS[i]
+        out.extend("{\"name\":")
+        quoted(out, &LIVE.members[i].name)
+        role_json(out, LIVE.members[i].id, leading)
+        fmt.push(out, ",\"accepts_transfers\":{},\"public_address\":", can_receive(i))
+        quoted(out, &ENDPOINTS[i].address)
+        out.extend(",\"connected\":")
+        out.extend(if link.inbound && link.outbound { "true" } else { "false" })
+        fmt.push(out, ",\"inbound\":{},\"outbound\":{}", link.inbound, link.outbound)
+        out.extend(",\"players\":")
+        str.push_u32(out, REMOTE_COUNTS[i] as u32)
+        out.extend(",\"connections\":")
+        str.push_u64(out, link.connected)
+        out.extend(",\"received\":")
+        str.push_u64(out, link.received)
+        out.extend(",\"sent\":")
+        str.push_u64(out, link.sent)
+        out.extend(",\"lost\":")
+        str.push_u64(out, link.lost)
+        out.push(b'}')
+    }
+    out.extend("],\"state\":{\"enabled\":")
+    out.extend(if LIVE.store.len() != 0 { "true" } else { "false" })
+    out.extend(",\"leader\":")
+    quoted(out, label(LEADER))
+    out.extend(",\"term\":")
+    str.push_u64(out, TERM)
+    out.extend(",\"applied\":")
+    str.push_u64(out, APPLIED)
+    fmt.push(out, ",\"features\":{}", ENABLED)
+    integrity_json(out)
+    fmt.push(out, ",\"changing\":{},\"voters\":", changing_membership())
+    voter_ids(out, VOTERS)
+    out.extend(",\"outgoing_voters\":")
+    voter_ids(out, LEAVING)
+    fmt.push(out, ",\"ready\":{},\"permissions\":{}}},", control.READY && recent_quorum(), LIVE.permissions)
+    fmt.push(out, "\"claims\":{{\"enabled\":{},\"ready\":{},\"active\":{}}},",
+        LIVE.claims, LIVE.claims && owner_ready(), if LIVE.claims { seat_count() } else { 0 })
+    fmt.push(out, "\"queues\":{{\"enabled\":{},\"ready\":{},", LIVE.queues, LIVE.queues && owner_ready())
+    fmt.push(out, "\"reserved\":{},\"waiting\":{}}}", reserved_total(), waiting_total())
+    service_json(out)
+    out.extend(",\"configuration\":")
+    configuration_json(out)
+    out.push(b'}')
+}
+
+pub const PLAYER_PAGE: u64 = 4096
+
+// Keep one response bounded even when all other proxies are full. The
+// dense remote index lets a page start without visiting earlier players.
+pub fn roster_page(offset: u64, limit: u64, out: &mut [u8; >..]) -> bool {
+    if offset > 4294967295 || limit == 0 || limit > PLAYER_PAGE { return false }
+    let start = (offset as usize).min(count())
+    out.push(b'[')
+    for i in start..(start + limit as usize).min(count()) {
+        if i > start { out.push(b',') }
+        let row = remote(i).unwrap()
+        out.extend("{\"name\":")
+        quoted(out, &row.name)
+        out.extend(",\"uuid\":")
+        quoted(out, &auth.dashed(&row.uuid))
+        out.extend(",\"peer\":")
+        quoted(out, &LIVE.members[row.peer].name)
+        out.extend(",\"server\":")
+        quoted(out, &row.backend)
+        out.push(b'}')
+    }
+    out.push(b']')
+    true
+}
+
+pub fn command(line: &[u8], out: &mut [u8; >..]) -> bool {
+    if equal_bytes(line, "cluster") || equal_bytes(line, "cluster status") {
+        snapshot(out)
+        return true
+    }
+    if equal_bytes(line, "cluster members") { roster_json_all(out); return true }
+    if DIVERGED != 0 { return false }
+    if equal_bytes(line, "cluster configuration") { configuration_json(out); return true }
+    if !str.starts_with(line, "cluster ") { return false }
+    let rest = &line[8..line.len()]
+    let (verb, args) = str.split_once(rest, b' ').unwrap_or((rest, ""))
+    let (target, value) = str.split_once(args, b' ').unwrap_or((args, ""))
+    if equal_bytes(verb, "players") {
+        var fields = str.fields(args)
+        let start = str.parse_u64(fields.next().unwrap_or("0")).unwrap_or(4294967296)
+        let limit = if let Some(size) = fields.next() { str.parse_u64(size).unwrap_or(0) } else { PLAYER_PAGE }
+        return fields.next().is_none() && roster_page(start, limit, out)
+    }
+    if equal_bytes(verb, "verify") && args.len() == 0 {
+        if !request_check() { return false }
+    } else if equal_bytes(verb, "leave") && args.len() > 0 && !equal_bytes(args, "--force") {
+        if !leave_peer(args) { return false }
+    } else if membership_action(verb) {
+        if !change_membership(rest, LIVE.id, out) { return false }
+    } else if equal_bytes(verb, "message") || equal_bytes(verb, "transfer") || equal_bytes(verb, "kick") {
+        if !action(verb, target, value) { return false }
+    } else if equal_bytes(verb, "state") && args.len() == 0 {
+        state_json(out)
+        return true
+    } else if equal_bytes(verb, "get") && bus.valid_name(args) {
+        out.extend("{\"key\":")
+        quoted(out, args)
+        out.extend(",\"value\":")
+        match get(args) { Some(v) => quoted(out, v), None => out.extend("null") }
+        out.extend(",\"applied\":")
+        str.push_u64(out, APPLIED)
+        out.push(b'}')
+        return true
+    } else if equal_bytes(verb, "set") && value.len() > 0 {
+        if !set(target, value) { return false }
+    } else if equal_bytes(verb, "delete") {
+        if !set(args, "") { return false }
+    } else if equal_bytes(verb, "maintenance") && (equal_bytes(args, "on") || equal_bytes(args, "off")) {
+        if !propose("control.maintenance", args) { return false }
+    } else if (equal_bytes(verb, "cordon") || equal_bytes(verb, "uncordon")) && bus.valid_name(args) {
+        if !control.READY { return false }
+        let i = match managed.destination(args) { Some(i) => i, None => return false }
+        let id = managed.requested_id(i, args)
+        let on = equal_bytes(verb, "cordon")
+        if id == 0 && managed.group_base(i) != i || id != 0 && on && !managed.slot_active(i) { return false }
+        // The slot exists before the registry is recovered. Fence a
+        // concrete target so a delayed commit cannot drain its successor.
+        var key: [u8; ..64] = []
+        key.extend(if id == 0 { "control.cordon." } else { "control.member." })
+        key.extend(&config.BACKENDS[i].name)
+        var setting: [u8; ..24] = []
+        setting.extend(if on { "on" } else { "off" })
+        if id != 0 { setting.extend(fmt.text(n = 24, ":{}", id).bytes()) }
+        if !propose(&key, &setting) { return false }
+    } else { return false }
+    out.extend("{\"queued\":true}")
+    true
+}
+
+pub fn local_name() -> &[u8] { &LIVE.name }
+
+pub fn peer_name(peer: usize) -> &[u8] {
+    if peer < LIVE.members.len() && !retired(LIVE.members[peer].id) { &LIVE.members[peer].name } else { "" }
+}

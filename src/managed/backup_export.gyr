@@ -1,0 +1,111 @@
+// Controller RPCs have a short deadline. Let the serial repository worker
+// verify membership and fetch one S3 artifact, then serve bounded ranges
+// on the next poll. No shared digest is readable on a game grant alone.
+use config
+use hal.host.Errno
+use mem
+use os.file
+use os.sys
+use s3
+use str
+
+struct ExportRequest {
+    game: [u8; ..32], id: u64, action: u8, pooled: bool, digest: [u8; 32],
+    path: [u8; ..1024], failed: bool, until: u64,
+}
+const NO_EXPORT: ExportRequest = ExportRequest {
+    game: [], id: 0, action: 0, pooled: false, digest: [0; 32], path: [], failed: false, until: 0,
+}
+static var EXPORT_REQUEST: ExportRequest = NO_EXPORT
+static var EXPORT_INDEX: Option<mem.Rows<[u8; 32]>> = None
+
+fn release_export_file() {
+    if EXPORT_REQUEST.path.len() != 0 {
+        let _ = file.remove(&EXPORT_REQUEST.path)
+        EXPORT_REQUEST.path.clear()
+    }
+}
+
+fn release_export() {
+    release_export_file()
+    if let Some(rows) = EXPORT_INDEX { let _ = mem.release_rows(rows) }
+    EXPORT_INDEX = None
+    EXPORT_REQUEST = NO_EXPORT
+}
+
+fn export_permitted() -> bool {
+    if let Some(rows) = EXPORT_INDEX {
+        let allowed = referenced(&rows, &EXPORT_REQUEST.digest, EXPORT_REQUEST.pooled)
+        EXPORT_INDEX = Some(rows)
+        return allowed
+    }
+    false
+}
+
+fn prepare_export(i: usize, id: u64, pooled: bool, action: u8, digest: &[u8; 32]) -> u16 {
+    if JOB != Job.Idle { return 425 }
+    let job = &mut EXPORT_REQUEST
+    if !str.eq(&job.game, backup_name(i)) || job.id != id || job.pooled != pooled {
+        release_export()
+        job.game.extend(backup_name(i))
+        job.id = id
+        job.pooled = pooled
+    }
+    job.until = now_ms() + 60000
+    if action == job.action && str.eq(&job.digest, digest) {
+        if job.failed { release_export(); return 500 }
+        if job.path.len() != 0 && !absent(&job.path) { return 200 }
+    }
+    release_export_file()
+    job.action = action
+    for j in 0..32 { job.digest[j] = digest[j] }
+    job.failed = false
+    if action == COPY_OBJECT && EXPORT_INDEX.is_some() {
+        if !export_permitted() { return 403 }
+        if !BACKUP.s3_only { return 200 }
+    }
+    OWNER = i
+    JOB = Job.Export
+    425
+}
+
+async fn export_manifest(i: usize) -> Result<(), Errno> {
+    let job = &mut EXPORT_REQUEST
+    var stream = if BACKUP.s3_only { make_archive(i, &mut job.path)? } else { regular(&archive_path(i, job.id), sys.O_RDONLY)? }
+    var result = if BACKUP.s3_only { await download_archive(i, job.id, &mut stream) } else { Ok(()) }
+    if result.is_ok() && EXPORT_INDEX.is_none() {
+        var index = mem.rows<[u8; 32]>()
+        result = await read_references(&job.game, job.id, &mut stream, &mut index, None)
+        if result.is_ok() { EXPORT_INDEX = Some(index) } else { let _ = mem.release_rows(index) }
+    }
+    let _ = file.close(stream)
+    result
+}
+
+async fn stage_export(i: usize) -> Result<(), Errno> {
+    if BACKUP.s3_only { let _ = repository(i, true)? }
+    if EXPORT_INDEX.is_none() || EXPORT_REQUEST.action == COPY_MANIFEST { (await export_manifest(i))? }
+    if EXPORT_REQUEST.action == COPY_MANIFEST { return Ok(()) }
+    release_export_file()
+    if !export_permitted() { return Err(INVALID) }
+    if !BACKUP.s3_only { return Ok(()) }
+    let job = &mut EXPORT_REQUEST
+    let key = cloud_object(i, &job.digest, job.pooled)
+    var stream = make_archive(i, &mut job.path)?
+    let loaded = await s3.download(&S3, &key, &mut stream, BACKUP.bytes)
+    let size = file.size(&stream)
+    file.close(stream)?
+    if let Err(e) = loaded { return Err(cloud_error(i, "S3 controller copy failed", e)) }
+    if !(await valid_object(&job.path, &job.digest, size?))? { return Err(DAMAGED) }
+    Ok(())
+}
+
+async fn finish_export(i: usize) {
+    if (await stage_export(i)).is_err() {
+        release_export_file()
+        EXPORT_REQUEST.failed = true
+    }
+    EXPORT_REQUEST.until = now_ms() + 60000
+    OWNER = config.NONE
+    JOB = Job.Idle
+}

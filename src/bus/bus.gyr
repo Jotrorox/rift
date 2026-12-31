@@ -1,0 +1,254 @@
+// One executor owns the broker. Publishing never waits for a remote peer
+// or a handler. Queue groups prefer a local member and rotate by the last
+// time each matching member was used.
+use config
+use exec.event
+use lua
+use mem
+use str
+
+static var PUBLISHED: u64 = 0
+static var DELIVERED: u64 = 0
+static var DROPPED: u64 = 0
+static var SLOW: u64 = 0
+static var LUA_BOUND: bool = false
+static var LUA_CURSOR: usize = 0
+pub static var PLAYERS_REVISION: u64 = 0
+
+// A publication may reach every subscription across the entire mesh.
+// Grow the selection with the number of matches. Only queue groups use
+// hash chains, and only buckets touched by this publication need clearing.
+struct Choice { peer: u8, slot: u16, next: u32, bucket: u16 }
+pub const LOCAL: usize = PEERS
+static var GROUP_HEADS: [u32; 65536] = [0; 65536]
+
+fn select_member(rows: &mem.Rows<RemoteInterest>, filters: &[Pattern], selected: &mut [Choice; >..],
+    peer: usize, slot: usize, group: &[u8], served: u64) -> bool {
+    var c = Choice { peer: peer as u8, slot: slot as u16, next: 0, bucket: 0 }
+    if group.len() != 0 {
+        let b = str.hash(group) as usize % 65535 + 1
+        c.bucket = b as u16
+        c.next = GROUP_HEADS[b]
+        var link = c.next
+        while link != 0 {
+            let i = link as usize - 1
+            let previous = selected[i]
+            let host = previous.peer as usize
+            let index = previous.slot as usize
+            let (same, last) = if host == LOCAL {
+                let old = &filters[index]
+                (str.eq(group, &old.queue[0..old.queue_len as usize]), SUBS[index].interest.served)
+            } else {
+                let old = &mem.row(rows, host)[index]
+                (str.eq(group, &old.queue[0..old.queue_len as usize]), old.served)
+            }
+            if same {
+                // Local subscriptions are visited first. Rotate within
+                // that tier, using remote workers only if no local matches.
+                if (host != LOCAL || peer == LOCAL) && last > served {
+                    selected[i].peer = c.peer
+                    selected[i].slot = c.slot
+                }
+                return true
+            }
+            link = previous.next
+        }
+    }
+    if !selected.try_reserve(1) { return false }
+    selected.push(c)
+    if c.bucket != 0 { GROUP_HEADS[c.bucket as usize] = selected.len() as u32 }
+    true
+}
+
+fn matches(rows: &mem.Rows<RemoteInterest>, filters: &[Pattern], subject: &[u8], selected: &mut [Choice; >..]) -> bool {
+    for i in 0..USED {
+        let s = &SUBS[i]
+        if s.interest.id == 0 || s.slow { continue }
+        let item = &filters[i]
+        if covers(&item.subject[0..item.subject_len as usize], subject) &&
+            !select_member(rows, filters, selected, LOCAL, i, &item.queue[0..item.queue_len as usize], s.interest.served) {
+            return false
+        }
+    }
+    if CONNECTED > 0 && federated(subject) {
+        for peer in 0..mem.count(rows) {
+            if !REMOTE[peer].online { continue }
+            let items = mem.row(rows, peer)
+            for i in 0..items.len() {
+                let item = &items[i]
+                if covers(&item.subject[0..item.subject_len as usize], subject) &&
+                    !select_member(rows, filters, selected, peer, i, &item.queue[0..item.queue_len as usize], item.served) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn deliver_choice(rows: &mut mem.Rows<RemoteInterest>, c: Choice, id: usize) -> bool {
+    let peer = c.peer as usize
+    let slot = c.slot as usize
+    if peer == LOCAL {
+        SUBS[slot].interest.served = PUBLISHED
+        return enqueue(slot, id)
+    }
+    let recipient = mem.row(rows, peer)[slot].id
+    if c.bucket != 0 {
+        var owned = mem.empty<RemoteInterest>()
+        mem.swap_row(rows, peer, &mut owned)
+        mem.values_mut(&mut owned)[slot].served = PUBLISHED
+        mem.swap_row(rows, peer, &mut owned)
+        let _ = mem.release(owned)
+    }
+    forward(peer, recipient, id)
+}
+
+fn publish_as(subject: &[u8], payload: &[u8], reply: &[u8], principal: &[u8]) -> Option<usize> {
+    if !valid_subject(subject, false) || payload.len() > LIVE.payload || principal.len() > NAME ||
+        (reply.len() > 0 && !valid_subject(reply, false)) { return None }
+    PUBLISHED += 1
+    // Decision replies have a single private destination. In particular a
+    // broad inbox subscription must never see another service's verdict.
+    if str.starts_with(subject, DECISION_PREFIX) {
+        if reply.len() != 0 { return None }
+        let accepted = decision_response(subject, payload, principal, true)
+        if accepted { DELIVERED += 1 }
+        return Some(if accepted { 1 } else { 0 })
+    }
+    if USED == 0 && CONNECTED == 0 { return Some(0) }
+    var rows = take_interests()
+    let filters = take_patterns()
+    var selected: [Choice; >..] = []
+    let ok = matches(&rows, mem.values(&filters), subject, &mut selected)
+    PATTERNS = Some(filters)
+    if ok && selected.len() == 0 { INTERESTS = Some(rows); return Some(0) }
+    let id = if ok { store(subject, reply, principal, payload) } else { 0 }
+    var count: usize = 0
+    for i in 0..selected.len() {
+        let c = selected[i]
+        if c.bucket != 0 { GROUP_HEADS[c.bucket as usize] = 0 }
+        if id != 0 && deliver_choice(&mut rows, c, id) { count += 1 }
+    }
+    INTERESTS = Some(rows)
+    if id == 0 { DROPPED += 1; return None }
+    release(id)
+    DELIVERED += count as u64
+    // A matched but saturated queue is overload, not a missing responder.
+    if count == 0 && str.starts_with(reply, DECISION_PREFIX) { return None }
+    Some(count)
+}
+
+pub fn host_publish(subject: &[u8], payload: &[u8], reply: &[u8], caller: &[u8] = "") -> usize {
+    if under(subject, "rift.network") { return publish_network(caller, subject, payload, reply) }
+    if config.equal(subject, SERVER_STATE) { return local_report(payload, reply) }
+    if builtin(subject) || under(subject, "rift.events") || under(subject, "rift.node") || under(subject, "rift.server") { return 0 }
+    publish(subject, payload, reply)
+}
+
+pub fn publish(subject: &[u8], payload: &[u8], reply: &[u8]) -> usize {
+    if subject.len() > LIVE.subjects || reply.len() > LIVE.subjects { return 0 }
+    publish_as(subject, payload, reply, "").unwrap_or(0)
+}
+
+// Configured subscriptions remain at the front of SCRIPTS_IN_USE across
+// reloads. A generation-local index shares identical component callbacks
+// without rescanning every live QUIC subscription on each registration.
+const SCRIPT_BUCKETS: usize = SCRIPT_SLOTS * 2
+static var SCRIPT_INDEX: [usize; SCRIPT_BUCKETS] = [0; SCRIPT_BUCKETS]
+static var CONFIGURED_SCRIPTS: usize = 0
+
+fn script_bucket(subject: &[u8], group: &[u8]) -> usize {
+    var at = (str.hash(subject) ^ (str.hash(group) << 1)) as usize % SCRIPT_BUCKETS
+    while SCRIPT_INDEX[at] != 0 {
+        let filter = filter_at(SCRIPT_INDEX[at] - 1)
+        if str.eq(subject, &filter.subject) && str.eq(group, &filter.queue) { break }
+        at = (at + 1) % SCRIPT_BUCKETS
+    }
+    at
+}
+
+fn trim_scripts(keep: usize) {
+    while SCRIPTS_IN_USE.len() > keep { unsubscribe(SCRIPTS_IN_USE[SCRIPTS_IN_USE.len() - 1]) }
+}
+
+pub fn bind() {
+    if LUA_BOUND {
+        // A successful reload can hand the same queues to a different VM.
+        trim_scripts(CONFIGURED_SCRIPTS)
+        for i in &SCRIPTS_IN_USE { SUBS[i].messages.owner = event.me() }
+        if pending() { event.wake_set(event.me()) }
+    } else {
+        for i in 0..LIVE.subscriptions.len() {
+            let _ = subscribe(&LIVE.subscriptions[i], true, event.me())
+        }
+        CONFIGURED_SCRIPTS = SCRIPTS_IN_USE.len()
+        LUA_BOUND = true
+    }
+    SCRIPT_INDEX = [0; SCRIPT_BUCKETS]
+    for i in &SCRIPTS_IN_USE {
+        let filter = filter_at(i)
+        let at = script_bucket(&filter.subject, &filter.queue)
+        SCRIPT_INDEX[at] = i + 1
+    }
+}
+
+pub fn subscribe_script(subject: &[u8], group: &[u8]) -> bool {
+    if !LUA_BOUND || subject.len() > LIVE.subjects || !valid_subject(subject, true) || !valid_queue(group) { return false }
+    let at = script_bucket(subject, group)
+    if SCRIPT_INDEX[at] != 0 { return true }
+    if SCRIPTS_IN_USE.len() >= CONFIGURED_SCRIPTS + DYNAMIC_SCRIPTS { return false }
+    var filter = NO_FILTER
+    filter.subject.extend(subject)
+    filter.queue.extend(group)
+    let i = match subscribe(&filter, true, event.me()) { Some(k) => k, None => return false }
+    SCRIPT_INDEX[at] = i + 1
+    true
+}
+
+pub fn unbind() {
+    trim_scripts(0)
+    LUA_BOUND = false
+}
+
+fn next_script() -> Option<(usize, usize)> {
+    if !LUA_BOUND { return None }
+    let n = SCRIPTS_IN_USE.len()
+    for i in 0..n {
+        let cursor = (i + LUA_CURSOR) % n
+        let slot = SCRIPTS_IN_USE[cursor]
+        if SUBS[slot].messages.size != 0 { return Some((slot, cursor + 1)) }
+    }
+    None
+}
+
+pub fn pending() -> bool { next_script().is_some() }
+
+fn put(m: &mut lua.VM, t: lua.HostValue, k: &[u8], value: &[u8]) -> Result<(), lua.Error> {
+    let v = lua.new_string(m, value)?
+    lua.set_field(m, t, k, v)
+}
+
+fn message_table(m: &mut lua.VM, id: usize, filter: &Filter) -> Result<lua.HostValue, lua.Error> {
+    let t = lua.new_table(m)?
+    let msg = &M[id]
+    put(m, t, "subject", &msg.subject)?
+    put(m, t, "subscription", &filter.subject)?
+    put(m, t, "queue_group", &filter.queue)?
+    if msg.reply.len() > 0 { put(m, t, "reply", &msg.reply)? }
+    if msg.principal.len() > 0 { put(m, t, "principal", &msg.principal)? }
+    var payload: [u8; >..] = []
+    append_payload(id, &mut payload)
+    put(m, t, "payload", &payload)?
+    Ok(t)
+}
+
+pub fn receive(m: &mut lua.VM) -> Result<lua.HostValue, lua.Error> {
+    let (i, cursor) = match next_script() { Some(v) => v, None => return Ok(lua.HostValue.Nil) }
+    LUA_CURSOR = cursor
+    let id = pop(&mut SUBS[i].messages).unwrap()
+    let filter = filter_at(i)
+    let result = message_table(m, id, &filter)
+    release(id)
+    result
+}

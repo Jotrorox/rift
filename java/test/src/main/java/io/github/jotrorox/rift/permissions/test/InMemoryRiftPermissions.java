@@ -9,9 +9,11 @@ import io.github.jotrorox.rift.permissions.ContextSet;
 import io.github.jotrorox.rift.permissions.Contexts;
 import io.github.jotrorox.rift.permissions.EventBus;
 import io.github.jotrorox.rift.permissions.GroupInfo;
+import io.github.jotrorox.rift.permissions.GroupsUpdatedEvent;
 import io.github.jotrorox.rift.permissions.MetaView;
 import io.github.jotrorox.rift.permissions.Node;
 import io.github.jotrorox.rift.permissions.PermissionChangeEvent;
+import io.github.jotrorox.rift.permissions.Preview;
 import io.github.jotrorox.rift.permissions.PermissionException;
 import io.github.jotrorox.rift.permissions.RiftPermissions;
 import io.github.jotrorox.rift.permissions.SubjectRef;
@@ -20,7 +22,10 @@ import io.github.jotrorox.rift.permissions.Subscription;
 import io.github.jotrorox.rift.permissions.Trace;
 import io.github.jotrorox.rift.permissions.Tristate;
 import io.github.jotrorox.rift.permissions.client.Compiler;
-import io.github.jotrorox.rift.permissions.client.Resolver;
+import io.github.jotrorox.rift.permissions.Resolver;
+import io.github.jotrorox.rift.permissions.CommandReply;
+import io.github.jotrorox.rift.permissions.CompiledGroup;
+import java.util.function.BiFunction;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -59,11 +64,15 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
     private final List<ContextCalculator<?>> calculators = new CopyOnWriteArrayList<>();
     private final Map<Class<?>, List<Consumer<Object>>> listeners = Map.of(
             PermissionChangeEvent.class, new CopyOnWriteArrayList<>(),
+            GroupsUpdatedEvent.class, new CopyOnWriteArrayList<>(),
             SubjectUpdatedEvent.class, new CopyOnWriteArrayList<>());
     private long revision;
+    private final BiFunction<UUID, String, CommandReply> commands;
+    private final Set<UUID> joined = new LinkedHashSet<>();
 
     private InMemoryRiftPermissions(Builder builder) {
-        this.store = builder.store;
+        this.store = builder.store.copy();
+        this.commands = builder.commands;
         this.clock = builder.clock;
         this.server = builder.server;
         this.uuids = builder.uuids;
@@ -126,6 +135,42 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
     }
 
     @Override
+    public synchronized CompletableFuture<Optional<CompiledGroup>> fetchGroup(String name) {
+        Compiler.Group group = store.groups().get(new SubjectRef.Group(name).name());
+        if (group == null) return CompletableFuture.completedFuture(Optional.empty());
+        var root = new Compiler.User(new UUID(0, 0), group.name(), group.nodes());
+        CompiledSubject rules = Compiler.compile(root, store.groups(), now(), revision);
+        return CompletableFuture.completedFuture(Optional.of(new CompiledGroup(revision, group.name(),
+                rules.entries(), rules.prefix(), rules.suffix(), rules.meta())));
+    }
+
+    @Override
+    public synchronized CompletableFuture<CompiledSubject> playerJoined(UUID id) {
+        joined.add(id);
+        return load(id);
+    }
+
+    @Override public synchronized void playerLeft(UUID id) { joined.remove(id); }
+    @Override public boolean isAvailable() { return true; }
+
+    @Override
+    public Subscription onUpdate(Consumer<UUID> listener) {
+        return events().subscribe(SubjectUpdatedEvent.class, update -> listener.accept(update.uuid()));
+    }
+
+    @Override
+    public CompletableFuture<CommandReply> command(UUID actor, String line) {
+        if (commands == null) {
+            return CompletableFuture.completedFuture(new CommandReply(false, revision(), "No command handler installed"));
+        }
+        try {
+            return CompletableFuture.completedFuture(commands.apply(actor, line));
+        } catch (RuntimeException error) {
+            return CompletableFuture.failedFuture(error);
+        }
+    }
+
+    @Override
     public synchronized List<GroupInfo> groups() {
         List<GroupInfo> result = new ArrayList<>();
         for (Compiler.Group group : store.groups().values()) {
@@ -148,12 +193,22 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
     }
 
     @Override
+    public synchronized CompletableFuture<Preview> preview(Actor.Player actor, Change change) {
+        try {
+            var ops = store.copy().apply(change, now());
+            return CompletableFuture.completedFuture(new Preview(revision, ops.size(), ops, false));
+        } catch (PermissionException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    @Override
     public CompletableFuture<Applied> apply(Actor.Player actor, Change change, String reason) {
         PermissionChangeEvent event;
         Applied applied;
         List<SubjectUpdatedEvent> updates = new ArrayList<>();
         synchronized (this) {
-            Map<UUID, CompiledSubject> before = compileAll();
+            Map<UUID, CompiledSubject> before = compileAll(store);
             List<PermissionChangeEvent.Op> ops;
             try {
                 ops = store.apply(change, now());
@@ -165,7 +220,7 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
             }
             revision++;
             List<UUID> changed = new ArrayList<>();
-            compileAll().forEach((uuid, after) -> {
+            compileAll(store).forEach((uuid, after) -> {
                 CompiledSubject old = before.get(uuid);
                 if (old == null || !sameContent(old, after)) {
                     changed.add(uuid);
@@ -186,13 +241,16 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
             applied = new Applied(revision, ops.size(), changed, List.copyOf(groups));
         }
         dispatch(PermissionChangeEvent.class, event);
+        if (!event.groups().isEmpty()) dispatch(GroupsUpdatedEvent.class, new GroupsUpdatedEvent(event.revision()));
         updates.forEach(update -> dispatch(SubjectUpdatedEvent.class, update));
         return CompletableFuture.completedFuture(applied);
     }
 
-    private Map<UUID, CompiledSubject> compileAll() {
+    private Map<UUID, CompiledSubject> compileAll(Store store) {
         Map<UUID, CompiledSubject> all = new HashMap<>();
-        for (UUID uuid : store.users().keySet()) {
+        Set<UUID> known = new LinkedHashSet<>(store.users().keySet());
+        known.addAll(joined);
+        for (UUID uuid : known) {
             all.put(uuid, Compiler.compile(store.user(uuid), store.groups(), now(), revision));
         }
         return all;
@@ -265,7 +323,15 @@ public final class InMemoryRiftPermissions implements RiftPermissions {
         };
         private Function<Object, ContextSet> contexts;
 
+        private BiFunction<UUID, String, CommandReply> commands;
+
         private Builder() {}
+
+        /** Supply the backend command responses used by your plugin. */
+        public Builder commands(BiFunction<UUID, String, CommandReply> handler) {
+            commands = Objects.requireNonNull(handler);
+            return this;
+        }
 
         /**
          * @param server the {@code server} context of players (default {@code test})

@@ -14,7 +14,7 @@ import org.bukkit.event.Listener;
 
 /**
  * The opt-in chat format ({@code chat} in config.yml): the sender's prefix and suffix in their
- * current contexts, read from the replica like the Vault and PlaceholderAPI bridges read them. It
+ * current contexts, read from the local replica. It
  * sets the renderer early, so a chat plugin that sets its own later still wins.
  */
 final class ChatFormatter implements Listener {

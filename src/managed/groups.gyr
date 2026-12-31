@@ -1,0 +1,321 @@
+use cluster
+use config
+use control
+use players
+use policy
+
+// Give remote owners a heartbeat to report their initial registrations
+// before replacing apparently missing minimum or spare capacity.
+static var DISCOVERY_UNTIL: u64 = 0
+
+// Use the same overrides as the admission queue so a full instance does
+// not prevent a player from using another member with room.
+pub fn admission_limit(i: usize) -> usize {
+    if cluster.queues_enabled() { return cluster.queue_capacity(i, group_base(i)) }
+    let direct = policy.member_capacity(i)
+    if direct > 0 { return direct }
+    let inherited = policy.capacity(group_base(i))
+    if inherited > 0 { inherited } else { capacity(i) }
+}
+
+fn room(i: usize) -> bool {
+    let limit = admission_limit(i)
+    limit == 0 || total_demand(i).reservations < limit
+}
+
+// Retry a lost seat or a lost owner separately from game startup failures.
+pub fn missed_admission(i: usize) -> bool {
+    if !distributed(i) { return false }
+    // Another allocation can exhaust this host while the admission
+    // queue commits the seat, before we have sent our first request.
+    if !slot_active(i) && !eligible(i) { return true }
+    if delegated(i) { return remote_status(i) == UNREACHABLE || !REMOTE[i].granted }
+    !room(i)
+}
+
+// A group occupies consecutive slots. Its routing alias balances over
+// active members. A numbered instance bypasses balancing and still
+// passes through every admission check.
+pub fn choose(i: usize) -> Option<usize> { choose_except(i, &[false; MAX]) }
+
+// Health and command completion need an answer about the routing name.
+// They must neither register a game nor require its first host to be up.
+pub fn routable(i: usize, generation: u64 = 0) -> bool {
+    if i >= config.NBACKENDS { return false }
+    if generation != 0 { return instance_id(i) == generation && slot_active(i) && eligible(i) }
+    let g = LIVE[i].group
+    if g.slots == 0 { return eligible(i) }
+    if g.first != i { return slot_active(i) && eligible(i) }
+    if distributed(i) { return choose(i).is_some() }
+    for j in i..i + g.slots {
+        if eligible(j) && !control.drained(j) { return true }
+    }
+    false
+}
+
+// A lost seat or connection can be retried on another group member.
+// A numbered endpoint still names exactly one game.
+pub fn choose_except(i: usize, tried: &[bool; MAX], generation: u64 = 0, current: usize = config.NONE,
+    existing_only: bool = false) -> Option<usize> {
+    if i >= config.NBACKENDS || CLOSING { return None }
+    if generation != 0 {
+        if tried[i] || instance_id(i) != generation || !slot_active(i) || !eligible(i) { return None }
+        return Some(i)
+    }
+    let g = LIVE[i].group
+    let across = distributed(i)
+    if g.slots == 0 || i != g.first {
+        if tried[i] || across && !slot_active(i) { return None }
+        return if eligible(i) { Some(i) } else { None }
+    }
+    if !across && paused(i) || across && control.CORDON[i] { return None }
+    var selected = config.NONE
+    var expand = !existing_only
+    for j in g.first..g.first + g.slots {
+        if tried[j] {
+            if !across { expand = false }
+            continue
+        }
+        if !eligible(j) || control.drained(j) { continue }
+        // Use the capacity already available before waking another host.
+        if across && !slot_active(j) && (existing_only || total_demand(j).reservations == 0) { continue }
+        // A transfer can only enter a different game. Keep the current
+        // member as a fallback solely to report a same-server request.
+        if selected == config.NONE || selected == current {
+            selected = j
+            continue
+        }
+        if j == current { continue }
+        let busy = total_demand(j).reservations
+        let best = total_demand(selected).reservations
+        let free = room(j)
+        let old_free = room(selected)
+        if free != old_free {
+            if free { selected = j }
+        } else if (if g.fill && free { busy > best } else { busy < best }) {
+            selected = j
+        }
+    }
+    // Failed launches and connections must not register a whole pool of games.
+    if !expand || dev_mode(i) {
+        return if selected == config.NONE { None } else { Some(selected) }
+    }
+    if across {
+        // Registration happens after the admission queue has granted
+        // a seat. Speculative routing never starts an exported process.
+        if g.scale && (selected == config.NONE || !room(selected)) {
+            if let Some(j) = choose_open(g, tried, false) { return Some(j) }
+        }
+    } else if g.scale && LIVE[i].policy.wake && (selected == config.NONE || !room(selected)) && can_wake(g) {
+        // A group with zero minimum can still wake its first instance on demand.
+        if let Some(j) = free_member(g) {
+            if !register(j, true) { return None }
+            return Some(j)
+        }
+    }
+    if selected == config.NONE { None } else { Some(selected) }
+}
+
+fn usable_slot(j: usize) -> bool {
+    if moving_group(j) { return false }
+    if distributed(j) && SCHEDULE != AVAILABLE { return false }
+    let s = &SERVERS[j]
+    !s.active && !s.removing && !s.stopping && s.state == State.Stopped && s.pid == 0 && !control.drained(j) && fits_host(j)
+}
+
+fn free_slot(j: usize) -> bool {
+    usable_slot(j) && (!distributed(j) || can_allocate(LIVE[j].group, j))
+}
+
+fn free_member(g: Group) -> Option<usize> {
+    if !distributed(g.first) && local_registrations(g) >= g.limit { return None }
+    var selected = config.NONE
+    var best: u64 = 0
+    for j in g.first..g.first + g.slots {
+        if !owns(j) || !free_slot(j) { continue }
+        if let Some(serial) = next_serial(j) {
+            if selected == config.NONE || serial < best { selected = j; best = serial }
+        }
+    }
+    if selected == config.NONE { None } else { Some(selected) }
+}
+
+fn register(i: usize, start: bool) -> bool {
+    if !owns(i) || !free_slot(i) || paused(i) { return false }
+    let id = match next_serial(i) { Some(v) => v, None => return false }
+    if !bind_instance(i, id, true) { return false }
+    activate(i, start)
+    instance_event(i, "created")
+    let g = LIVE[i].group
+    // Simultaneous losses each incur the normal cooldown. Only a
+    // replacement that itself keeps crashing inherits a longer delay.
+    SERVERS[i].prior_delay = SERVERS[g.first].failure_delay
+    SERVERS[g.first].scale_at = now_ms() + g.cooldown_ms as u64
+    true
+}
+
+// A new player may wake an empty pool immediately after ordinary scale-down.
+// Losing the last game to a crash must not bypass the replacement backoff.
+fn can_wake(g: Group) -> bool {
+    let s = &SERVERS[g.first]
+    now_ms() >= s.scale_at || s.failure_delay == 0 && members(g) == 0
+}
+
+// An owner's final synchronous check closes the race between proxies.
+// Only pending logins may cause registration, never old joined-only rows.
+fn admit_local(i: usize, increase: usize, retained: usize) -> bool {
+    // The shared queue has already serialized new group admissions.
+    // Reapplying its balancing target here would reject a member move
+    // that retained a seat. A separate member limit still applies.
+    let limit = if cluster.queues_enabled() { cluster.queue_capacity(i, group_base(i), true) } else { admission_limit(i) }
+    let local_pool = !cluster.queues_enabled() && policy.capacity(group_base(i)) != 0 && policy.member_capacity(i) == 0
+    let fresh = if local_pool { increase - increase.min(retained) } else { increase }
+    if limit > 0 && fresh > 0 && SERVERS[i].reservations + fresh > limit { return false }
+    if SERVERS[i].active { return can_serve(i) }
+    if vacancy(i) != VACANT { return false }
+    let g = LIVE[i].group
+    // Reserve the place during a cooldown. The scaler gives pending
+    // reservations priority and starts only if demand is still present.
+    if !can_wake(g) { return true }
+    register(i, true)
+}
+
+// Only this proxy's tickets belong in the contribution it advertises.
+// Owner aggregates include other proxies through replace_waiting.
+pub fn set_waiting(i: usize, n: usize) {
+    if i < MAX && LIVE[i].group.slots > 0 { SERVERS[group_base(i)].waiting = n.min(players.MAX) }
+}
+
+fn members(g: Group) -> usize {
+    var count: usize = 0
+    for j in g.first..g.first + g.slots { if slot_active(j) { count += 1 } }
+    count
+}
+
+// Count each game being woken once, even when two pending arrivals on
+// one proxy need different owners before either registration is visible.
+// Idle ports and stale joined-only reports contribute no extra capacity.
+pub fn admission_members(i: usize) -> usize {
+    let g = LIVE[i].group
+    if g.slots == 0 { return 1 }
+    let waking = !slot_active(i)
+    var observed: usize = 0
+    for j in g.first..g.first + g.slots {
+        if j == i || slot_active(j) || waking && SERVERS[j].reservations > SERVERS[j].players { observed += 1 }
+    }
+    observed.min(g.limit)
+}
+
+fn retire(i: usize) {
+    withdraw_identity(i)
+    SERVERS[i].active = false
+    registration_drain(i, false)
+    SERVERS[i].removing = LIVE[i].policy.storage == Storage.Disposable
+    request_stop(i, true)
+    instance_event(i, "removed")
+}
+
+fn desired(g: Group, load: usize) -> usize {
+    let places = (g.capacity * g.percent + 99) / 100
+    let need = (load + places - 1) / places + g.spare
+    need.max(g.minimum).min(g.limit)
+}
+
+// Back off across generations, even when removing the only failed member
+// leaves the pool empty. Never shorten a configured cooldown over five minutes.
+fn failure_delay(cooldown: u64, previous: u64) -> u64 {
+    (previous * 2).min(300000).max(cooldown).max(100)
+}
+
+// Scale by one member per cooldown. Retire failed disposable games ahead
+// of healthy ones, then prefer the last idle member to keep slot one stable.
+fn scale(g: Group, now: u64) {
+    if dev_mode(g.first) || moving_group(g.first) { return }
+    if OWNER >= g.first && OWNER < g.first + g.slots { return }
+    let across = distributed(g.first)
+    if across && (!control.READY || control.DRAINING || control.MAINTENANCE || control.CORDON[g.first]) { return }
+    let waiting = SERVERS[g.first].waiting + SERVERS[g.first].remote_waiting
+    var load: usize = if waiting >= g.queue_threshold { waiting } else { 0 }
+    var live: usize = 0
+    var stable: usize = 0
+    var uncertain = false
+    var last = config.NONE
+    var failed = config.NONE
+    var failures: usize = 0
+    for j in g.first..g.first + g.slots {
+        let s = &SERVERS[j]
+        if delegated(j) && remote_status(j) <= UNEXPORTED { uncertain = true }
+        if owns(j) && evacuating(j) { continue }
+        let demand_ = total_demand(j)
+        let reservations = demand_.reservations.max(demand_.players)
+        if !slot_active(j) {
+            // A connected player can outlive a keeper's controller.
+            // Only a reachable vacancy with a pending wake counts toward
+            // the minimum while the registration is still outstanding.
+            if across && reservations > 0 && (if owns(j) { can_serve(j) } else { remote_status(j) >= SLEEPING }) {
+                if owns(j) && vacancy(j) == VACANT {
+                    if !register(j, true) { SERVERS[g.first].scale_at = now + 5000 }
+                    return
+                }
+                load += reservations
+                live += 1
+            }
+            continue
+        }
+        load += reservations
+        if delegated(j) {
+            if remote_status(j) < SLEEPING { continue }
+        } else {
+            if s.disabled || across && (s.stopping || control.drained(j)) { continue }
+            if exhausted(j) {
+                // A keeper can report failure before its child is reaped.
+                // Wait for the worker to finish and for any leases to expire.
+                if owns(j) && !persistent(j) && reservations == 0 && now >= RECOVER_UNTIL[j] &&
+                    !s.start && !s.stopping && s.pid == 0 && s.workdir.len() == 0 && world_offline(j) {
+                    failures += 1
+                    if failed == config.NONE && may_remove(j) { failed = j }
+                }
+                continue
+            }
+            if s.state == State.Stopped && !s.stopping { SERVERS[j].start = true }
+        }
+        live += 1
+        // A broken template can briefly open its port before exiting.
+        // Require a second of local readiness before clearing the delay.
+        if running(j) && (delegated(j) || now >= s.empty_since + 1000) {
+            stable += 1
+            SERVERS[j].prior_delay = 0
+        }
+        // Keep the slot ordering even if the last member is still booting.
+        // Wait for that worker instead of discarding a ready earlier game.
+        if reservations == 0 && !s.stopping { last = j }
+    }
+    if across && now < DISCOVERY_UNTIL { return }
+    let need = desired(g, load)
+    if stable > 0 && stable >= need { SERVERS[g.first].failure_delay = 0 }
+    // Use spare capacity first. If that replacement fails too, make
+    // room before launching any more copies of the broken template.
+    if live < need && (failed == config.NONE || live + failures <= need) {
+        let free = if across { choose_open(g, &[false; MAX], true) } else { free_member(g) }
+        if let Some(i) = free {
+            // Only the owner of the selected slot can register it.
+            if !owns(i) || register(i, true) { return }
+            if failed == config.NONE { SERVERS[g.first].scale_at = now + 5000; return }
+        }
+    }
+    if failed != config.NONE {
+        if !persist(failed, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
+        retire(failed)
+        let delay = failure_delay(g.cooldown_ms as u64, SERVERS[failed].prior_delay)
+        SERVERS[g.first].failure_delay = delay
+        SERVERS[g.first].scale_at = now + delay
+    } else if live > need && last != config.NONE && owns(last) && running(last) &&
+        now >= RECOVER_UNTIL[last] && !(uncertain && persistent(last)) {
+        if !may_remove(last) || !persist(last, Change.Remove) { SERVERS[g.first].scale_at = now + 5000; return }
+        retire(last)
+        SERVERS[g.first].scale_at = now + g.cooldown_ms as u64
+    } else if failures > 0 {
+        // Ownership changed. Retain the registration and its files.
+        SERVERS[g.first].scale_at = now + 5000
+    }
+}

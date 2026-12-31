@@ -1,15 +1,9 @@
 package io.github.jotrorox.rift.permissions.paper;
 
-import io.github.jotrorox.rift.permissions.Change;
-import io.github.jotrorox.rift.permissions.CompiledSubject;
-import io.github.jotrorox.rift.permissions.ContextSet;
-import io.github.jotrorox.rift.permissions.Filter;
 import io.github.jotrorox.rift.permissions.GroupInfo;
-import io.github.jotrorox.rift.permissions.Node;
-import io.github.jotrorox.rift.permissions.NodeKind;
-import io.github.jotrorox.rift.permissions.Patch;
-import io.github.jotrorox.rift.permissions.SubjectRef;
-import java.util.List;
+import io.github.jotrorox.rift.permissions.MetaView;
+import io.github.jotrorox.rift.permissions.Resolver;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.function.Function;
 import net.milkbowl.vault.chat.Chat;
@@ -19,14 +13,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.ServicePriority;
 
-/**
- * Vault {@code Permission} and {@code Chat} providers. Reads come from the replica (offline players
- * are fetched once); writes become {@link Change}s and block for the proxy's reply with the
- * configured timeout, because Vault is synchronous. A {@code world} argument adds
- * {@code server=<this server>} and {@code world=<world>} contexts to writes.
- *
- * <p>Kept apart from the plugin class so that Vault's classes load only when Vault is installed.
- */
+/** Vault's synchronous providers. The plugin class loads these only when Vault is installed. */
 final class VaultHook {
     private VaultHook() {}
 
@@ -37,13 +24,12 @@ final class VaultHook {
                 .register(Chat.class, new VaultChat(permission, plugin, lookups), plugin, ServicePriority.Highest);
     }
 
-    private static SubjectRef user(OfflinePlayer player) {
-        return SubjectRef.user(player.getUniqueId());
+    private static String user(OfflinePlayer player) {
+        return player.getUniqueId().toString();
     }
 
-    /** Write contexts: global without a world, otherwise this server and that world. */
-    private static ContextSet scope(Lookups lookups, String world) {
-        return world == null ? ContextSet.empty() : lookups.scope(world);
+    private static long now() {
+        return Instant.now().getEpochSecond();
     }
 
     @SuppressWarnings("deprecation")
@@ -92,8 +78,7 @@ final class VaultHook {
 
         @Override
         public boolean playerAdd(String world, OfflinePlayer player, String permission) {
-            return lookups.apply(Change.setNode(user(player),
-                    Node.permission(permission, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "user", user(player), "permission", "set", permission, "true");
         }
 
         @Override
@@ -103,8 +88,7 @@ final class VaultHook {
 
         @Override
         public boolean playerRemove(String world, OfflinePlayer player, String permission) {
-            return lookups.apply(Change.unsetNode(user(player),
-                    Node.permission(permission, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "user", user(player), "permission", "unset", permission);
         }
 
         @Override
@@ -112,28 +96,21 @@ final class VaultHook {
             return playerRemove(world, Lookups.player(player), permission);
         }
 
-        /** The group's own permission nodes only: inherited ones are resolved per player. */
         @Override
         public boolean groupHas(String world, String group, String permission) {
-            String node = Node.normalizePattern(permission);
-            ContextSet active = lookups.contexts(world);
-            return lookups.group(group).stream()
-                    .flatMap(info -> info.nodes().stream())
-                    .filter(n -> n.payload() instanceof Node.Permission p && p.key().equals(node))
-                    .filter(n -> n.contexts().isSubsetOf(active))
-                    .anyMatch(n -> ((Node.Permission) n.payload()).value());
+            return lookups.group(group)
+                    .map(g -> Resolver.check(g, permission, lookups.contexts(world), now()).asBoolean(false))
+                    .orElse(false);
         }
 
         @Override
         public boolean groupAdd(String world, String group, String permission) {
-            return lookups.apply(Change.setNode(SubjectRef.group(group),
-                    Node.permission(permission, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "group", group, "permission", "set", permission, "true");
         }
 
         @Override
         public boolean groupRemove(String world, String group, String permission) {
-            return lookups.apply(Change.unsetNode(SubjectRef.group(group),
-                    Node.permission(permission, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "group", group, "permission", "unset", permission);
         }
 
         @Override
@@ -149,7 +126,7 @@ final class VaultHook {
 
         @Override
         public boolean playerAddGroup(String world, OfflinePlayer player, String group) {
-            return lookups.apply(Change.setNode(user(player), Node.inherit(group, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "user", user(player), "parent", "add", group);
         }
 
         @Override
@@ -159,7 +136,7 @@ final class VaultHook {
 
         @Override
         public boolean playerRemoveGroup(String world, OfflinePlayer player, String group) {
-            return lookups.apply(Change.unsetNode(user(player), Node.inherit(group, true).contexts(scope(lookups, world))));
+            return lookups.apply(world, "user", user(player), "parent", "remove", group);
         }
 
         @Override
@@ -219,7 +196,7 @@ final class VaultHook {
             return plugin.isEnabled();
         }
 
-        private <T> T meta(String world, OfflinePlayer player, Function<io.github.jotrorox.rift.permissions.MetaView, T> read) {
+        private <T> T meta(String world, OfflinePlayer player, Function<MetaView, T> read) {
             lookups.load(player.getUniqueId());
             return read.apply(lookups.client().meta(player.getUniqueId(), lookups.contexts(player, world)));
         }
@@ -228,54 +205,23 @@ final class VaultHook {
             return meta(world, player, view -> view.value(key.toLowerCase(java.util.Locale.ROOT)));
         }
 
-        private Optional<String> groupMeta(String group, String key) {
-            String normalized = key.toLowerCase(java.util.Locale.ROOT);
-            return lookups.group(group).flatMap(info -> info.nodes().stream()
-                    .filter(node -> node.contexts().isEmpty() && node.payload() instanceof Node.Meta meta
-                            && meta.key().equals(normalized))
-                    .map(node -> ((Node.Meta) node.payload()).value())
-                    .findFirst());
+        private Optional<MetaView> groupView(String world, String group) {
+            return lookups.group(group).map(g -> Resolver.meta(g, lookups.contexts(world), now()));
         }
 
-        private Optional<String> groupDecoration(String group, NodeKind kind) {
-            return lookups.group(group).flatMap(info -> info.nodes().stream()
-                    .filter(node -> node.contexts().isEmpty() && node.kind() == kind)
-                    .max(java.util.Comparator.comparingInt(VaultChat::priority))
-                    .map(node -> node.payload().storageValue()));
+        private Optional<String> groupMeta(String world, String group, String key) {
+            return groupView(world, group).flatMap(meta -> meta.value(key.toLowerCase(java.util.Locale.ROOT)));
         }
 
-        private static int priority(Node node) {
-            return switch (node.payload()) {
-                case Node.Prefix p -> p.priority();
-                case Node.Suffix s -> s.priority();
-                default -> Integer.MIN_VALUE;
-            };
-        }
-
-        /**
-         * Set a decoration so that it wins: ten above the highest priority the subject can see, as
-         * LuckPerms' Vault hook does. {@code null} removes the subject's own decorations of that kind.
-         */
-        private boolean decorate(SubjectRef subject, String world, NodeKind kind, String text, List<Integer> visible) {
-            ContextSet contexts = scope(lookups, world);
+        // The proxy computes the winning priority and replaces Vault's previous entry
+        // together, so even back-to-back setters never race a stale local snapshot.
+        private void decorate(String world, String kind, String subject, String field, String text) {
+            String priority = Integer.toString(lookups.decorationPriority());
             if (text == null || text.isEmpty()) {
-                return lookups.apply(Change.bulk(Filter.kind(kind).subject(subject).contexts(contexts), Patch.remove()));
+                lookups.apply(world, kind, subject, "meta", "remove" + field, priority, "--vault");
+            } else {
+                lookups.apply(world, kind, subject, "meta", "set" + field, priority, text, "--vault");
             }
-            int priority = visible.stream().mapToInt(Integer::intValue).max().orElse(90) + 10;
-            Node node = kind == NodeKind.PREFIX ? Node.prefix(priority, text) : Node.suffix(priority, text);
-            return lookups.apply(Change.setNode(subject, node.contexts(contexts)));
-        }
-
-        private List<Integer> playerPriorities(OfflinePlayer player, NodeKind kind) {
-            lookups.load(player.getUniqueId());
-            Optional<CompiledSubject> subject = lookups.client().compiled(player.getUniqueId());
-            return subject.map(s -> (kind == NodeKind.PREFIX ? s.prefix() : s.suffix()).stream()
-                    .map(CompiledSubject.Decoration::priority).toList()).orElse(List.of());
-        }
-
-        private List<Integer> groupPriorities(String group, NodeKind kind) {
-            return lookups.group(group).map(info -> info.nodes().stream()
-                    .filter(node -> node.kind() == kind).map(VaultChat::priority).toList()).orElse(List.of());
         }
 
         @Override
@@ -290,7 +236,7 @@ final class VaultHook {
 
         @Override
         public void setPlayerPrefix(String world, OfflinePlayer player, String prefix) {
-            decorate(user(player), world, NodeKind.PREFIX, prefix, playerPriorities(player, NodeKind.PREFIX));
+            decorate(world, "user", user(player), "prefix", prefix);
         }
 
         @Override
@@ -310,7 +256,7 @@ final class VaultHook {
 
         @Override
         public void setPlayerSuffix(String world, OfflinePlayer player, String suffix) {
-            decorate(user(player), world, NodeKind.SUFFIX, suffix, playerPriorities(player, NodeKind.SUFFIX));
+            decorate(world, "user", user(player), "suffix", suffix);
         }
 
         @Override
@@ -320,31 +266,38 @@ final class VaultHook {
 
         @Override
         public String getGroupPrefix(String world, String group) {
-            return groupDecoration(group, NodeKind.PREFIX).orElse("");
+            return groupView(world, group).map(MetaView::prefix).orElse("");
         }
 
         @Override
         public void setGroupPrefix(String world, String group, String prefix) {
-            decorate(SubjectRef.group(group), world, NodeKind.PREFIX, prefix, groupPriorities(group, NodeKind.PREFIX));
+            decorate(world, "group", group, "prefix", prefix);
         }
 
         @Override
         public String getGroupSuffix(String world, String group) {
-            return groupDecoration(group, NodeKind.SUFFIX).orElse("");
+            return groupView(world, group).map(MetaView::suffix).orElse("");
         }
 
         @Override
         public void setGroupSuffix(String world, String group, String suffix) {
-            decorate(SubjectRef.group(group), world, NodeKind.SUFFIX, suffix, groupPriorities(group, NodeKind.SUFFIX));
+            decorate(world, "group", group, "suffix", suffix);
         }
 
         private void setPlayerMeta(String world, OfflinePlayer player, String key, Object value) {
-            lookups.apply(Change.setNode(user(player), Node.meta(key, String.valueOf(value)).contexts(scope(lookups, world))));
+            setMeta(world, "user", user(player), key, value);
         }
 
         private void setGroupMeta(String world, String group, String key, Object value) {
-            lookups.apply(Change.setNode(SubjectRef.group(group),
-                    Node.meta(key, String.valueOf(value)).contexts(scope(lookups, world))));
+            setMeta(world, "group", group, key, value);
+        }
+
+        private void setMeta(String world, String kind, String subject, String key, Object value) {
+            if (value == null) {
+                lookups.apply(world, kind, subject, "meta", "unset", key);
+            } else {
+                lookups.apply(world, kind, subject, "meta", "set", key, value.toString());
+            }
         }
 
         private static int parseInt(Optional<String> value, int fallback) {
@@ -390,7 +343,7 @@ final class VaultHook {
 
         @Override
         public int getGroupInfoInteger(String world, String group, String node, int defaultValue) {
-            return parseInt(groupMeta(group, node), defaultValue);
+            return parseInt(groupMeta(world, group, node), defaultValue);
         }
 
         @Override
@@ -420,7 +373,7 @@ final class VaultHook {
 
         @Override
         public double getGroupInfoDouble(String world, String group, String node, double defaultValue) {
-            return parseDouble(groupMeta(group, node), defaultValue);
+            return parseDouble(groupMeta(world, group, node), defaultValue);
         }
 
         @Override
@@ -450,7 +403,7 @@ final class VaultHook {
 
         @Override
         public boolean getGroupInfoBoolean(String world, String group, String node, boolean defaultValue) {
-            return parseBoolean(groupMeta(group, node), defaultValue);
+            return parseBoolean(groupMeta(world, group, node), defaultValue);
         }
 
         @Override
@@ -480,7 +433,7 @@ final class VaultHook {
 
         @Override
         public String getGroupInfoString(String world, String group, String node, String defaultValue) {
-            return groupMeta(group, node).orElse(defaultValue);
+            return groupMeta(world, group, node).orElse(defaultValue);
         }
 
         @Override

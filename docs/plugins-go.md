@@ -1,388 +1,264 @@
-# Go plugins
+# Write a Rift component in Go
 
-A Go plugin is a WebAssembly component built with [TinyGo](https://tinygo.org)
-and the SDK in [`sdk/go`](../sdk/go) (module
-`github.com/Jotrorox/rift/sdk/go`): plain Go types, a no-op default for every
-hook and host-call wrappers. This guide shows how the plugin contract looks in
-Go. [Plugins](plugins.md) covers enabling and trust;
-[Plugin events and commands](plugin-events.md) says what each event and answer
-means.
+The [Go SDK](../sdk/go/README.md) provides handlers, host calls and
+builders for [player text](text.md) and [menus](menus.md). A compiled
+component runs in the Gyr companion process. Go and TinyGo are only
+needed on the build machine.
 
-## Build
+## Run the example
 
-Upstream Go cannot emit WebAssembly components yet
-([golang/go#65333](https://github.com/golang/go/issues/65333)), so TinyGo is
-the supported compiler. It needs
-[`wasm-tools`](https://github.com/bytecodealliance/wasm-tools) on `PATH` and
-`wasm-opt` from [Binaryen](https://github.com/WebAssembly/binaryen) (bundled in
-TinyGo's Linux release; `brew install binaryen` on macOS).
+Use TinyGo 0.42.0 with a compatible Go installation. The tested combination
+uses Go 1.25.6, `wasm-tools` 1.263.0 and `wasm-opt` 134. Put the tools on
+`PATH` and check `tinygo version` to see which Go installation it selected.
+The [example module](../examples/plugins/go/go.mod) resolves the SDK from
+this checkout. The first build fetches the Go module dependencies.
 
-**Use TinyGo 0.42.0** (see [gotchas](#gotchas)):
+From the Rift repository root, build Rift and the guest.
 
 ```sh
-go get github.com/Jotrorox/rift/sdk/go@v0.3.0
-tinygo build -target=wasip2 --wit-package path/to/rift/wit --wit-world plugin -no-debug -o my_plugin.wasm .
+make OUT=build build
+make -C examples/plugins/go
+cp examples/plugins/go/rift.lua build/sdk/go/
+build/rift check build/sdk/go/rift.lua
+build/rift --config build/sdk/go/rift.lua
 ```
 
-- `--wit-package` takes the `wit/` directory of a Rift checkout (or a packaged
-  WIT from `wasm-tools component wit --wasm -o rift-plugin.wasm wit`).
-- `-no-debug` strips DWARF. `-scheduler=none` shrinks the output further for a
-  plugin that starts no goroutines.
-- Check the result with `wasm-tools component wit my_plugin.wasm`.
+The [example configuration](../examples/plugins/go/rift.lua) expects a
+backend on `127.0.0.1:25566`. Join the proxy on `127.0.0.1:25565` and
+run `/hello`, then `/hi`. Alex sees `Welcome, Alex! #1` and
+`Welcome, Alex! #2`. Each player has a separate counter. Rift persists
+the counters in `.rift-hello.store` beside the configuration.
+Run `/hello banner` to see the greeting between two rows of equals signs.
+The [background worker](#defer-a-player-decision) renders this version
+without changing the counter.
 
-[`sdk/go/README.md`](../sdk/go/README.md) has the SDK's details.
+The [guest](../examples/plugins/go/main.go) reads `greeting` from
+`components.hello.config_json`. Omitting the setting gives `Hello`.
+The allowlist grants `store.increment` for player greetings, `meta.name`
+for the console reply and three background imports for banners. With the
+[operator service](plugins.md#operator-commands-and-http) enabled, an
+operator with the `execute` grant can run `rift admin plugins run hi`.
+This prints `Welcome from hello` and leaves player counters unchanged.
 
-## A minimal plugin
+## Write a handler
+
+Create a Go module for your plugin. Set `RIFT` to the absolute path of a
+Rift source checkout and run these commands inside your new directory.
+
+```sh
+go mod init example.com/my-plugin
+go mod edit -replace "github.com/Jotrorox/rift/sdk/go=$RIFT/sdk/go"
+```
+
+In `main.go`, register handlers from the package initializer. Each
+instance gets its own Go state. This example registers a player command
+with a permission check and a formatted reply.
 
 ```go
 package main
 
 import "github.com/Jotrorox/rift/sdk/go/rift"
 
-var deny string
-
 func init() {
-	rift.OnInit(func(configJSON string) (rift.Registration, error) {
-		name, ok, err := rift.ConfigString(configJSON, "deny")
-		if err != nil {
-			return rift.Registration{}, err
-		}
-		if ok {
-			deny = name
-		}
-		return rift.Registration{
-			Commands: []rift.CommandSpec{{Name: "hello", Permission: "hello.use", Suggest: rift.SuggestPlayers()}},
-		}, nil
-	})
-	rift.OnLogin(func(ctx rift.Context) rift.Decision {
-		if deny != "" && ctx.Name == deny {
-			return rift.Deny(rift.Plain("You are not welcome here."))
-		}
-		return rift.Continue()
-	})
-	rift.OnCommand(func(ctx rift.Context) rift.Decision {
-		return rift.Message(rift.Plain("Hello, " + ctx.Name + "!"))
-	})
+    rift.OnInit(func(string) (rift.Registration, error) {
+        return rift.Registration{
+            Commands: []rift.CommandSpec{{Name: "welcome", Permission: "welcome.use"}},
+        }, nil
+    })
+    rift.OnCommand(func(ctx rift.Context) rift.Decision {
+        greeting := rift.Mini("<gold>Hello, <who>!").Arg("who", ctx.Name)
+        return rift.Message(greeting.Text())
+    })
 }
 
 func main() {}
 ```
 
-```toml
-# plugins/my-plugin/plugin.toml
-name = "my-plugin"
-version = "0.1.0"
-api = "0.3"
-engine = "wasm"
-entry = "my_plugin.wasm"
+Build the `plugin` world from the [WIT contract](../wit/rift-plugin.wit).
 
-[capabilities]
-filesystem = ["data"]
-network = false
-env = []
+```sh
+go mod tidy
+tinygo build -target=wasip2 -scheduler=none -no-debug \
+    --wit-package "$RIFT/wit" --wit-world plugin -o welcome.wasm .
+wasm-tools validate welcome.wasm
+wasm-tools component wit welcome.wasm
 ```
 
-Then `rift.plugin("my-plugin", { deny = "Mallory" })` in `rift.lua`.
-[`examples/plugins/hello-go`](../examples/plugins/hello-go) is the complete
-example (`make TINYGO=/path/to/tinygo`), behaving exactly like the Rust, C and
-Lua examples.
+The component must export `rift:plugin/handler@0.3.0`. Copy the file
+beside your `rift.lua` and add it to the returned configuration table.
+This example constructs its reply locally and requires no Rift imports.
+Enable [online mode](plugins.md#player-identity) for its player command.
 
-## Mapping the contract
+```lua
+components = { welcome = { path = "welcome.wasm", allow = {} } },
+permissions = { users = { Alex = { permissions = { ["welcome.use"] = true } } } },
+```
 
-| Contract | Go |
+Run `rift check` with that configuration before starting the proxy. The
+check links and initializes the component and verifies its registration.
+An error returned by `OnInit` fails validation. Use `ConfigString` for a
+single string setting and `DecodeConfig` for structured JSON.
+
+## Reload settings in place
+
+Set `hot_reload = true` to update the primary. Background workers keep the
+settings received in `OnWorkInit` until they restart.
+Register a `func(configJSON string) error` with `rift.OnReload`. When only
+`config_json` changes, Rift calls this handler on the running instance
+with the full new JSON. Share a settings function between `OnInit` and
+`OnReload` as in the [policy guest](../examples/plugins/go/policy/main.go).
+Validate the new values before assigning them. Keep one-time work such as
+subscribing to the bus in `OnInit`. An error rejects the edit. The SDK
+returns `rift.ErrNoReload` when no handler is installed. Rebuild and deploy
+the Wasm file after adding the handler.
+
+To try this with the greeting example, replace `background = true` with
+`hot_reload = true` before starting Rift. Edit `greeting` and reload
+`rift.lua`. The next `/hello` uses the new greeting. Removing the key
+restores `Hello`. The banner command needs the background worker.
+
+## Choose hooks and host services
+
+Leave `Registration.Hooks` nil to register all installed handlers. Set it
+to a list of hook constants for explicit selection. An empty non-nil list
+invokes the host's default set, which excludes chat, kicks, HTTP and
+generic events. The SDK supplies defaults for all required exports.
+
+| Goal | SDK entry points |
 | --- | --- |
-| `handler` exports | `rift.OnInit`, `rift.OnLogin`, `rift.OnCommand`, ... set from a package `init` function. The host calls exports right after instantiation and never runs `main`, which must exist but stays empty. Every hook has a default. |
-| `registration` | `rift.Registration{Commands, Hooks}`. Leave `Hooks` nil and the SDK lists exactly the hooks you set a handler for; see [commands](#commands) and [chat and kick](#chat-and-kick). |
-| `text` | `rift.Plain`, `rift.JSON` and the builders `rift.Mini`, `rift.Legacy`, `rift.Component`; see [text](#text). |
-| `decision` | `rift.Continue()`, `rift.Deny(text)`, `rift.Server(name)`, `rift.Message(text)`, `rift.Queue(server)`, `rift.LeaveQueue()`; `route` answers are `rift.RouteDefault()`, `rift.RouteBackend`, `rift.RouteReject`. |
-| `suggest`, `status` | `rift.OnSuggest` returns `[]rift.Suggestion{{Text, Tooltip}}`; `rift.OnStatus` returns a `*rift.StatusOverride` whose `Motd`, `Version` and `Sample` are texts, or nil. |
-| `chat`, `kick` | `rift.OnChat(func(rift.ChatAttempt) rift.Decision)` and `rift.OnKick(func(rift.Context) rift.Decision)`; see [chat and kick](#chat-and-kick). |
-| `dialog` | `rift.ShowDialog`, `rift.ClearDialog`; clicks on the plugin's [dialogs](dialogs.md) reach `rift.OnDialog(func(rift.DialogResponse))`, which needs no hook in the registration. |
-| `menu`, `players.menu` | [Menus](menus.md): `rift.ShowMenu(target, rift.Menu{...})`, `rift.UpdateMenu(target, id, rift.MenuPatch{...})`, `rift.CloseMenu(target, id)` (`""` closes whatever menu is open) and the JSON text variants `rift.ShowMenuJSON`, `rift.UpdateMenuJSON`. `rift.Menu`, `rift.Button` and `rift.MenuPatch` are plain structs; unset fields stay out of the JSON, and `Glint`, `Details`, `Tooltip` and a patch's `Text` are pointers (`rift.Ptr`). Events reach `rift.OnMenu(func(rift.MenuEvent))`, which needs no hook in the registration: `event.Kind`, `event.Click` and `event.Reason` are typed constants with an `Other` case, and `event.PayloadString()`, `event.StateString()`, `event.DecodePayload(&v)` and `event.DecodeState(&v)` read the JSON. |
-| `players` | `rift.Players`, `rift.Player`, `rift.PlayerNames`, `rift.SendMessage`, `rift.SendActionBar`, `rift.SendTitle`, `rift.SetTabList`, `rift.SetBossBar`, `rift.Kick`, `rift.Transfer`, `rift.Broadcast`, `rift.Lookup`, `rift.Search`, `rift.SetLanguage`; see [players, languages and groups](#players-languages-and-groups). |
-| `background` | `rift.Defer`, `rift.Resolve`, `rift.Run`, `rift.IsWorker` with `rift.OnWork`, `rift.OnWorkInit` and `rift.OnJobDone`; see [background work](#background-work). |
-| `store` | `rift.StoreGet`, `StoreSet`, `StoreDelete`, `StoreIncrement`, `StoreList`. |
-| `permissions` | `rift.HasPermission`, `SetPermission`, `AddGroup`, `RemoveGroup`, `Groups`, `ListGroupsJSON`, `Meta`, `SetMeta`. |
-| `bus` | `rift.Publish`, `Reply`, `Request`, `Subscribe`, `Unsubscribe`, `StreamPublish`. |
-| `servers` | `rift.ServerCreate`, `ServerRemove`, `ServerStart`, `ServerStop`, `TemplateDownload`, `Control`. |
-| `timers` | `rift.Every`, `After`, `CancelTimer`. |
-| `log`, `meta` | `rift.Log(level, msg)` and `Tracef` ... `Errorf`; `rift.Name`, `Version`, `DataDir`, `ConfigDir`, `Clock`, `Time`, and `rift.API()`, the contract version the host implements (`0.3.0`). |
-| `text` | `rift.RenderText`, `PlainText`, `ToLegacy`, `ToMini` (since 0.2.1); see [text](#text). |
-| `result<T, string>` | `(T, error)` with a `rift.HostError`. |
-| `option<T>` | Parameters: `""` for an optional string, `0` for an optional Unix time, the zero `rift.Text{}` for an optional text. Record fields: pointers (`rift.Ptr(v)` makes one) and zero texts. |
-| configuration JSON | `rift.ConfigString(json, "key")` returns `(value, ok, err)` with a built-in parser; `rift.DecodeConfig(json, &cfg)` uses `encoding/json`, which adds about 850 KB. |
+| Route players and check admission | `OnRoute`, `OnLogin`, `OnInitialServer`, `OnBeforeTransfer`, `OnKick` |
+| Observe a session | `OnJoin`, `OnAfterTransfer`, `OnDisconnect`, `OnEvent` |
+| Read joined players and authenticated profile properties | `Player`, `Players`, `PlayerInfo.Properties` |
+| Query and update player history | `Lookup`, `Search`, `SetLanguage` |
+| Answer a status ping or a command | `OnStatus`, `OnCommand`, `OnSuggest` |
+| Filter messages or unhandled commands | `OnChat` |
+| Build player text | `Plain`, `Mini`, `Legacy`, `Msg`, `Component` |
+| Convert localized text | `RenderText`, `PlainText`, `ToLegacy`, `ToMini` |
+| Read host metadata | `Name`, `Version` for the Rift release, `API` for the WIT version, `Clock`, `Time` |
+| Display interactive screens | `ShowMenu`, `UpdateMenu`, `OnMenu`, `ShowDialog`, `OnDialog` |
+| Send and receive bus messages | `Subscribe` from `OnInit`, then `OnMessage`, `Publish`, `Reply` |
+| Request a reply or append a retained record | `Request`, `StreamPublish` |
+| Schedule a callback | `After`, `Every`, `OnTimer`, `CancelTimer` |
+| Run a background job | `Run`, `OnWorkInit`, `OnWork`, `OnJobDone` |
+| Answer a player decision later | `Defer`, `Resolve` |
+| Serve an operator endpoint | `OnHTTP` with `components.NAME.http = true` |
 
-## Text
+`OnHTTP` receives both [named API and web extension requests](plugins.md#operator-commands-and-http).
+Only web extension calls include an `operator` field in `ContextJSON`.
+Return `nil` for unrecognized paths so another plugin can handle `/ext`.
 
-Everything a player reads is a `rift.Text`, the contract's
-[`text`](plugin-events.md#text): plain text shown exactly as written, or a JSON
-text component.
+For dynamic completion, set `CommandSpec.Suggest` to `rift.SuggestDynamic()`
+and return up to 1,024 entries from `OnSuggest`. Use 1 to 256 UTF-8 bytes
+per entry, without control characters. Add an optional tooltip with
+`rift.Suggestion{Text: "menu", Tooltip: rift.Plain("Open your mailbox")}`.
+Use up to 256 bytes of literal text or 32 KiB of JSON per tooltip.
+Rift sends the first 100 distinct prefix matches.
 
-```go
-rift.SendMessage(ctx.UUID, rift.Plain("Welcome back."))
-rift.SendActionBar(ctx.UUID, rift.JSON(`{"text":"Lobby","color":"green"}`))
-return rift.Deny(rift.Plain("You are banned."))
+For documentation on a specific type or function run
+`go doc github.com/Jotrorox/rift/sdk/go/rift.Context` or
+`go doc github.com/Jotrorox/rift/sdk/go/rift.OnLogin` inside the plugin
+module. Consult [component lifecycle and services](plugins.md#component-lifecycle-and-services)
+for the import names, storage limits and callback budgets. List each
+import you use in `allow`. Menu and dialog responses and job completions
+go to their owner automatically.
+
+Rift serializes calls to an instance. Return promptly from each callback.
+Use [background jobs](plugins.md#background-jobs) for work that can finish
+after the callback returns. The worker has separate memory and receives
+the same configuration through `OnWorkInit`. Send its result to the primary
+through the return value of `OnWork`. The guest has no host filesystem
+mounts by default. See [directory grants](plugins.md#live-host-access)
+for direct access. Use the private store to persist small values.
+
+## Defer a player decision
+
+The [banner command](../examples/plugins/go/main.go) queues work with
+`Run` and returns a normal message immediately if submission fails.
+After a successful submission it calls `Defer`, saves the ticket under
+the job handle and returns `Continue()`. The primary receives `OnJobDone`
+after the command callback. It removes the ticket and calls `Resolve`
+with a message for either the banner or the error. Enable
+`background = true` and grant `background.run`, `background.defer` and
+`background.resolve` for this pattern.
+
+The primary can defer a login, initial server choice, transfer check,
+command, chat or kick. Once deferred, the ordinary return value is ignored.
+Resolve on the primary within one second of admission, including queue
+time. `Resolve` returns `false` for an expired, unknown or answered ticket.
+The ticket belongs to the decision. A job handle only identifies work.
+
+## Permission, bus and server grants
+
+Pass player UUIDs to `HasPermission`, `Meta` and `Groups`.
+`ListGroupsJSON()` returns all group definitions. To edit
+[permissions](permissions.md), grant the specific import and check the
+error the host returns. These calls use `uuid` for the player affected.
+
+| Go call | Explicit grant |
+| --- | --- |
+| `rift.SetPermission(uuid, "chat.read", rift.Ptr(true))` | `permissions.set` |
+| `rift.AddGroup(uuid, "guide", uint64(rift.Time()) + 3600)` | `permissions.add-group` and `meta.time` |
+| `rift.RemoveGroup(uuid, "guide")` | `permissions.remove-group` |
+| `rift.SetMeta(uuid, "color", rift.Ptr("blue"), "", 0)` | `permissions.set-meta` |
+
+Passing `nil` for the value removes a direct permission or metadata
+entry. An empty context string selects global metadata. An expiry of zero
+is permanent. Other expiries are absolute Unix seconds.
+
+`Request("game.echo", payload, 100)` requires `bus.request` and waits on
+the primary or a worker for the first reply. Choose a separate responder and a positive
+timeout in milliseconds. `StreamPublish(subject, payload)` requires
+`bus.stream-publish` and returns the sequence number when exactly one
+[stream](messaging.md) matches. Both calls share the remaining hook budget.
+Rift accepts 1 through 60000 ms and reserves at least 100 ms to finish
+guest work. A call may time out earlier or fail immediately when little
+time remains.
+
+Use `Control("servers", "{}")` with `servers.control` for a JSON inventory.
+`Control("nodes", "{}")` uses the same plugin grant. A console or HTTP
+operator also needs the `servers` permission to list nodes.
+`"groups"` and `"templates"` also take an empty object. Direct operations
+`ServerCreate`, `ServerStart`, `ServerStop`, `ServerRemove` and
+`TemplateDownload` take a group, instance name or template and return
+the operator receipt. They require the corresponding `servers.create`,
+`servers.start`, `servers.stop`, `servers.remove` or `servers.download`
+grant. Using `Control` for an action requires its grants as well. Send a
+JSON object of at most 8 KiB from an active primary callback. See the
+[operation list](plugins.md#server-controls) for status, nodes, drain
+and the other control grants.
+
+## Respond to policy requests
+
+The [policy guest](../examples/plugins/go/policy/main.go) subscribes to
+`policy.login` during initialization. For each request, it sends a JSON
+verdict to the single-use address in `BusMessage.Reply`. The
+[sample configuration](../examples/plugins/go/policy/rift.lua) points the
+[login decision](remote-decisions.md) at the same subject. This local
+subscriber works with the in-process broker, so the example needs no QUIC
+listener. A rule pinned to a named external `responder` ignores local replies.
+
+```sh
+make -C examples/plugins/go policy
+cp examples/plugins/go/policy/rift.lua build/sdk/go/policy.lua
+build/rift check build/sdk/go/policy.lua
+build/rift --config build/sdk/go/policy.lua
 ```
 
-The builders write a JSON component, escaping every string, without
-`encoding/json`; their `Text()` method returns the `rift.Text`:
+The example denies the exact test name `Blocked` and allows other names.
+Use an authenticated UUID for a production access decision. A Go component
+that only needs to check logins on its own proxy can implement `OnLogin`
+directly.
 
-```go
-// Rift markup, written as {"mini": "...", "args": {...}}; see docs/text.md.
-welcome := rift.Mini("<gold>Welcome, <rank> <player>!</gold> <gray><click:run_command:/spawn>[Spawn]").
-	Arg("player", ctx.Name).                       // shown as written, never parsed
-	ArgComponent("rank", rift.Legacy("&c[Admin]")) // a component argument
-rift.SendMessage(ctx.UUID, welcome.Text())
+## Verify changes
 
-// A style argument wraps what the template puts inside <team>...</team>.
-tag := rift.Mini("<team>[<tag>]</team> <name>").
-	ArgStyle("team", "<#55ffff><bold>").Arg("tag", "RED").Arg("name", ctx.Name)
+The integration test supplies a temporary backend, two Minecraft clients
+and an authenticated operator. It checks the import allowlist, configuration
+errors, aliases, deferred replies, worker errors, settings reloads and
+persistent counters across component and proxy restarts.
 
-// A message from the plugin's messages.toml, written as {"message": "...", "args": {...}}.
-rift.SendMessage(ctx.UUID, rift.Msg("invited").Arg("from", "Alex").Text())
-
-// Text you splice into markup yourself: < becomes \< and \ becomes \\.
-safe := rift.Mini("<gray>" + rift.Escape(motdLine))
-
-// Legacy codes, written as {"legacy": "...", "marker": "&"}; .Marker('§') for another marker.
-rift.SendTitle(ctx.UUID, rift.Title{
-	Title:    rift.Mini("<green>Lobby").Text(),
-	Subtitle: rift.Legacy("&7Have fun").Text(),
-	FadeIn:   10, Stay: 70, FadeOut: 20,
-})
-
-// A component field by field (1.21.5 spellings; Rift converts for older clients).
-accept := rift.Component("[Accept]").Color("green").Bold().
-	RunCommand("/party accept Alex").HoverText("Join Alex's party").
-	Extra(rift.Plain(" or ignore it"))
-return rift.Message(accept.Text())
-
-// Other contents, styles and events.
-joined := rift.Translate("multiplayer.player.joined").
-	With(rift.Component("Alex").Color("yellow")).Fallback("Alex joined")
-head := rift.Head("Alex").Hat(false).HoverEntity("minecraft:player", uuid, nil)
-diamond := rift.Sprite("item/diamond").Shadow("#000000", 0.5).HoverItem("minecraft:diamond", 3)
+```sh
+make -C sdk/go test check-bindings
+make -C examples/plugins/go all policy
+python3 tests/sdk_go.py --binary build/rift --guest build/sdk/go/hello.wasm \
+    --policy build/sdk/go/policy.wasm
 ```
-
-- `rift.Mini` takes `Arg` (shown as written), `ArgComponent` and `ArgStyle`
-  (a [style argument](text.md#style-arguments): markup made only of formatting tags).
-  `rift.Msg(key)` takes the same three. A message comes from the plugin's
-  `messages.toml`; see [plugin messages](text.md#plugin-messages). It is `Msg` because
-  `rift.Message` is the decision that shows a player text.
-- `rift.Escape(s)` escapes text for splicing into markup. An argument needs no
-  escaping.
-- `rift.RenderText(text, language)`, `rift.PlainText`, `rift.ToLegacy` and
-  `rift.ToMini` (the contract's `text` interface) ask Rift to convert text, with
-  markup, legacy codes and the plugin's messages resolved in `language`
-  (`"de"`; `""` for the default). Each returns `(string, error)`: compact
-  JSON, the words, `§` codes or markup. Use them for text that leaves through
-  a bus payload, an HTTP response or a log line, and in `OnInit` to check a
-  template from the configuration:
-
-  ```go
-  if _, err := rift.RenderText(rift.Mini(cfg.Greeting).Text(), ""); err != nil {
-  	return rift.Registration{}, err
-  }
-  line, err := rift.PlainText(rift.Msg("created").Text(), "de")
-  ```
-- The component builders:
-
-  | Kind | Functions and methods |
-  | --- | --- |
-  | Content | `rift.Component(text)`, `rift.Translate(key)` with `With(args...)` and `Fallback(s)`, `rift.Keybind(key)`, `rift.Sprite(sprite)` with `Atlas(atlas)`, `rift.Head(name)` with `Hat(false)` |
-  | Style | `Color`, `Bold`, `Italic`, `Underlined`, `Strikethrough`, `Obfuscated`, `Decoration(name, on)` (`Decoration("italic", false)` turns it off), `Font(id)`, `Shadow("#rrggbb", opacity)`, `Insertion` |
-  | Click | `RunCommand`, `SuggestCommand`, `OpenURL`, `CopyToClipboard`, `ChangePage(page)` |
-  | Hover | `HoverText` (plain), `Hover` (a component), `HoverItem(id, count)`, `HoverEntity(type, uuid, name)` (`name` may be nil) |
-  | Other | `Extra` (children), `Field` (any other key, raw JSON) |
-
-  Sprites and heads need 1.21.9 or newer; older clients drop them.
-- Builders nest through the `TextJSON` interface (`JSON() string`), which
-  `rift.Text` implements too.
-- The zero `rift.Text{}` is "none" where text is optional: leave out a title's
-  `Subtitle`, a suggestion's `Tooltip`, a tab list footer or the texts of a
-  `rift.StatusOverride`.
-
-```go
-rift.OnSuggest(func(ctx rift.Context) []rift.Suggestion {
-	return []rift.Suggestion{{Text: "lobby", Tooltip: rift.Mini("<gray>The main lobby").Text()}}
-})
-rift.OnStatus(func(ping rift.Ping) *rift.StatusOverride {
-	return &rift.StatusOverride{
-		Motd:   rift.Mini("<gold>My network").Text(),
-		Sample: []rift.Text{rift.Plain("§7Hello")},
-	}
-})
-```
-
-Rift reads markup only from a `mini` object: `rift.Plain("<red>hi")` is shown
-as written. Pass player input with `Arg` or `rift.Plain`, never by
-concatenating it into markup. The tags are listed in [Styled text](text.md).
-
-## Commands
-
-A `rift.CommandSpec` has other names in `Aliases` (at most 16), and `Console`
-lets operators run the command from the console:
-
-```go
-rift.CommandSpec{
-	Name: "find", Aliases: []string{"whereis"}, Permission: "find.use",
-	Suggest: rift.SuggestPlayers(), Console: true,
-}
-```
-
-- The hooks always see `find` in `ctx.Command`, whichever name was typed.
-- For a console run `ctx.Console` is true, `ctx.Name` is `CONSOLE`, `ctx.UUID`
-  is empty and `ctx.ConnectionID` is 0; a `rift.Message` decision is printed
-  for the operator ([commands](plugin-events.md#commands)).
-- `Suggest` is one of `rift.SuggestNone()`, `SuggestFixed(...)`,
-  `SuggestPlayers()`, `SuggestServers()` and `SuggestDynamic()`, which asks
-  `rift.OnSuggest`.
-
-## Chat and kick
-
-`rift.OnChat` handles the [`chat`](plugin-events.md#chat) event and
-`rift.OnKick` the `kick` event. Rift delivers both only when the hook list
-names `rift.HookChat` and `rift.HookKick`: an empty list means every hook
-except these two. With `Hooks` nil the SDK lists them when the handler is set.
-
-```go
-rift.OnChat(func(attempt rift.ChatAttempt) rift.Decision {
-	if attempt.Kind == rift.ChatMessage && muted[attempt.Ctx.UUID] {
-		return rift.Deny(rift.Plain("You are muted."))
-	}
-	return rift.Continue()
-})
-
-rift.OnKick(func(ctx rift.Context) rift.Decision {
-	// ctx.Server is the backend that kicked, ctx.Reason its reason.
-	return rift.Server("lobby")
-})
-```
-
-| Hook | Input | Answers |
-| --- | --- | --- |
-| `chat` | `attempt.Text` is the message, or the command line without its slash. For a command (`rift.ChatCommand`), `attempt.Ctx.Command` is the root name and `attempt.Ctx.Args` the rest | `Continue` or `Deny` |
-| `kick` | `ctx.Server` and `ctx.Reason` | `Continue` (leave it to `network.on_kick`), `Deny` (disconnect with the text) or `Server` |
-
-With signed chat, the first deny costs that player their
-[chat signing](plugin-events.md#denying-costs-the-player-chat-signing).
-
-## Background work
-
-[Background work](plugin-events.md#background-work) explains the model and
-its rules. Workers need `[background]` in the manifest.
-
-In Go a worker is another instance of the component with its own memory and
-globals. Its package `init` functions run, so the handlers are set. It then
-runs the `rift.OnWorkInit` handler once, with the plugin configuration, and the
-`rift.OnWork` handler once per job. The result returns to the main instance
-through `rift.OnJobDone`.
-
-```go
-// Main instance: the login tickets waiting for a job, by job handle.
-var pending = map[uint64]uint64{}
-
-func init() {
-	// Main instance: defer the answer and queue the lookup.
-	rift.OnLogin(func(ctx rift.Context) rift.Decision {
-		ticket, err := rift.Defer()
-		if err != nil {
-			return rift.Continue()
-		}
-		handle, err := rift.Run([]byte(ctx.UUID))
-		if err != nil {
-			rift.Resolve(ticket, rift.Continue())
-		} else {
-			pending[handle] = ticket
-		}
-		return rift.Continue() // ignored once the hook is deferred
-	})
-
-	// Worker: the slow part. payload is the UUID queued above.
-	rift.OnWork(func(payload []byte) ([]byte, error) {
-		banned, err := banDatabaseHas(string(payload)) // may block
-		if err != nil {
-			return nil, err
-		}
-		if banned {
-			return []byte("1"), nil
-		}
-		return []byte("0"), nil
-	})
-
-	// Main instance: answer the deferred login.
-	rift.OnJobDone(func(handle uint64, result []byte, err error) {
-		ticket, ok := pending[handle]
-		if !ok {
-			return
-		}
-		delete(pending, handle)
-		decision := rift.Continue()
-		if err == nil && string(result) == "1" {
-			decision = rift.Deny(rift.Plain("You are banned."))
-		}
-		rift.Resolve(ticket, decision)
-	})
-}
-```
-
-- `rift.Defer` works in `OnLogin`, `OnInitialServer`, `OnBeforeTransfer`,
-  `OnCommand`, `OnChat` and `OnKick`.
-- `rift.Resolve` returns false when the answer came after the hook's
-  deadline.
-- `OnJobDone` reports a failed job with a `rift.JobError`: the error `OnWork`
-  returned, or the host's reason. Without an `OnWork` handler every job fails
-  with `rift.ErrNoWork`.
-- `rift.IsWorker()` tells the two kinds of instance apart in code they share.
-
-## Players, languages and groups
-
-[The player directory and languages](plugin-events.md#the-player-directory-and-languages)
-describes the records and the language rules. In Go:
-
-- `rift.Player` and `rift.Players` return `rift.PlayerInfo` with the player's
-  `IP`, profile `Properties`, `VisibleTo`, `Locale` and `Language`. `Locale`
-  is nil while Rift does not know it: always in `OnLogin`, and in `OnJoin` for
-  clients before 1.20.2.
-- `rift.Lookup` and `rift.Search` return `rift.PlayerRecord` with `UUID`,
-  `Name`, `FirstSeen`, `LastSeen`, `LastIP`, `LastServer`, `Online` and
-  `Language`.
-- `rift.SetLanguage(target, "de_de")` sets the language of Rift's own
-  messages for a player; `""` goes back to the client's locale. `ctx.Language`
-  has it from `OnLogin` on.
-
-```go
-record, err := rift.Lookup("Alex") // a UUID, or the last name, case-insensitive
-if err == nil && record != nil && !record.Online {
-	rift.Infof("%s was last seen on %s", record.Name, record.LastServer)
-}
-recent, _ := rift.Search("al", 10) // by name prefix, most recently seen first, 1..=100
-```
-
-`rift.AddGroup` takes an expiry in Unix seconds, `0` for none; a new expiry
-replaces an earlier one:
-
-```go
-rift.AddGroup(ctx.UUID, "vip", uint64(rift.Time())+30*24*3600) // for 30 days
-rift.AddGroup(ctx.UUID, "builder", 0)                          // until removed
-```
-
-## Gotchas
-
-- **Pin TinyGo 0.42.0.** TinyGo 0.43.0 and 0.44.0 allocate the memory the host
-  writes arguments and results into (`cabi_realloc`) as manually managed memory
-  that the garbage collector never reclaims, and the generated bindings never
-  free it. Every hook call and every host call that passes strings or lists
-  then leaks: about 3 KB per round of five hooks in the hello-go conformance
-  run, against a flat 2 MB heap with 0.42.0. CI builds with 0.42.0.
-- **The WASI CLI imports are always there.** TinyGo's `wasip2` target expects
-  the WASI CLI import set even when a plugin uses none of it, which is why
-  guests build against world `plugin`. Capabilities decide what the plugin
-  can reach.
-- **Panics trap.** A panic ends the call and marks the instance failed; Rift
-  applies `on_failure` and restarts it per `failure.restart`. A hook still
-  running at its deadline is interrupted the same way.
-- **Single-threaded.** The host never calls one instance concurrently, so
-  handlers need no locking. Goroutines run only while a hook runs.
-- **Size.** `encoding/json` and `fmt` are large under TinyGo; prefer
-  `rift.ConfigString` and plain string concatenation in small plugins.

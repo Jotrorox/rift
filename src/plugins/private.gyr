@@ -1,0 +1,156 @@
+// SQL and Raft own one authoritative store per stable plugin name.
+// A candidate can see old records, but cannot publish its writes until
+// its registrations and the rest of the replacement set have validated.
+use cluster
+use config
+use crypto.sha256
+use database
+use kv
+use mem
+use os.file
+use str
+
+struct CandidateStore { base: [u8; 32], dirty: bool, active: bool }
+const NO_STORE: CandidateStore = CandidateStore { base: [0; 32], dirty: false, active: false }
+static var STORES: [CandidateStore; MAX] = [NO_STORE; MAX]
+static var FILE_HASH: [[u8; 32]; kv.OWNERS + 1] = [[0; 32]; kv.OWNERS + 1]
+
+fn candidate(i: usize) -> usize { kv.OWNERS + 1 + i }
+
+fn discard_store(i: usize) {
+    STORES[i] = NO_STORE
+    kv.release(kv.take(candidate(i)))
+}
+
+fn store_path(name: &[u8]) -> [u8; ..4096] {
+    var path: [u8; ..4096] = []
+    path.extend(&config.BASE_DIR)
+    path.extend(".rift-")
+    path.extend(name)
+    path.extend(".store")
+    path
+}
+
+fn restore_owner(row: usize) -> bool {
+    var raw = mem.empty<u8>()
+    var owner: [u8; ..32] = []
+    var image = kv.empty()
+    let ok = kv.load_sql(row, &mut owner, &mut raw) && valid_name(&owner) && kv.find(&owner) == 0 &&
+        str.starts_with(mem.values(&raw), "RLS1") && kv.decode(&mut image, &owner, mem.values(&raw)) &&
+        kv.register(&owner) == row
+    let _ = mem.release(raw)
+    if !ok { kv.release(image); return false }
+    kv.replace(row, image)
+    true
+}
+
+// Also check dormant owners on startup, database copy and cluster init.
+// The configured plugin list can change without rewriting these records.
+pub fn restore_database() -> bool {
+    kv.forget_owners()
+    loop {
+        let first = kv.owners() + 1
+        let row = match kv.next_sql_owner(first) { Some(v) => v, None => return false }
+        if row == 0 { return true }
+        if row != first || !restore_owner(row) { return false }
+    }
+}
+
+fn base_hash(name: &[u8]) -> [u8; 32] {
+    if cluster.persistent() { return cluster.private_hash(name) }
+    let slot = kv.find(name)
+    if slot == 0 { return sha256.digest_of("") }
+    if !database.enabled() { return FILE_HASH[slot] }
+    let stored = kv.take(slot)
+    let digest = sha256.digest_of(kv.data(&stored))
+    kv.replace(slot, stored)
+    digest
+}
+
+fn prepare_store(i: usize, image: &mut kv.Image) -> bool {
+    let name = &LIVE[i].name
+    let slot = kv.find(name)
+    STORES[i].base = base_hash(name)
+    if slot != 0 {
+        let committed = kv.take(slot)
+        let ok = kv.copy(&committed, image)
+        kv.replace(slot, committed)
+        return ok
+    }
+    if cluster.persistent() { return kv.initialize(image) }
+    var raw = mem.empty<u8>()
+    var ok = kv.read_file(&store_path(name), &mut raw)
+    if ok && mem.len(&raw) == 0 {
+        ok = kv.initialize(image)
+    } else if ok {
+        ok = kv.decode(image, name, mem.values(&raw))
+        if ok && database.enabled() {
+            // Adopt a pre-database file once, including for a read-only
+            // plugin. Never alter it or write SQL during a check.
+            STORES[i].dirty = true
+        } else if ok {
+            var stored = kv.empty()
+            ok = kv.copy(image, &mut stored)
+            let row = if ok { kv.register(name) } else { 0 }
+            if row == 0 { kv.release(stored); ok = false } else {
+                FILE_HASH[row] = sha256.digest_of(mem.values(&raw))
+                STORES[i].base = FILE_HASH[row]
+                kv.replace(row, stored)
+            }
+        }
+    }
+    let _ = mem.release(raw)
+    ok
+}
+
+fn reset_store(i: usize) -> bool {
+    discard_store(i)
+    var image = kv.empty()
+    let ok = prepare_store(i, &mut image)
+    kv.replace(candidate(i), image)
+    ok
+}
+
+fn persist_file(slot: usize, name: &[u8], raw: &[u8]) -> bool {
+    let path = store_path(name)
+    var disk = mem.empty<u8>()
+    let expected = if slot <= kv.owners() { FILE_HASH[slot] } else { sha256.digest_of("") }
+    let ok = kv.read_file(&path, &mut disk) && str.eq(&sha256.digest_of(mem.values(&disk)), &expected) &&
+        file.write_atomic_mode(&path, raw, 0x180).is_ok()
+    let _ = mem.release(disk)
+    if ok { FILE_HASH[slot] = sha256.digest_of(raw) }
+    ok
+}
+
+fn persist_private(name: &[u8], image: &mut kv.Image) -> bool {
+    let slot = kv.find(name)
+    let row = if slot == 0 { kv.owners() + 1 } else { slot }
+    if row > kv.OWNERS { return false }
+    kv.seal(image)
+    if database.enabled() { return kv.save_sql(row, name, kv.data(image)) }
+    var small = mem.empty<u8>()
+    let ok = if kv.compact(image, &mut small) { persist_file(row, name, mem.values(&small)) } else {
+        persist_file(row, name, kv.data(image))
+    }
+    let _ = mem.release(small)
+    ok
+}
+
+async fn commit_store(i: usize) -> u8 {
+    if STORES[i].active { return cluster.ACCEPTED_WRITE }
+    let name = &LIVE[i].name
+    var image = kv.take(candidate(i))
+    if STORES[i].dirty {
+        let status = if cluster.persistent() {
+            await cluster.publish_private(name, &STORES[i].base, &mut image)
+        } else if !str.eq(&base_hash(name), &STORES[i].base) {
+            cluster.WRITE_CONFLICT
+        } else if persist_private(name, &mut image) { cluster.ACCEPTED_WRITE } else { cluster.WRITE_DENIED }
+        if status != cluster.ACCEPTED_WRITE { kv.release(image); return status }
+        if !cluster.persistent() { kv.replace(kv.register(name), image) } else { kv.release(image) }
+    } else { kv.release(image) }
+    STORES[i].active = true
+    cluster.ACCEPTED_WRITE
+}
+
+async fn activate_store(i: usize) -> bool { await commit_store(i) == cluster.ACCEPTED_WRITE }

@@ -1,0 +1,87 @@
+// Blocking getaddrinfo runs on host threads. A cancelled client owns no
+// result slot. Waiters for a name share one query and can collect its
+// last answer even if a newer request has already started another lookup.
+use hal.timer
+use os.clock
+use os.socket
+use str
+use thread
+
+struct Query { host: [u8; ..255] }
+pub struct Answer { pub ips: [socket.IpAddr; 16], pub count: usize }
+struct Reply { query: Query, answer: Answer }
+struct Cache { reply: Reply, until: u64, received: u64, pending: bool }
+const EMPTY: Answer = Answer { ips: [socket.IpAddr.V4([0; 4]); 16], count: 0 }
+const BLANK: Reply = Reply { query: Query { host: [] }, answer: EMPTY }
+const SLOTS: usize = 128
+static var ENTRIES: [Cache; SLOTS] = [Cache { reply: BLANK, until: 0, received: 0, pending: false }; SLOTS]
+static var RECEIVED: u64 = 0
+static var STARTED: bool = false
+
+#[thread]
+fn worker() {
+    loop {
+        var r = BLANK
+        r.query = thread.qget<Query>()
+        r.answer.count = socket.resolve(&r.query.host, &mut r.answer.ips).unwrap_or(0)
+        thread.qput(r)
+    }
+}
+
+fn collect(now: u64) {
+    var r = BLANK
+    while thread.qpoll(&mut r) {
+        for i in 0..SLOTS {
+            let item = &mut ENTRIES[i]
+            if item.pending && str.eq(&item.reply.query.host, &r.query.host) {
+                RECEIVED += 1
+                item.reply = r
+                item.until = now + (if r.answer.count > 0 { 60000000 } else { 2000000 })
+                item.received = RECEIVED
+                item.pending = false
+                break
+            }
+        }
+    }
+}
+
+fn lookup(name: &[u8], fresh: bool, since: u64) -> Option<Answer> {
+    let now = clock.monotonic_us()
+    collect(now)
+    var slot = SLOTS
+    for i in 0..SLOTS {
+        let item = &ENTRIES[i]
+        if str.eq(&item.reply.query.host, name) {
+            if item.received > since || !fresh && now < item.until { return Some(item.reply.answer) }
+            if item.pending { return None }
+            slot = i
+            break
+        }
+        if !item.pending && (slot == SLOTS || item.received < ENTRIES[slot].received) { slot = i }
+    }
+    if slot == SLOTS { return None }
+    var query = Query { host: [] }
+    query.host.extend(name)
+    if !thread.qoffer(query) { return None }
+    if !str.eq(&ENTRIES[slot].reply.query.host, name) {
+        ENTRIES[slot] = Cache { reply: Reply { query: query, answer: EMPTY }, received: 0, until: 0, pending: true }
+    } else { ENTRIES[slot].pending = true }
+    None
+}
+
+// The caller's deadline covers both the lookup and the dial. Plain HTTP
+// callers can reuse the short cache. A game dial asks for a fresh answer.
+pub async fn resolve(name: &[u8], fresh: bool) -> Answer {
+    if name.len() == 0 || name.len() > 255 { return EMPTY }
+    if !STARTED {
+        if thread.spawn(worker).is_err() { return EMPTY }
+        // A slow negative answer must not serialize all other host lookups.
+        let _ = thread.spawn(worker)
+        STARTED = true
+    }
+    let since = RECEIVED
+    loop {
+        if let Some(a) = lookup(name, fresh, since) { return a }
+        await timer.after(2.ms())
+    }
+}

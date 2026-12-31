@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 final class Names {
     static final int MAX_NODE = 256;
     static final int MAX_NAME = 64;
-    static final int MAX_META_KEY = 64;
+    static final int MAX_META_KEY = 256;
     static final int MAX_TEXT = 256;
     static final int MAX_META_VALUE = 1024;
     static final int MAX_LABEL = 96;
@@ -99,15 +99,21 @@ final class Names {
         return name("track name", name);
     }
 
-    /** Meta and context keys: 1 to 64 bytes of {@code [a-z0-9_.:-]}, lowercased. */
-    static String key(String field, String key) {
+    static String contextKey(String key) {
         String lower = asciiLower(key);
-        boolean valid = !lower.isEmpty() && lower.length() <= MAX_META_KEY
+        boolean valid = !lower.isEmpty() && lower.length() <= MAX_NAME
                 && lower.chars().allMatch(c -> nodeChar((char) c) || c == '.');
         if (!valid) {
-            throw invalid(field, key, "use 1 to 64 bytes of [a-z0-9_.:-]");
+            throw invalid("context key", key, "use 1 to 64 bytes of [a-z0-9_.:-]");
         }
         return lower;
+    }
+
+    static String metaKey(String key) {
+        if (key.isEmpty() || utf8Length(key) > MAX_META_KEY || key.chars().anyMatch(c -> c < 33 || c == 127)) {
+            throw invalid("meta key", key, "use 1 to 256 bytes without ASCII spaces or control characters");
+        }
+        return asciiLower(key);
     }
 
     static String text(String field, String text, int max) {

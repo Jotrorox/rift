@@ -1,0 +1,49 @@
+{
+  "kind": "resolve",
+  "name": "namespaced-spaces",
+  "description": "A custom key retains spaces and all values along an inherited path.",
+  "now": 1000,
+  "users": {
+    "00000000000000000000000000000001": {
+      "nodes": [
+        {"kind": "inherit", "group": "club", "value": true, "contexts": {"game:zone": "North Shore"}}
+      ]
+    }
+  },
+  "groups": {
+    "club": {
+      "nodes": [
+        {"kind": "permission", "key": "club.enter", "value": true, "contexts": {"game:zone": "West Pier"}}
+      ]
+    }
+  },
+  "checks": [
+    {
+      "user": "00000000000000000000000000000001",
+      "node": "club.enter",
+      "contexts": {"game:zone": "North Shore"},
+      "expect": null
+    },
+    {
+      "user": "00000000000000000000000000000001",
+      "node": "club.enter",
+      "contexts": {"game:zone": ["West Pier", "North Shore"]},
+      "expect": true
+    }
+  ],
+  "compiled": {
+    "00000000000000000000000000000001": {
+      "revision": 1,
+      "uuid": "00000000000000000000000000000001",
+      "primary_group": "default",
+      "entries": [
+        {"k": "group", "key": "club", "v": true, "ctx": {"game:zone": "north shore"}, "rank": 1},
+        {"k": "perm", "key": "club.enter", "v": true, "ctx": {"game:zone": ["north shore", "west pier"]}, "rank": 1},
+        {"k": "group", "key": "default", "v": true, "ctx": {}, "rank": 2}
+      ],
+      "prefix": [],
+      "suffix": [],
+      "meta": []
+    }
+  }
+}

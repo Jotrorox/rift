@@ -1,0 +1,351 @@
+// A large checkpoint is a sequence of checksummed frames. Its total byte
+// count need not fit in a u32. Both the local journal and the replicated
+// block catalog use this encoder and the same strict, incremental decoder.
+use bytes
+use cluster
+use math.crc32c
+use mem
+use str
+
+const CHUNK: usize = 1024 * 1024
+const INLINE_LIMIT: usize = 16 * CHUNK
+const SEGMENTED: u32 = 0xffffffff
+const SEGMENT_LIMIT: usize = CONSUMER_SIZE + PENDING * 20 + 9
+const BEGIN: u8 = 64
+const HEADER: u8 = 65
+const MESSAGE: u8 = 66
+const CURSOR_FRAME: u8 = 67
+const FINISH: u8 = 68
+
+struct Encoder {
+    order: [usize; ..STORES], at: usize, code: u8, sequence: u64, cursor: usize,
+}
+
+fn encoder(target: usize) -> Encoder {
+    Encoder { order: lane_order(target), at: 0, code: BEGIN, sequence: 0, cursor: 0 }
+}
+
+fn advance_encoder(w: &mut Encoder, s: &Journal) {
+    if w.sequence < s.next { w.code = MESSAGE } else if w.cursor < s.consumers { w.code = CURSOR_FRAME } else {
+        w.at += 1
+        w.code = if w.at == w.order.len() { FINISH } else { HEADER }
+    }
+}
+
+fn next_segment(w: &mut Encoder, target: usize, out: &mut [u8; >..<]) {
+    out.clear()
+    word(out, 0)
+    out.push(w.code)
+    if w.code == BEGIN {
+        if target == REPLICA_LANE {
+            out.extend("RBR4")
+            put_id(out, DELIVERY_TERM)
+        } else if target == CHANGE_LANE {
+            out.extend("RPC3")
+            put_id(out, CHANGE_REVISION)
+        } else { out.extend("RBS4") }
+        word(out, w.order.len() as u32)
+        w.code = HEADER
+    } else if w.code == FINISH {
+        w.code = 0
+    } else {
+        let i = w.order[w.at]
+        let s = &LOG[i]
+        if w.code == HEADER {
+            put_string(out, &retention_rule(&LIVE, i).name)
+            put_id(out, s.first)
+            put_id(out, s.next)
+            word(out, s.consumers as u32)
+            if target == REPLICA_LANE { word(out, s.anchor as u32) }
+            w.sequence = s.first
+            w.cursor = 0
+        } else if w.code == MESSAGE {
+            put_id(out, w.sequence)
+            encode_record(i, w.sequence, out)
+            w.sequence += 1
+        } else {
+            write_consumer(&consumer_at(s, w.cursor), target == REPLICA_LANE, true, out)
+            w.cursor += 1
+        }
+        advance_encoder(w, s)
+    }
+    let crc = crc32c.of(&out[4..out.len()])
+    word(out, crc)
+    bytes.set_u32be(out, 0, (out.len() - 4) as u32)
+}
+
+struct Decoder {
+    seen: [bool; STORES + 1], left: usize, code: u8, index: usize, end: u64, cursors: usize,
+}
+const START: Decoder = Decoder {
+    seen: [false; STORES + 1], left: 0, code: BEGIN, index: 0, end: 0, cursors: 0,
+}
+
+fn read_segment(settings: &Settings, target: usize, d: &mut Decoder, frame: &[u8]) -> Result<(), bytes.Error> {
+    if frame.len() < 5 || frame.len() > SEGMENT_LIMIT || d.code == 0 { return Err(bytes.Error.Length) }
+    let data = &frame[0..frame.len() - 4]
+    if bytes.get_u32be(frame, data.len()) != crc32c.of(data) { return Err(bytes.Error.Tag) }
+    var r = bytes.reader(data)
+    if r.read_u8()? != d.code { return Err(bytes.Error.Tag) }
+    if d.code == BEGIN {
+        let magic = r.read_bytes(4)?
+        if target == REPLICA_LANE {
+            if !str.eq(magic, "RBR4") { return Err(bytes.Error.Tag) }
+            DELIVERY_TERM = r.read_u64be()?
+        } else if target == CHANGE_LANE {
+            if !str.eq(magic, "RPC3") { return Err(bytes.Error.Tag) }
+            CHANGE_REVISION = r.read_u64be()?
+        } else if !str.eq(magic, "RBS4") { return Err(bytes.Error.Tag) }
+        d.left = r.read_u32be()? as usize
+        if d.left == 0 || d.left != lane_count(settings, target) { return Err(bytes.Error.Tag) }
+        d.code = HEADER
+    } else if d.code == FINISH {
+        d.code = 0
+    } else {
+        if d.code == HEADER {
+            let i = match lookup(settings, read_string(&mut r)?) { Some(v) => v, None => return Err(bytes.Error.Tag) }
+            if d.seen[i] || storage_lane(settings, i) != target { return Err(bytes.Error.Tag) }
+            d.seen[i] = true
+            d.index = i
+            let first = r.read_u64be()?
+            d.end = r.read_u64be()?
+            d.cursors = r.read_u32be()? as usize
+            if target == REPLICA_LANE {
+                LOG[i].anchor = r.read_u32be()? as usize
+                if LOG[i].anchor >= CHUNK { return Err(bytes.Error.Tag) }
+            }
+            let rule = retention_rule(settings, i)
+            if first == 0 || first > d.end || d.end > MAX_SEQUENCE || d.end - first > rule.records as u64 ||
+                d.cursors > rule.consumers { return Err(bytes.Error.Length) }
+            LOG[i].first = first
+            LOG[i].next = first
+        } else if d.code == MESSAGE {
+            if r.read_u64be()? != LOG[d.index].next { return Err(bytes.Error.Tag) }
+            read_record(d.index, retention_rule(settings, d.index), &mut r, true)?
+        } else {
+            read_consumer(d.index, retention_rule(settings, d.index), &mut r, target == REPLICA_LANE, true, false)?
+            d.cursors -= 1
+        }
+        if LOG[d.index].next < d.end { d.code = MESSAGE } else if d.cursors > 0 { d.code = CURSOR_FRAME } else {
+            d.left -= 1
+            d.code = if d.left == 0 { FINISH } else { HEADER }
+        }
+    }
+    if r.is_done() { Ok(()) } else { Err(bytes.Error.Tag) }
+}
+
+// Block boundaries are independent of record and delivery size. The
+// manifest is small enough to include in a Raft state image, even for
+// multi-GiB streams. The cluster publishes blocks before the manifest.
+fn stream_catalog(out: &mut [u8; >..]) -> bool {
+    let start = out.len()
+    out.extend("RBR4")
+    var w = encoder(REPLICA_LANE)
+    var frame: [u8; >..<] = []
+    var block: [u8; >..<] = []
+    while w.code != 0 {
+        if w.code == MESSAGE {
+            if block.len() != 0 && !cluster.store_payload_block(&block, out) { return false }
+            block.clear()
+            if !catalog_messages(&mut w, out) { return false }
+            continue
+        }
+        next_segment(&mut w, REPLICA_LANE, &mut frame)
+        var at: usize = 0
+        while at < frame.len() {
+            let end = (at + CHUNK - block.len()).min(frame.len())
+            block.extend(&frame[at..end])
+            at = end
+            if block.len() == CHUNK {
+                if !cluster.store_payload_block(&block, out) { return false }
+                block.clear()
+            }
+        }
+    }
+    if block.len() != 0 && !cluster.store_payload_block(&block, out) { return false }
+    let checksum = crc32c.of(&out[start..out.len()])
+    word(out, checksum)
+    true
+}
+
+fn read_catalog(image: &[u8]) -> Result<(), bytes.Error> {
+    if image.len() < 44 || (image.len() - 8) % 36 != 0 { return Err(bytes.Error.Length) }
+    let end = image.len() - 4
+    if bytes.get_u32be(image, end) != crc32c.of(&image[0..end]) { return Err(bytes.Error.Tag) }
+    var state = START
+    var block: [u8; >..<] = []
+    var frame: [u8; >..<] = []
+    var size: usize = 4
+    var at: usize = 4
+    var first: u64 = 0
+    var start: usize = 0
+    var offset: usize = 0
+    while at < end {
+        let n = bytes.get_u32be(image, at) as usize
+        if n == 0 || n > CHUNK { return Err(bytes.Error.Length) }
+        block.clear()
+        if !cluster.read_payload_block(&image[at..at + 36], &mut block) || block.len() != n { return Err(bytes.Error.Tag) }
+        at += 36
+        var pos: usize = 0
+        var boundary = false
+        while pos < block.len() {
+            if state.code == 0 { return Err(bytes.Error.Tag) }
+            let next = (pos + size - frame.len()).min(block.len())
+            frame.extend(&block[pos..next])
+            pos = next
+            if frame.len() < size { break }
+            if size == 4 {
+                size = bytes.get_u32be(&frame, 0) as usize
+                if size < 5 || size > SEGMENT_LIMIT { return Err(bytes.Error.Length) }
+            } else {
+                let code = state.code
+                read_segment(&LIVE, REPLICA_LANE, &mut state, &frame)?
+                let s = &LOG[state.index]
+                if code == HEADER && state.code == MESSAGE {
+                    if pos != block.len() { return Err(bytes.Error.Tag) }
+                    boundary = true
+                    first = s.first
+                    start = at
+                    offset = s.anchor
+                } else if code == MESSAGE {
+                    // The record is charged 32 header bytes. A segment
+                    // adds 33, of which four are the outer length word.
+                    offset += frame.len() + 3
+                    if offset >= CHUNK || state.code != MESSAGE {
+                        if pos != block.len() || at - start > 3 * 36 { return Err(bytes.Error.Tag) }
+                        if offset >= CHUNK {
+                            offset %= CHUNK
+                            remember_group(s.bank, first, s.next, offset, &image[start..at])
+                        }
+                        boundary = true
+                        first = s.next
+                        start = at
+                    }
+                }
+                size = 4
+            }
+            frame.clear()
+        }
+        // A short block can only end a metadata run or a record group.
+        // Reject alternate splits that would change the next state digest.
+        if n != CHUNK && !boundary && state.code != 0 { return Err(bytes.Error.Tag) }
+    }
+    if state.code == 0 && size == 4 && frame.len() == 0 { Ok(()) } else { Err(bytes.Error.Length) }
+}
+
+// A record group can be reused after appends and after whole or partial
+// groups expire from the head. Prefix lengths and content hashes are
+// independent of the order in which the current leader ran compaction.
+struct SavedBlock { first: u64, next: u64, offset: usize, reference: [u8; 36] }
+static var SAVED_BLOCKS: Option<mem.Rows<SavedBlock>> = None
+
+fn take_blocks() -> mem.Rows<SavedBlock> {
+    let owned = SAVED_BLOCKS
+    SAVED_BLOCKS = None
+    match owned { Some(rows) => rows, None => mem.rows<SavedBlock>() }
+}
+
+pub fn cached_refs(out: &mut [u8; >..]) {
+    let rows = take_blocks()
+    for i in 0..LIVE.retained.len() {
+        let s = &LOG[i]
+        if !replicated(i) || s.bank >= mem.count(&rows) { continue }
+        let refs = mem.row(&rows, s.bank)
+        for j in 0..refs.len() { if refs[j].first >= s.first { out.extend(&refs[j].reference) } }
+    }
+    SAVED_BLOCKS = Some(rows)
+}
+
+fn take_saved(bank: usize) -> mem.Buffer<SavedBlock> {
+    var rows = take_blocks()
+    var buf = mem.empty<SavedBlock>()
+    if bank < mem.count(&rows) { mem.swap_row(&mut rows, bank, &mut buf) }
+    SAVED_BLOCKS = Some(rows)
+    buf
+}
+
+fn clear_blocks(bank: usize) { let _ = mem.release(take_saved(bank)) }
+
+fn put_saved(bank: usize, var buf: mem.Buffer<SavedBlock>) {
+    var rows = take_blocks()
+    while bank >= mem.count(&rows) {
+        if mem.add_row(&mut rows).is_err() {
+            SAVED_BLOCKS = Some(rows)
+            let _ = mem.release(buf)
+            return
+        }
+    }
+    mem.swap_row(&mut rows, bank, &mut buf)
+    SAVED_BLOCKS = Some(rows)
+    let _ = mem.release(buf)
+}
+
+fn remember_group(bank: usize, first: u64, next: u64, offset: usize, refs: &[u8]) {
+    var buf = take_saved(bank)
+    cache_group(&mut buf, first, next, offset, refs)
+    put_saved(bank, buf)
+}
+
+fn cache_group(buf: &mut mem.Buffer<SavedBlock>, first: u64, next: u64, offset: usize, refs: &[u8]) {
+    // The cache is optional. Only retain a complete set of references.
+    if mem.try_reserve(buf, refs.len() / 36).is_err() { return }
+    for i in 0..refs.len() / 36 {
+        var item = SavedBlock { first: first, next: next, offset: offset, reference: [0; 36] }
+        for j in 0..36 { item.reference[j] = refs[i * 36 + j] }
+        mem.try_push(buf, item).unwrap()
+    }
+}
+
+// A complete record group ends at the first whole record crossing an
+// absolute MiB of charged size. An updated tail and an evicted head can
+// change at most one group each. A full-size record can span two blocks.
+fn write_groups(w: &mut Encoder, s: &Journal, old: &[SavedBlock], saved: &mut mem.Buffer<SavedBlock>, out: &mut [u8; >..]) -> bool {
+    var offset = s.anchor
+    var at: usize = 0
+    var group: [u8; >..<] = []
+    var frame: [u8; >..<] = []
+    var refs: [u8; >..<] = []
+    while w.code == MESSAGE {
+        refs.clear()
+        let first = w.sequence
+        while at < old.len() && old[at].first < first { at += 1 }
+        if at < old.len() && old[at].first == first && old[at].next <= s.next {
+            w.sequence = old[at].next
+            offset = old[at].offset
+            while at < old.len() && old[at].first == first {
+                refs.extend(&old[at].reference)
+                at += 1
+            }
+            if !cluster.reuse_payload_blocks(&refs) { return false }
+            advance_encoder(w, s)
+        } else {
+            group.clear()
+            while w.code == MESSAGE && offset < CHUNK {
+                next_segment(w, REPLICA_LANE, &mut frame)
+                group.extend(&frame)
+                offset += frame.len() - 1
+            }
+            var pos: usize = 0
+            while pos < group.len() {
+                let end = (pos + CHUNK).min(group.len())
+                if !cluster.store_payload_block(&group[pos..end], &mut refs) { return false }
+                pos = end
+            }
+            if offset < CHUNK { out.extend(&refs); break }
+            offset %= CHUNK
+        }
+        cache_group(saved, first, w.sequence, offset, &refs)
+        out.extend(&refs)
+    }
+    true
+}
+
+fn catalog_messages(w: &mut Encoder, out: &mut [u8; >..]) -> bool {
+    let s = &LOG[w.order[w.at]]
+    let old = take_saved(s.bank)
+    var saved = mem.empty<SavedBlock>()
+    let ok = write_groups(w, s, mem.values(&old), &mut saved, out)
+    let _ = mem.release(old)
+    put_saved(s.bank, saved)
+    ok
+}

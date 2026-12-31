@@ -1,0 +1,489 @@
+// Initial login may try another server after a transport failure. A login
+// rejection is terminal. During a transfer, finish the new login before
+// discarding the old socket, so rejection leaves a usable world behind.
+use bus
+use cluster
+use config
+use control
+use exec.full.with_timeout
+use forwarding
+use link
+use link.{Fault, Link}
+use logger
+use managed
+use os
+use os.clock
+use mem
+use network
+use players
+use policy
+use queue
+use stats
+use str
+use str.utf8
+use translate
+use wire
+
+// NextMember permits another registered game. Retry moves on to the
+// next configured destination, for example after a group-wide mismatch.
+enum Failure { NoSeat, NextMember, Retry, Interrupted, Denied, Gone, Lost, Kicked, Reconfigure }
+
+fn reason(p: &mut Player, s: &[u8], notice: Notice = Notice.Failed) {
+    p.notice = notice
+    p.failure.clear()
+    let n = utf8.valid_up_to(&s[0..s.len().min(1024)])
+    p.failure.extend(&s[0..n])
+}
+
+fn access(p: &Player, to: usize, member: bool = false) -> bool {
+    cluster.access_ready() && network.allowed(p.slot, to, p.forced, member)
+}
+
+fn begin_login(p: &Player, b: &mut Link, t: &mut translate.Route, props: &[u8], initial: bool) -> Result<(), Fault> {
+    var host: [u8; >..] = []
+    if !forwarding.host(&mut host, &p.host, &p.peer, &p.uuid, props) { return Err(Fault.Invalid) }
+    var h: [u8; >..<] = []
+    h.push(0)
+    wire.put_varint(&mut h, t.backend)
+    wire.put_string(&mut h, &host)
+    h.push((p.port >> 8) as u8)
+    h.push(p.port as u8)
+    h.push(if initial && p.transfer_arrival && t.backend >= 766 { 3 } else { 2 })
+    link.queue(b, &h)?
+    h.clear()
+    h.push(0)
+    wire.put_string(&mut h, &p.name)
+    if t.backend == 759 || t.backend == 760 {
+        let signed = p.signed_chat && p.key.len() > 0 && t.client == t.backend
+        h.push(if signed { 1 } else { 0 })
+        if signed { h.extend(&p.key) }
+    }
+    if t.backend >= 760 {
+        if t.backend < 764 { h.push(1) }
+        h.extend(&p.uuid)
+    }
+    link.queue(b, &h)
+}
+
+// Since 26.4 an announced threshold only takes effect with an option of a
+// later packet, in the order that link.compress describes.
+const OPTIONS: i32 = 778
+const ENCRYPT: u8 = 1
+const COMPRESS: u8 = 2
+
+fn success(p: &Player, c: &mut Link, t: &translate.Route, packet: &[u8], profile: &wire.LoginProfile, props: &[u8]) -> Result<(), Fault> {
+    if !config.ONLINE && t.client == t.backend && t.client < OPTIONS { return link.queue(c, packet) }
+    var data: [u8; >..] = []
+    let compress = t.client >= OPTIONS && p.threshold >= 0
+    translate.write_profile(t.backend, t.client, packet, profile, config.ONLINE, props, &mut data, if compress { COMPRESS } else { 0 })?
+    link.queue(c, &data)?
+    if compress { link.compress(c, p.threshold, false) }
+    Ok(())
+}
+
+// The proxy has no keys to share with a server. A server asking for
+// encryption here has skipped the exchange that must come first.
+fn enable(b: &mut Link, login: &Login, options: u8) -> Result<(), Fault> {
+    if options & ENCRYPT != 0 || options > 3 { return Err(Fault.Invalid) }
+    if options & COMPRESS == 0 || b.threshold >= 0 { return Ok(()) }
+    if !login.compressed { return Err(Fault.Invalid) }
+    if login.threshold >= 0 { link.compress(b, login.threshold, true) }
+    Ok(())
+}
+
+enum Step { More, Success, Gone, Refused, Query(i32), Cookie }
+
+struct Login {
+    ids: [i32; ..64],
+    forwarded: bool,
+    compressed: bool,
+    threshold: i32,
+    cookie: [u8; ..256],
+}
+
+fn plugin(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut translate.Route,
+    login: &mut Login, packet: &[u8], r: &mut wire.Reader, props: &[u8]) -> Result<Step, Fault> {
+    let id = wire.varint(packet, r)
+    let (a, d) = wire.string(packet, r, 32767)
+    if r.bad || login.ids.len() == 64 { return Err(Fault.Invalid) }
+    for i in 0..login.ids.len() { if login.ids[i] == id { return Err(Fault.Invalid) } }
+    login.ids.push(id)
+    if wire.equal(&packet[a..d], "velocity:player_info") {
+        if !policy.velocity() {
+            reason(p, "The server wants Velocity forwarding, which is not configured.")
+            return Ok(Step.Refused)
+        }
+        if login.forwarded { return Err(Fault.Invalid) }
+        let n = if p.signed_chat && t.backend == t.client { p.key.len() } else { 0 }
+        forwarding.velocity(b, t.backend, id, &packet[r.at..packet.len()], &p.peer, &p.name, &p.uuid, props, &p.key[0..n])?
+        login.forwarded = true
+        return Ok(Step.More)
+    }
+    if t.client >= 393 {
+        if let Some(c) = client {
+            link.queue(c, packet)?
+            return Ok(Step.Query(id))
+        }
+    }
+    var reply: [u8; >..] = []
+    reply.push(2)
+    wire.put_varint(&mut reply, id)
+    reply.push(0)
+    link.queue(b, &reply)?
+    Ok(Step.More)
+}
+
+fn login_step(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut translate.Route,
+    login: &mut Login, packet: &[u8], props: &[u8]) -> Result<Step, Fault> {
+    var r = wire.reader()
+    let kind = wire.varint(packet, &mut r)
+    if r.bad { return Err(Fault.Invalid) }
+    match kind {
+        0 => {
+            if let Some(c) = client {
+                reason(p, "The server refused the login.")
+                link.queue(c, packet)?
+                return Ok(Step.Gone)
+            }
+            reason(p, "The server refused the login. ", Notice.Refused(false))
+            detail(&mut p.failure, packet, false)
+            Ok(Step.Refused)
+        }
+        1 => {
+            reason(p, "The backend requires online mode. Configure it for proxy forwarding.")
+            Ok(Step.Refused)
+        }
+        2 => {
+            if policy.velocity() && !login.forwarded {
+                reason(p, "The backend did not request Velocity forwarding.")
+                return Ok(Step.Refused)
+            }
+            let fields = match wire.login_profile(t.backend, packet, &p.name) {
+                Some(id) => id,
+                None => return Err(Fault.Invalid),
+            }
+            let id = fields.id
+            if (config.ONLINE && !wire.equal(&id, &p.uuid)) || (client.is_none() && !wire.equal(&id, &p.world_id)) {
+                reason(p, "The server changed the player identity.")
+                return Ok(Step.Refused)
+            }
+            if let Some(c) = client {
+                p.world_id = id
+                success(p, c, t, packet, &fields, props)?
+            }
+            enable(b, login, fields.options)?
+            Ok(Step.Success)
+        }
+        3 => {
+            let threshold = wire.varint(packet, &mut r)
+            if r.bad || r.at != packet.len() || login.compressed { return Err(Fault.Invalid) }
+            login.compressed = true
+            let value: i32 = if threshold < 0 { -1 } else { threshold }
+            if let Some(c) = client {
+                if !p.negotiated {
+                    link.queue(c, packet)?
+                    if t.client >= OPTIONS { p.threshold = value } else { c.threshold = value }
+                    p.negotiated = true
+                }
+            }
+            login.threshold = value
+            if t.backend < OPTIONS { b.threshold = value }
+            Ok(Step.More)
+        }
+        4 => {
+            if t.backend < 393 { return Err(Fault.Invalid) }
+            plugin(p, client, b, t, login, packet, &mut r, props)
+        }
+        5 => {
+            let (a, d) = wire.string(packet, &mut r, 256)
+            if r.bad || r.at != packet.len() || t.backend < 766 { return Err(Fault.Invalid) }
+            if t.client >= 766 {
+                if let Some(c) = client {
+                    login.cookie.clear()
+                    login.cookie.extend(&packet[a..d])
+                    link.queue(c, packet)?
+                    return Ok(Step.Cookie)
+                }
+            }
+            var reply: [u8; >..] = []
+            reply.push(4)
+            wire.put_string(&mut reply, &packet[a..d])
+            reply.push(0)
+            link.queue(b, &reply)?
+            Ok(Step.More)
+        }
+        6 => {
+            if t.backend < OPTIONS || packet.len() != 2 { return Err(Fault.Invalid) }
+            enable(b, login, packet[1])?
+            link.queue(b, &[5])?
+            Ok(Step.More)
+        }
+        _ => Err(Fault.Invalid),
+    }
+}
+
+// A response is accepted exactly once and only for a request this connection
+// actually relayed. Identity forwarding responses never come from the client.
+fn reply(step: Step, l: &Login, packet: &[u8]) -> bool {
+    var r = wire.reader()
+    let kind = wire.varint(packet, &mut r)
+    match step {
+        Step.Query(id) => {
+            if kind != 2 || wire.varint(packet, &mut r) != id { return false }
+            let present = wire.u8_(packet, &mut r)
+            !r.bad && (present == 1 || (present == 0 && r.at == packet.len()))
+        }
+        Step.Cookie => {
+            if kind != 4 { return false }
+            let (a, b) = wire.string(packet, &mut r, 256)
+            if !wire.equal(&packet[a..b], &l.cookie) { return false }
+            let present = wire.u8_(packet, &mut r)
+            if present == 1 { let _ = wire.string(packet, &mut r, 5120) }
+            !r.bad && present < 2 && r.at == packet.len()
+        }
+        _ => false,
+    }
+}
+
+async fn login(p: &mut Player, client: Option<&mut Link>, b: &mut Link, t: &mut translate.Route,
+    body: &mut mem.Buffer<u8>, interruption: &mut Failure) -> Result<(), Failure> {
+    if begin_login(p, b, t, players.properties(p.slot), client.is_some()).is_err() { return Err(Failure.Retry) }
+    if (await link.flush(b)).is_err() { return Err(Failure.NextMember) }
+    var l = Login { ids: [], forwarded: false, compressed: false, threshold: -1, cookie: [] }
+    loop {
+        if let Err(fault) = await link.next(b, body) {
+            if let Fault.Invalid = fault {
+                reason(p, "The server sent an invalid login packet.")
+                return Err(Failure.Denied)
+            }
+            return Err(interruption)
+        }
+        let step = match login_step(p, client, b, t, &mut l, mem.values(body), players.properties(p.slot)) {
+            Ok(s) => s,
+            Err(_) => {
+                reason(p, "The server sent an invalid login packet.")
+                return Err(Failure.Denied)
+            }
+        }
+        if let Some(c) = client {
+            // A timeout can interrupt a partial client write. After a
+            // complete write, compression survives a retry but a login
+            // plugin or cookie exchange belongs to this backend alone.
+            let previous: Failure = interruption
+            interruption = Failure.Gone
+            if (await link.flush(c)).is_err() { return Err(Failure.Gone) }
+            interruption = match step {
+                Step.More => previous,
+                Step.Query(_) | Step.Cookie => Failure.Interrupted,
+                _ => Failure.Gone,
+            }
+        }
+        if (await link.flush(b)).is_err() { return Err(interruption) }
+        match step {
+            Step.Success => return Ok(()),
+            Step.Gone => return Err(Failure.Gone),
+            Step.Refused => return Err(Failure.Denied),
+            Step.More => {}
+            _ => {
+                let c = match client { Some(c) => c, None => return Err(Failure.Denied) }
+                if (await link.next(c, body)).is_err() || !reply(step, &l, mem.values(body)) { return Err(Failure.Gone) }
+                if link.queue(b, mem.values(body)).is_err() || (await link.flush(b)).is_err() {
+                    return Err(interruption)
+                }
+            }
+        }
+    }
+}
+
+async fn connect(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
+    body: &mut mem.Buffer<u8>, to: usize) -> Result<Link, Failure> {
+    // A cold managed server can acquire a new name or address after its
+    // reservation. Capture the endpoint used by this exact dial.
+    logger.backend(&mut p.trace, to)
+    let budget = policy.CURRENT.connect_ms as u64
+    let started = clock.monotonic_us()
+    let dest = match await with_timeout(budget.ms(), config.resolve_backend(to)) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            reason(p, "Could not resolve the server address.")
+            logger.attempt(&p.trace, "connect", "resolve_error", "AddrNotAvailable", &p.failure)
+            return Err(Failure.NextMember)
+        }
+        Err(_) => {
+            stats.CONNECT_TIMEOUTS += 1
+            reason(p, "The server address lookup timed out.")
+            logger.attempt(&p.trace, "connect", "connect_timeout", "TimedOut", &p.failure)
+            return Err(Failure.NextMember)
+        }
+    }
+    let spent = ((clock.monotonic_us() - started) / 1000).min(budget - 1)
+    // A configured version applies to the whole group. Status discovery
+    // is per address, so an incompatible member can have a compatible peer.
+    let declared = policy.CURRENT.versions[to]
+    let discover = declared == 0 && policy.CURRENT.detect && policy.clients(to) != 0
+    let version = if discover {
+        await translate.detect(&dest, p.protocol)
+    } else if declared != 0 { declared } else { p.protocol }
+    let mismatch = if discover { Failure.NextMember } else { Failure.Retry }
+    if version != p.protocol && !translate.accepts(policy.clients(to), p.protocol, version) {
+        reason(p, "This server runs a different, unsupported Minecraft version.")
+        logger.attempt(&p.trace, "connect", "protocol_mismatch", "InvalidData", &p.failure)
+        return Err(mismatch)
+    }
+    if version < 393 && policy.velocity() {
+        reason(p, "This server is too old for Velocity forwarding.")
+        logger.attempt(&p.trace, "connect", "protocol_mismatch", "InvalidData", &p.failure)
+        return Err(mismatch)
+    }
+    if !translate.target(t, version) {
+        reason(p, "Could not prepare the protocol translation.")
+        logger.attempt(&p.trace, "connect", "protocol_mismatch", "InvalidData", &p.failure)
+        return Err(Failure.Retry)
+    }
+    let ms = policy.CURRENT.connect_ms as u64
+    let sock = match await with_timeout((budget - spent).ms(), config.dial(&dest)) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            logger.attempt(&p.trace, "connect", "connect_error", "IoError", os.strerror(e))
+            return Err(Failure.NextMember)
+        }
+        Err(_) => {
+            stats.CONNECT_TIMEOUTS += 1
+            logger.attempt(&p.trace, "connect", "connect_timeout", "TimedOut", "The connection to the server timed out.")
+            return Err(Failure.NextMember)
+        }
+    }
+    var b = link.of(sock)
+    bus.permission_login(&p.uuid)
+    reason(p, "The server closed the connection during login.")
+    var interruption = Failure.NextMember
+    match await with_timeout(ms.ms(), login(p, client, &mut b, t, body, &mut interruption)) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            logger.attempt(&p.trace, "login", "login_error", "ConnectionAborted", &p.failure)
+            b.close()
+            return Err(e)
+        }
+        Err(_) => {
+            stats.LOGIN_TIMEOUTS += 1
+            b.close()
+            reason(p, "The server did not finish login in time.")
+            logger.attempt(&p.trace, "login", "login_timeout", "TimedOut", &p.failure)
+            return Err(interruption)
+        }
+    }
+    if translate.old_client(t) || translate.old_backend(t) {
+        let world = if translate.old_backend(t) {
+            await with_timeout(ms.ms(), prime_world(t, &mut b, body))
+        } else {
+            let mode = if client.is_some() { Configuration.Login } else { Configuration.Switch }
+            await with_timeout(ms.ms(), configure_backend(p, t, &mut b, body, mode))
+        }
+        if world.is_err() { stats.CONFIG_TIMEOUTS += 1 }
+        let refused = match world { Ok(Err(Fault.Stopped)) => true, _ => false }
+        match world {
+            Ok(Ok(_)) => {}
+            _ => {
+                b.close()
+                logger.attempt(&p.trace, "configuration", "configuration_error", "InvalidData", "The server could not prepare the world.")
+                if let Some(c) = client {
+                    let _ = await with_timeout(5.s(), rejected_world(p, c, t, body, refused))
+                    return Err(Failure.Gone)
+                }
+                if refused {
+                    reason(p, "The server refused your new world. ", Notice.Refused(t.backend >= 765))
+                    detail(&mut p.failure, mem.values(body), t.backend >= 765)
+                } else { reason(p, "The server could not prepare its world configuration.") }
+                return Err(Failure.Denied)
+            }
+        }
+    }
+    if client.is_none() && p.protocol < 764 {
+        let received = await with_timeout(ms.min(10000).ms(), network.read_join(t, &mut b, body))
+        if received.is_err() { stats.JOIN_TIMEOUTS += 1 }
+        if !received.unwrap_or(false) || !network.prepare_world(t, body) {
+            b.close()
+            reason(p, "The server could not prepare your new world.")
+            logger.attempt(&p.trace, "join", "join_error", "InvalidData", &p.failure)
+            return Err(Failure.Denied)
+        }
+    }
+    Ok(b)
+}
+
+// If either the old world or the client ends the session during preflight,
+// cancellation closes this guard and returns every pending slot.
+affine struct Reservation { slot: usize, to: usize, managed_ready: bool }
+
+fn close(r: Reservation) {
+    let Reservation { slot, to, managed_ready } = r
+    queue.release(slot, to, false)
+    if managed_ready { managed.release(to, false) }
+}
+
+// A cold server can take minutes to boot. Before Login Success the client
+// is waiting for us, so we can detect EOF without consuming any frames.
+// Keep a small amount of pipelined input for the normal login reader.
+async fn login_ended(c: &mut Link) {
+    while link.buffered(c) < 4096 {
+        if (await link.fill(c)).is_err() { return }
+    }
+}
+
+async fn wake_server(client: Option<&mut Link>, to: usize, retaining: bool) -> Option<bool> {
+    if let Some(c) = client {
+        if managed.owns(to) || managed.delegated(to) {
+            return select {
+                ready = managed.reserve(to, retaining) => Some(ready),
+                _ = login_ended(c) => None,
+            }
+        }
+    }
+    Some(await managed.reserve(to, retaining))
+}
+
+async fn attach(p: &mut Player, client: Option<&mut Link>, t: &mut translate.Route,
+    body: &mut mem.Buffer<u8>, to: usize, generation: u64, attempt: Option<Attempt> = None) -> Result<(Link, Reservation), Failure> {
+    reason(p, "The server cannot be reached.")
+    if !access(p, to, true) || !managed.eligible(to) {
+        reason(p, "You cannot join this server.", Notice.Unavailable)
+        return Err(Failure.NoSeat)
+    }
+    if !await queue.reserve(p.slot, to) {
+        reason(p, "This server is full. Use /queue to wait for a place.", Notice.Full)
+        return Err(Failure.NoSeat)
+    }
+    p.attempt = attempt
+    var lease = Reservation { slot: p.slot, to: to, managed_ready: false }
+    if generation != 0 && (generation != managed.instance_id(to) || !managed.slot_active(to)) {
+        close(lease)
+        return Err(Failure.Retry)
+    }
+    match await wake_server(client, to, queue.retaining(p.slot)) {
+        Some(true) => { lease.managed_ready = true }
+        Some(false) => {
+            close(lease)
+            // A failed launch leaves the client free to try an existing
+            // sibling. Only a missed admission may allocate a new game.
+            return Err(if managed.missed_admission(to) { Failure.NoSeat } else { Failure.NextMember })
+        }
+        None => { close(lease); return Err(Failure.Gone) }
+    }
+    // A cold distributed destination can acquire its first identity only
+    // after the owner has granted a seat. Keep pinned generations intact.
+    if generation == 0 {
+        if let Some(selected) = attempt { p.attempt = Some(Attempt { target: config.instance_label(to), ..selected }) }
+    }
+    if generation != 0 && generation != managed.instance_id(to) || !access(p, to, true) || control.DRAINING || (client.is_some() && maintenance_blocks(p)) {
+        close(lease)
+        return Err(Failure.Retry)
+    }
+    match await connect(p, client, t, body, to) {
+        Ok(b) => Ok((b, lease)),
+        Err(e) => {
+            close(lease)
+            stats.BACKEND_FAILURES += 1
+            Err(e)
+        }
+    }
+}

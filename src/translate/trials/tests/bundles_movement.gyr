@@ -1,0 +1,119 @@
+use str
+use translate
+
+#[test]
+fn trials_bundle_teleport_reply_order() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..] = [64]
+    var new: [u8; >..] = [66, 7]
+    for _i in 0..32 { old.push(0) }
+    for _i in 0..56 { new.push(0) }
+    old.extend(&[9, 7])
+    new.extend(&[0, 0, 0, 41])
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 3 && cuts[0] == 1 && cuts[1] == 6)
+    assert(str.eq(&out[0..6], &[0, 55, 82, 105, 102, 0]))
+    assert(str.eq(&out[6..cuts[2]], &new))
+    assert(out[cuts[2]] == 0)
+    check(&mut up, false, &[41, 82, 105, 102, 0], &[])
+    check(&mut up, false, &[41, 82, 105, 102, 0], &[39, 82, 105, 102, 0])
+    var turn: [u8; 34] = [0; 34]
+    turn[0] = 29
+    turn[33] = 3
+    check(&mut up, false, &turn, &[])
+    check(&mut up, false, &[11], &[])
+    turn[0] = 27
+    turn[33] = 1
+    two(&mut up, false, &[0, 7], &[0, 7], &turn)
+    check(&mut up, false, &[0, 8], &[0, 8])
+    check(&mut up, false, &[31, 3], &[])
+    check(&mut up, false, &[31, 2], &[29, 0])
+    check(&mut up, false, &[2, 0, 3], &[])
+    enter(&mut down, false)
+    check(&mut down, true, &new, &old)
+    two(&mut down, false, &[29, 1], &[31, 1], &[11])
+    reject(&mut down, false, &[29, 2])
+    // x velocity +0.5 maps to +4000 for a non-relative impulse.
+    new[26] = 63
+    new[27] = 224
+    two(&mut down, true, &new, &old, &[90, 42, 15, 160, 0, 0, 0, 0])
+    reject(&mut down, true, &new[0..new.len() - 1])
+    reject(&mut up, true, &old[0..old.len() - 1])
+}
+
+#[test]
+fn trials_bundle_vehicle_input_and_rotation() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    enter(&mut up, true)
+    enter(&mut down, false)
+    check(&mut up, false, &[40, 21], &[])
+    check(&mut up, true, &[95, 4, 1, 42], &[101, 4, 1, 42])
+    let input: [u8; 10] = [38, 63, 122, 225, 72, 63, 122, 225, 72, 1]
+    check(&mut up, false, &[40, 21], &input)
+    check(&mut down, false, &input, &[40, 21])
+    check(&mut down, false, &[37, 42, 3, 0], &[39, 42, 3, 0])
+    check(&mut down, false, &input, &[40, 85])
+    let turn: [u8; 10] = [30, 66, 180, 0, 0, 0, 0, 0, 0, 3]
+    let old: [u8; 10] = [28, 66, 180, 0, 0, 0, 0, 0, 0, 1]
+    two(&mut up, false, &turn, &old, &input)
+    check(&mut up, true, &[66, 1, 4], &[71, 1, 4])
+    check(&mut up, false, &turn, &old)
+    var out: [u8; >..] = []
+    translate.rewrite(&mut down, &[67, 0, 0, 0, 0, 0, 0, 0, 0], true, translate.PLAY, &mut out).unwrap()
+    assert(out.len() == 27 && out[0] == 63 && out[1] == 1 && out[26] == 0)
+    assert(str.eq(&out[18..26], &[64, 248, 106, 0, 0, 0, 0, 0]))
+    reject(&mut down, true, &[67, 127, 128, 0, 0, 0, 0, 0, 0])
+    var on: [u8; 26] = [0; 26]
+    on[0] = 58
+    on[24] = 1
+    on[25] = 91
+    var without: [u8; 25] = [0; 25]
+    without[0] = 56
+    without[24] = 91
+    check(&mut up, false, &on, &without)
+    on[24] = 0
+    check(&mut down, false, &without, &on)
+}
+
+#[test]
+fn trials_bundle_sync_and_minecart() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    enter(&mut down, false)
+    var sync: [u8; >..<] = [32, 4]
+    var old: [u8; >..<] = [112, 4]
+    for _i in 0..24 { old.push(0) }
+    for _i in 0..48 { sync.push(0) }
+    old.extend(&[64, 224, 1])
+    sync.extend(&[66, 180, 0, 0, 194, 52, 0, 0, 1])
+    check(&mut up, true, &old, &sync)
+    check(&mut down, true, &sync, &old)
+    sync[0] = 119
+    sync[58] = 0
+    sync.extend(&[0, 0, 1, 1])
+    check(&mut down, true, &sync, &[])
+    check(&mut down, true, &[101, 4, 1, 42], &[95, 4, 1, 42])
+    var vehicle: [u8; 33] = [0; 33]
+    vehicle[0] = 30
+    vehicle[1] = 63
+    vehicle[2] = 240
+    var echoed = vehicle
+    echoed[0] = 32
+    check(&mut down, false, &vehicle, &echoed)
+    vehicle[0] = 49
+    for i in 0..8 { vehicle[25 + i] = sync[50 + i] }
+    check(&mut down, true, &sync, &vehicle)
+    var minecart: [u8; >..] = [49, 4, 2]
+    for _i in 0..102 { minecart.push(0) }
+    minecart[81] = 63
+    minecart[82] = 224
+    minecart.extend(&[64, 224, 63, 128, 0, 0])
+    old[28] = 0
+    two(&mut down, true, &minecart, &old, &[90, 4, 15, 160, 0, 0, 0, 0])
+    reject(&mut down, true, &minecart[0..minecart.len() - 1])
+    check(&mut down, true, &[49, 4, 0], &[])
+}

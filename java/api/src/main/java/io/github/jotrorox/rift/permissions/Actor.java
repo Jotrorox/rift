@@ -30,7 +30,7 @@ public sealed interface Actor {
                 case "import" -> IMPORT;
                 case "system" -> SYSTEM;
                 default -> throw Names.invalid("actor", text,
-                        "expected uuid:, operator:, lua:, backend:, cli, import or system");
+                        "expected uuid:, operator:, lua:, component:, backend:, cli, import or system");
             };
         }
         String name = text.substring(colon + 1);
@@ -38,9 +38,10 @@ public sealed interface Actor {
             case "uuid" -> new Player(Uuids.parse(name));
             case "operator" -> new Operator(name);
             case "lua" -> new Lua(name);
+            case "component" -> new Component(name);
             case "backend" -> new Backend(name);
             default -> throw Names.invalid("actor", text,
-                    "expected uuid:, operator:, lua:, backend:, cli, import or system");
+                    "expected uuid:, operator:, lua:, component:, backend:, cli, import or system");
         };
     }
 
@@ -97,6 +98,12 @@ public sealed interface Actor {
         public String toString() {
             return "lua:" + name;
         }
+    }
+
+    /** A component plugin. */
+    record Component(String name) implements Actor {
+        public Component { label(name, "component:" + name); }
+        @Override public String toString() { return "component:" + name; }
     }
 
     /**

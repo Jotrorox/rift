@@ -12,7 +12,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "tests/velocity.json"
-CACHE = ROOT / "target/velocity"
+CACHE = ROOT / "build/velocity"
 
 
 def load_manifest(path=MANIFEST):

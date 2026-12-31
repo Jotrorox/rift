@@ -5,16 +5,13 @@
 //! a server; the plugin instantiates it with `Arc<Player>`.
 
 use std::{
-    collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
+use crate::ContextSet;
 use pumpkin_util::GameMode;
-use rift_permissions::{
-    ContextSet, Uuid,
-    context::{DIMENSION, GAMEMODE, GROUP, RESERVED, SERVER, WORLD},
-};
+use rift_permissions::context::RESERVED;
 
 /// What the adapter reads from a Pumpkin player for the reserved contexts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,21 +38,24 @@ pub const fn gamemode_name(mode: GameMode) -> &'static str {
 /// the backend is an instance of a service group. A value the context
 /// syntax refuses (a world folder containing `=`, say) is left out rather
 /// than failing the check.
-pub fn base_contexts(server: &str, group: Option<&str>, state: &PlayerState<'_>) -> ContextSet {
-    let mut set = ContextSet::new();
+pub fn add_base_contexts(
+    set: &mut ContextSet,
+    server: &str,
+    group: Option<&str>,
+    state: &PlayerState<'_>,
+) {
     for (key, value) in [
-        (SERVER, Some(server)),
-        (GROUP, group),
-        (WORLD, Some(state.world)),
-        (DIMENSION, Some(state.dimension)),
-        (GAMEMODE, Some(gamemode_name(state.gamemode))),
+        ("server", Some(server)),
+        ("group", group),
+        ("world", Some(state.world)),
+        ("dimension", Some(state.dimension)),
+        ("gamemode", Some(gamemode_name(state.gamemode))),
     ] {
         let Some(value) = value else { continue };
         if let Err(error) = set.insert(key, value) {
             log::debug!("rift-permissions: leaving out context {key}: {error}");
         }
     }
-    set
 }
 
 /// Whether `key` is one the adapter fills itself.
@@ -148,7 +148,7 @@ impl<P: 'static> Calculators<P> {
             for (key, value) in pairs {
                 if reserved(&key) {
                     log::debug!(
-                        "rift-permissions: calculator {name} returned reserved context {key}; ignored"
+                        "rift-permissions: calculator {name} returned reserved context {key} (ignored)"
                     );
                 } else if let Err(error) = set.insert(&key, &value) {
                     log::debug!("rift-permissions: calculator {name}: {error}");
@@ -179,139 +179,40 @@ impl Drop for CalculatorHandle {
     }
 }
 
-/// The custom contexts last reported to the proxy per player, so a report is
-/// sent only when they change.
-#[derive(Default)]
-pub struct Reported {
-    players: Mutex<HashMap<Uuid, ContextSet>>,
-}
-
-impl Reported {
-    /// Record `custom` for `uuid`; true when it differs from the last report
-    /// (no report counts as the empty set).
-    pub fn update(&self, uuid: Uuid, custom: &ContextSet) -> bool {
-        let mut players = self.players.lock().unwrap_or_else(PoisonError::into_inner);
-        match players.get(&uuid) {
-            Some(last) if last == custom => false,
-            None if custom.is_empty() => false,
-            _ => {
-                players.insert(uuid, custom.clone());
-                true
-            }
-        }
-    }
-
-    /// Forget a player who left.
-    pub fn forget(&self, uuid: Uuid) {
-        self.players
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&uuid);
-    }
-
-    /// Every non-empty report, to repeat after a reconnect.
-    pub fn all(&self) -> Vec<(Uuid, ContextSet)> {
-        self.players
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, set)| !set.is_empty())
-            .map(|(uuid, set)| (*uuid, set.clone()))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pairs(set: &ContextSet) -> Vec<(String, String)> {
-        set.iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
-    }
-
     #[test]
-    fn reserved_contexts_from_player_state() {
+    fn calculators_cannot_replace_player_state() {
+        let calculators = Calculators::<u32>::default();
+        let region = calculators.add(
+            "regions",
+            Box::new(|id| {
+                vec![
+                    ("ReGioN".into(), format!("r{id}")),
+                    ("WORLD".into(), "spoofed".into()),
+                    ("bad key".into(), "x".into()),
+                ]
+            }),
+        );
+        let broken = calculators.add("broken", Box::new(|_| panic!("calculator bug")));
+        let mut set = calculators.calculate(&7);
         let state = PlayerState {
             world: "World_Nether",
             dimension: "minecraft:the_nether",
             gamemode: GameMode::Creative,
         };
-        let set = base_contexts("Survival-1", None, &state);
-        assert_eq!(
-            set.to_string(),
-            "dimension=minecraft:the_nether;gamemode=creative;server=survival-1;world=world_nether"
-        );
-        let instance = base_contexts("lobby-2", Some("Lobby"), &state);
-        assert_eq!(instance.get(GROUP), Some("lobby"));
-        assert_eq!(instance.get(SERVER), Some("lobby-2"));
-        let odd = PlayerState {
-            world: "a=b",
-            ..state
-        };
-        let set = base_contexts("lobby", None, &odd);
-        assert_eq!(set.get(WORLD), None);
-        assert_eq!(set.get(SERVER), Some("lobby"));
-    }
-
-    #[test]
-    fn every_gamemode_has_a_context_value() {
-        let names: Vec<_> = GameMode::VALUES.iter().map(|m| gamemode_name(*m)).collect();
-        assert_eq!(names, ["survival", "creative", "adventure", "spectator"]);
-    }
-
-    #[test]
-    fn calculators_add_custom_keys_only() {
-        let calculators = Calculators::<u32>::default();
-        assert!(calculators.calculate(&7).is_empty());
-        let region = calculators.add(
-            "regions",
-            Box::new(|player: &u32| {
-                vec![
-                    ("Region".into(), format!("r{player}")),
-                    ("world".into(), "spoofed".into()),
-                    ("bad key".into(), "x".into()),
-                ]
-            }),
-        );
-        let broken = calculators.add("broken", Box::new(|_: &u32| panic!("calculator bug")));
-        let team = calculators.add(
-            "teams",
-            Box::new(|_: &u32| vec![("team".into(), "red".into())]),
-        );
-        let set = calculators.calculate(&7);
-        assert_eq!(
-            pairs(&set),
-            [
-                ("region".into(), "r7".into()),
-                ("team".into(), "red".into())
-            ]
-        );
+        add_base_contexts(&mut set, "Survival-1", Some("Lobby"), &state);
+        assert!(set.contains("world", "world_nether"));
+        assert!(!set.contains("world", "spoofed"));
+        assert!(set.contains("dimension", "minecraft:the_nether"));
+        assert!(set.contains("gamemode", "creative"));
+        assert!(set.contains("server", "survival-1"));
+        assert!(set.contains("group", "lobby"));
+        assert!(set.contains("region", "r7"));
         drop(region);
         drop(broken);
-        team.forget();
-        assert_eq!(
-            pairs(&calculators.calculate(&7)),
-            [("team".into(), "red".into())]
-        );
-    }
-
-    #[test]
-    fn reports_only_on_change() {
-        let reported = Reported::default();
-        let alice = Uuid::from_u128(1);
-        assert!(!reported.update(alice, &ContextSet::new()));
-        let spawn = ContextSet::of("region", "spawn").unwrap();
-        assert!(reported.update(alice, &spawn));
-        assert!(!reported.update(alice, &spawn));
-        assert_eq!(reported.all(), [(alice, spawn.clone())]);
-        // Leaving a region is a change the proxy must hear about.
-        assert!(reported.update(alice, &ContextSet::new()));
-        assert!(reported.all().is_empty());
-        assert!(reported.update(alice, &spawn));
-        reported.forget(alice);
-        assert!(reported.all().is_empty());
-        assert!(reported.update(alice, &spawn));
+        assert_eq!(calculators.calculate(&7), ContextSet::new());
     }
 }

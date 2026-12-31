@@ -1,0 +1,194 @@
+// The pre-Brigadier server replies in order and has no transaction ID.
+// Its client always replaces the final word, measured in UTF-16 units.
+use encoding.num
+use fmt.float
+use link.Fault
+use math.scalar64
+use str
+use str.utf8
+use wire
+
+fn flatten_units(text: &[u8]) -> usize {
+    var at: usize = 0
+    var n: usize = 0
+    while at < text.len() {
+        let (cp, width) = match utf8.decode(&text[at..text.len()]) { Some(v) => v, None => return 1000000 }
+        if cp > 65535 { n += 1 }
+        at += width
+        n += 1
+    }
+    n
+}
+
+fn flatten_unit_offset(text: &[u8], n: usize) -> usize {
+    var at: usize = 0
+    var units: usize = 0
+    while units < n && at < text.len() {
+        let (cp, width) = match utf8.decode(&text[at..text.len()]) { Some(v) => v, None => return text.len() + 1 }
+        if cp > 65535 { units += 1 }
+        units += 1
+        at += width
+    }
+    if units != n { text.len() + 1 } else { at }
+}
+
+fn flatten_last_word(text: &[u8]) -> usize {
+    if let Some(space) = str.rfind(text, 32) { return space + 1 }
+    0
+}
+
+fn flatten_complete(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    if r.source == 393 {
+        let tx = vint(r)
+        let text = string(r, 32500)
+        let slash = str.starts_with(text, "/")
+        let word = flatten_last_word(text)
+        let p: usize = if word != 0 { word } else if slash { 1 } else { 0 }
+        let offset = flatten_units(&text[0..p])
+        let length = flatten_units(&text[p..text.len()])
+        if !done(r) || offset + length > 32500 { return Err(Fault.Invalid) }
+        let packed = ((tx as u32 as u64) << 32) | ((offset as u64) << 16) | length as u64
+        if t.slots[7] == 16 {
+            // Keep the most recent sixteen requests. The older server
+            // still replies in order, even to a superseded request.
+            if t.slots[11] == 2147483647 { return Err(Fault.Invalid) }
+            t.slots[11] += 1
+            t.slots[5] = (t.slots[5] + 1) % 16
+            t.slots[7] -= 1
+        }
+        let tail = ((t.slots[5] + t.slots[7]) % 16) as usize
+        t.pending[tail] = (packed | (if word == 0 { 32768 } else { 0 })) as i64
+        t.slots[7] += 1
+        r.out.push(1)
+        if slash { wire.put_string(r.out, text) } else {
+            wire.put_varint(r.out, text.len() as i32 + 1)
+            r.out.push(47)
+            r.out.extend(text)
+        }
+        r.out.extend(&[0, 0])
+    } else {
+        let text = string(r)
+        let command = flag(r)
+        if flag(r) { skip(r, 8) }
+        if !done(r) { return Err(Fault.Invalid) }
+        let slash = str.starts_with(text, "/")
+        if !command && !slash {
+            flatten_chat_matches(t, r, &text[flatten_last_word(text)..text.len()])?
+        } else if flatten_units(text) > 32500 {
+            respond(t, &[14, 0])?
+        } else {
+            let tx = t.slots[1]
+            t.slots[1] = if tx == 2147483647 { 0 } else { tx + 1 }
+            t.slots[4] = tx
+            t.slots[5] = 1
+            r.out.push(5)
+            wire.put_varint(r.out, tx)
+            wire.put_string(r.out, if slash { &text[1..text.len()] } else { text })
+            // Keep the entire request, including the leading slash the
+            // older client expects back in a replacement of the first word.
+            flatten_purge(t, r, FLATTEN_REQUEST)?
+            flatten_record(t, FLATTEN_REQUEST, if slash { 1 } else { 0 }, text)?
+        }
+    }
+    r.mark = r.at
+    Ok(())
+}
+
+fn flatten_matches(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    if r.source == 340 {
+        let n = count(r, 65536)
+        if t.slots[7] == 0 || t.slots[11] != 0 {
+            if t.slots[11] > 0 { t.slots[11] -= 1 }
+            for _i in 0..n {
+                let _ = string(r)
+                if r.bad { return Err(Fault.Invalid) }
+            }
+        } else {
+            let saved = t.pending[t.slots[5] as usize] as u64
+            t.slots[5] = (t.slots[5] + 1) % 16
+            t.slots[7] -= 1
+            r.out.push(16)
+            wire.put_varint(r.out, (saved >> 32) as i32)
+            wire.put_varint(r.out, ((saved >> 16) & 65535) as i32)
+            wire.put_varint(r.out, (saved & 32767) as i32)
+            wire.put_varint(r.out, n as i32)
+            for _i in 0..n {
+                let found = string(r)
+                if r.bad { return Err(Fault.Invalid) }
+                if saved & 32768 != 0 && str.starts_with(found, "/") {
+                    wire.put_string(r.out, &found[1..found.len()])
+                } else { wire.put_string(r.out, found) }
+                r.out.push(0)
+            }
+        }
+        r.mark = r.at
+        return Ok(())
+    }
+    let tx = vint(r)
+    let begin = vint(r)
+    let length = vint(r)
+    let at = r.at
+    let size = count(r, 65536)
+    var p = r.end
+    while p < r.bytes.len() && r.bytes[p] != FLATTEN_REQUEST { p = flatten_record_end(r, p) }
+    if t.slots[5] == 0 || tx != t.slots[4] || p >= r.bytes.len() {
+        r.at = r.end
+        r.mark = r.at
+        return Ok(())
+    }
+    t.slots[5] = 0
+    let text = &r.bytes[p + 6..flatten_record_end(r, p)]
+    let shift = flatten_record_key(r, p)
+    let word = flatten_last_word(text)
+    let offset = if begin < 0 { text.len() + 1 } else { flatten_unit_offset(text, shift + begin as usize) }
+    let end = if length < 0 || begin < 0 { text.len() + 1 } else {
+        flatten_unit_offset(text, shift + begin as usize + length as usize)
+    }
+    r.out.push(14)
+    r.mark = at
+    let placeholder = reserve(r, at)
+    var kept: usize = 0
+    for _i in 0..size {
+        let value = string(r)
+        if flag(r) { let _ = string(r, 262144) }
+        if r.bad { return Err(Fault.Invalid) }
+        if offset < word || end > text.len() || end < offset { continue }
+        let n = offset - word + value.len() + text.len() - end
+        if n > 98301 || r.out.len() + n > 8388590 { return Err(Fault.Invalid) }
+        wire.put_varint(r.out, n as i32)
+        r.out.extend(&text[word..offset])
+        r.out.extend(value)
+        r.out.extend(&text[end..text.len()])
+        kept += 1
+    }
+    r.mark = r.at
+    finish_count(r, placeholder, kept)
+    flatten_purge(t, r, FLATTEN_REQUEST)
+}
+
+fn flatten_look(t: &mut State, r: &mut Reader) {
+    let anchor = vint(r)
+    let x = num.from_bits(flatten_u64(r))
+    let y = num.from_bits(flatten_u64(r))
+    let z = num.from_bits(flatten_u64(r))
+    if flag(r) {
+        let _ = vint(r)
+        let _ = vint(r)
+    }
+    if anchor < 0 || anchor > 1 { r.bad = true; return }
+    r.mark = r.at
+    if t.slots[2] & 2 == 0 || r.bad { return }
+    let dx = x - num.from_bits(t.pending[0] as u64)
+    let dy = y - num.from_bits(t.pending[1] as u64) - (if anchor == 1 { 1.62 } else { 0.0 })
+    let dz = z - num.from_bits(t.pending[2] as u64)
+    let yaw = scalar64.atan2_f64(dz, dx) * 57.29577951308232 - 90.0
+    let pitch = -scalar64.atan2_f64(dy, (dx * dx + dz * dz).sqrt()) * 57.29577951308232
+    if !(yaw >= -270.0 && yaw <= 90.0 && pitch >= -90.0 && pitch <= 90.0) { return }
+    t.slots[0] = if t.slots[0] <= -2147483647 { -1 } else { t.slots[0] - 1 }
+    r.out.push(47)
+    for _i in 0..24 { r.out.push(0) }
+    put_bits(r.out, float.f32_bits(yaw as f32))
+    put_bits(r.out, float.f32_bits(pitch as f32))
+    r.out.push(7)
+    wire.put_varint(r.out, t.slots[0])
+}

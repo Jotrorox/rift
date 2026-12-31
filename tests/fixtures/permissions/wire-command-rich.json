@@ -1,0 +1,11 @@
+{
+  "kind": "wire",
+  "name": "command-rich",
+  "type": "command_args_reply",
+  "json": {
+    "revision": 412,
+    "accepted": true,
+    "text": "Allowed",
+    "component": {"text": "Allowed", "color": "green", "extra": [{"text": " in spawn"}]}
+  }
+}

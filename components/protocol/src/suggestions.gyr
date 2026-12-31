@@ -1,0 +1,31 @@
+// Bound plugin work independently of the size of one completion packet.
+// The worker filters before writing a reply. The receiver checks the same
+// rules because command results also arrive from Lua and older workers.
+use str
+use str.utf8
+
+pub const SUGGESTIONS: usize = 1024
+pub const MATCHES: usize = 100
+pub const WORD_BYTES: usize = 256
+pub const TIP_BYTES: usize = 32768 + 5 // "json:" and a serialized component
+pub const READY_LISTS: u8 = 15
+pub const FIXED_LIMIT: usize = 64 * SUGGESTIONS * (WORD_BYTES + 2)
+// A large result has a u32 byte count in the control frame. Its binary
+// tail uses the same count and string fields as an inline CHOICES result.
+pub const STREAMED_CHOICES: u8 = 10
+pub const CHOICE_LIMIT: usize = 1 + MATCHES * (4 + WORD_BYTES + TIP_BYTES)
+
+pub fn valid_word(word: &[u8]) -> bool {
+    if word.len() == 0 || word.len() > WORD_BYTES || !utf8.valid(word) { return false }
+    var chars = utf8.chars(word)
+    while let Some(c) = chars.next() {
+        if c < 32 || c >= 127 && c <= 159 { return false }
+    }
+    true
+}
+
+pub fn matches_word(seen: &[[u8; ..WORD_BYTES]], word: &[u8], prefix: &[u8]) -> bool {
+    if seen.len() == MATCHES || prefix.len() > word.len() || !str.eq_ignore_case(&word[0..prefix.len()], prefix) { return false }
+    for existing in seen { if str.eq(&existing, word) { return false } }
+    true
+}

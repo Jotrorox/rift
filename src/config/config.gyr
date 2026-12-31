@@ -1,0 +1,305 @@
+// Configuration shared by network tasks. The Lua owner replaces these values
+// as one synchronous operation, never yielding with a partial table.
+use component_io as ipc
+use os.socket
+use raft
+use str
+
+// The first range of service routes belongs to cluster members. Dedicated
+// game hosts use separate indices and can never acquire a Raft identity.
+pub const CLUSTER_MEMBERS: usize = raft.MEMBERS_MAX
+pub const SERVICE_ROUTES: usize = (CLUSTER_MEMBERS - 1) * 2
+pub static var NODE_AGENT: bool = false
+pub const MAX_LISTENERS: usize = 256
+pub const MAX_BACKENDS: usize = 1024
+pub static ALL_BACKENDS: [bool; MAX_BACKENDS] = [true; MAX_BACKENDS]
+pub const MAX_HOSTS: usize = 4096
+pub const MAX_COMMANDS: usize = 64
+pub const NONE: usize = 65535
+
+pub enum Suggest { None, Players, Servers, Values, Dynamic }
+// One of the bounded script query slots owns each batch. No suggestion
+// storage lives on an idle player task.
+pub struct Suggestions {
+    pub values: [[u8; ..ipc.WORD_BYTES]; ..ipc.MATCHES],
+    pub ends: [u32; ipc.MATCHES],
+}
+pub const NO_SUGGESTIONS: Suggestions = Suggestions { values: [], ends: [0; ipc.MATCHES] }
+
+// Keep the unfinished argument, including a final empty argument after a
+// space. Repeated spaces between arguments do not change their position.
+pub fn argument(line: &[u8]) -> (usize, usize, usize) {
+    var start = str.find(line, b' ').unwrap_or(line.len())
+    while start < line.len() && line[start] == b' ' { start += 1 }
+    var word = start
+    var position: usize = 1
+    for i in start..line.len() {
+        if line[i] != b' ' { continue }
+        if i > word { position += 1 }
+        word = i + 1
+    }
+    (start, word, position)
+}
+
+pub struct CommandInfo {
+    pub console: bool,
+    pub permission: [u8; ..256],
+    pub suggest: Suggest,
+    pub fixed: usize,
+}
+pub const OPEN_COMMAND: CommandInfo = CommandInfo { console: false, permission: [], suggest: Suggest.None, fixed: NONE }
+pub static var COMMAND_INFO: [CommandInfo; MAX_COMMANDS] = [OPEN_COMMAND; MAX_COMMANDS]
+
+pub struct Listener { pub name: [u8; ..32], pub addr: socket.SocketAddr, pub route: usize, pub by_host: bool }
+pub struct Backend {
+    pub name: [u8; ..32],
+    pub addr: socket.SocketAddr,
+    pub more: [socket.IpAddr; ..15],
+    pub retired: bool,
+}
+pub struct Host { pub listener: usize, pub name: [u8; ..255], pub backend: usize }
+
+const NOWHERE: socket.SocketAddr = socket.SocketAddr { ip: socket.IpAddr.V4([0; 4]), port: 0 }
+
+pub static var LISTENERS: [Listener; MAX_LISTENERS] = [Listener { name: [], addr: NOWHERE, route: NONE, by_host: false }; MAX_LISTENERS]
+pub static var NLISTENERS: usize = 0
+pub static var BACKENDS: [Backend; MAX_BACKENDS] = [Backend { name: [], addr: NOWHERE, more: [], retired: false }; MAX_BACKENDS]
+pub static var BACKEND_HOSTS: [[u8; ..255]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+pub static var NBACKENDS: usize = 0
+// Candidate validation only. A replicated queue stores backend numbers,
+// so the file must assign the same slots when read on a fresh process.
+pub static var COLD_LAYOUT: bool = true
+pub static var HOSTS: [Host; MAX_HOSTS] = [Host { listener: 0, name: [], backend: 0 }; MAX_HOSTS]
+pub static var NHOSTS: usize = 0
+pub static var COMMANDS: [[u8; ..32]; MAX_COMMANDS] = [[]; MAX_COMMANDS]
+pub static var NCOMMANDS: usize = 0
+pub static var METRICS: Option<socket.SocketAddr> = None
+pub static var ONLINE: bool = false
+pub static var SECRET: [u8; ..1024] = []
+pub static var FALLBACK: bool = false
+pub static var DIRECT_BACKEND_STATUS: bool = false
+pub static var ON_STATUS: bool = false
+pub static var ON_ROUTE: bool = false
+pub static var ON_HANDSHAKE: bool = false
+pub static var ON_LOGIN: bool = false
+pub static var ON_JOIN: bool = false
+pub static var ON_LEAVE: bool = false
+pub static var ON_TRANSFER: bool = false
+pub static var ON_SWITCH: bool = false
+pub static var ON_KICK: bool = false
+pub static var ON_CHAT: bool = false
+pub static var ON_COMMAND: bool = false
+
+pub static var PATH: [u8; ..1024] = []
+pub static var BASE_DIR: [u8; ..1024] = []
+pub static var REVISION: u64 = 0
+pub static var LAST_ERROR: [u8; ..512] = []
+
+pub fn set_path(path: &[u8]) {
+    PATH.clear()
+    PATH.extend(path)
+    BASE_DIR.clear()
+    var end: usize = 0
+    for i, c in path { if c == b'/' || c == b'\\' { end = i + 1 } }
+    if end == 0 { BASE_DIR.extend("./") } else { BASE_DIR.extend(&path[0..end]) }
+}
+
+// Both paths have already passed through os.path.canonicalize. Respect
+// native path boundaries, including a literal backslash in a POSIX name.
+pub fn inside(base: &[u8], file: &[u8]) -> bool {
+    if base.len() == 0 || file.len() <= base.len() || !str.starts_with(file, base) { return false }
+    let separator = if base[0] == b'/' { b'/' } else { b'\\' }
+    base[base.len() - 1] == separator || file[base.len()] == separator
+}
+
+// os.dir.walk and os.path.join insert '/' even below a canonical Windows
+// root. On POSIX a backslash is an ordinary byte in a filename.
+pub fn same_path(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    if a.len() == 0 || a.len() != b.len() { return false }
+    let windows = a[0] != b'/' && b[0] != b'/'
+    for i, c in a {
+        let d = b[i]
+        if c == d || (ignore_case && str.lower(c) == str.lower(d)) { continue }
+        if windows && ((c == b'/' && d == b'\\') || (c == b'\\' && d == b'/')) { continue }
+        return false
+    }
+    true
+}
+
+// The name before :port. IPv6 literals must be in brackets.
+pub fn host_part(s: &[u8]) -> Option<&[u8]> {
+    var colon = s.len()
+    for i, c in s {
+        if c == b':' { colon = i }
+        if c <= 32 || c == 127 { return None }
+    }
+    if colon == s.len() || colon == 0 { return None }
+    if s[0] == b'[' {
+        if colon < 4 || s[colon - 1] != b']' { return None }
+        let ip = &s[1..colon - 1]
+        if str.find(ip, b':').is_none() { return None }
+        return Some(ip)
+    }
+    for i in 0..colon { if s[i] == b':' || s[i] == b']' || s[i] == b'[' { return None } }
+    Some(&s[0..colon])
+}
+
+// "127.0.0.1:25565", "localhost:25565" or "[::1]:25565".
+pub fn address(s: &[u8]) -> Option<socket.SocketAddr> {
+    var rest: [socket.IpAddr; ..15] = []
+    addresses(s, &mut rest)
+}
+
+fn read_port(s: &[u8], host: &[u8]) -> Option<u16> {
+    let colon = host.len() + (if s[0] == b'[' { 2 } else { 0 })
+    for c in &s[colon + 1..s.len()] { if c < b'0' || c > b'9' { return None } }
+    let port = match str.parse_u32(&s[colon + 1..s.len()]) { Some(p) => p, None => return None }
+    if port > 65535 { return None }
+    Some(port as u16)
+}
+
+// Listening addresses and local services need a concrete address up front.
+fn addresses(s: &[u8], rest: &mut [socket.IpAddr; ..15]) -> Option<socket.SocketAddr> {
+    let host = match host_part(s) { Some(h) => h, None => return None }
+    let port = match read_port(s, host) { Some(p) => p, None => return None }
+    var found: [socket.IpAddr; 16] = [socket.IpAddr.V4([0; 4]); 16]
+    rest.clear()
+    match socket.resolve(host, &mut found) {
+        Ok(n) => {
+            if n == 0 { return None }
+            for i in 1..n { rest.push(found[i]) }
+        }
+        Err(_) => return None,
+    }
+    Some(socket.SocketAddr { ip: found[0], port: port })
+}
+
+// Shared comparison for bounded command, hook and route strings.
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn reserved(name: &[u8]) -> bool {
+    var words = str.fields("server hub")
+    while let Some(word) = words.next() { if str.eq_ignore_case(name, word) { return true } }
+    false
+}
+
+// A service-group slot is a stable routing and replication address. Its
+// current instance may have a newer name after the slot was retired.
+pub static var INSTANCE_NAMES: [[u8; ..32]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+// A group's first endpoint has two destinations. The plain name balances
+// the pool, while the numbered alias addresses its first registration.
+pub static var FIRST_NAMES: [[u8; ..32]; MAX_BACKENDS] = [[]; MAX_BACKENDS]
+
+pub fn instance(i: usize) -> &[u8] {
+    if INSTANCE_NAMES[i].len() > 0 { &INSTANCE_NAMES[i] } else { &BACKENDS[i].name }
+}
+
+pub fn instance_label(i: usize) -> [u8; ..32] {
+    if INSTANCE_NAMES[i].len() > 0 { INSTANCE_NAMES[i] } else { BACKENDS[i].name }
+}
+
+// Slot numbers stay stable for connected players after a reload. Only
+// present slots are destinations for new connections and transfers.
+pub fn present(i: usize) -> bool { i < NBACKENDS && !BACKENDS[i].retired }
+
+pub fn backend_count() -> usize {
+    var count: usize = 0
+    for i in 0..NBACKENDS { if present(i) { count += 1 } }
+    count
+}
+
+pub fn backend_slot(name: &[u8]) -> Option<usize> {
+    for i in 0..NBACKENDS { if present(i) && equal(&BACKENDS[i].name, name) { return Some(i) } }
+    None
+}
+
+pub fn backend(name: &[u8]) -> Option<usize> {
+    if name.len() == 0 { return None }
+    // A replacement recovered from an older, narrower group can share
+    // its name with the stable key of a newly reserved endpoint.
+    for i in 0..NBACKENDS {
+        if present(i) && (equal(&INSTANCE_NAMES[i], name) || equal(&FIRST_NAMES[i], name)) { return Some(i) }
+    }
+    backend_slot(name)
+}
+
+// Keep the first-member selector with a configured route or policy list.
+// Decode before indexing any backend table. NONE is never a selector.
+pub fn target(name: &[u8]) -> Option<usize> {
+    let i = match backend(name) { Some(i) => i, None => return None }
+    if equal(&FIRST_NAMES[i], name) { Some(MAX_BACKENDS + i) } else { Some(i) }
+}
+
+pub fn target_slot(target: usize) -> usize {
+    if target >= MAX_BACKENDS && target < 2 * MAX_BACKENDS { target - MAX_BACKENDS } else { target }
+}
+
+pub fn target_generation(target: usize) -> u64 {
+    if target_slot(target) == target { 0 } else { 1 }
+}
+
+pub fn listener(name: &[u8]) -> Option<usize> {
+    for i in 0..NLISTENERS { if equal(&LISTENERS[i].name, name) { return Some(i) } }
+    None
+}
+
+pub fn command_index(name: &[u8]) -> Option<usize> {
+    for i in 0..NCOMMANDS { if str.eq_ignore_case(&COMMANDS[i], name) { return Some(i) } }
+    None
+}
+
+pub fn command(name: &[u8]) -> bool { command_index(name).is_some() }
+
+pub fn trim_host(name: &[u8]) -> &[u8] {
+    var n = name.len()
+    for i, c in name { if c == 0 { n = i; break } }
+    if n > 0 && name[n - 1] == b'.' { n -= 1 }
+    &name[0..n]
+}
+
+// Exact names win, then the longest matching *.suffix, then the listener's
+// default. A wildcard requires a label before the dot, so the bare suffix
+// never matches. Matching is ASCII case-insensitive.
+fn route_target(listener: usize, host: &[u8]) -> Option<usize> {
+    if listener >= NLISTENERS { return None }
+    let h = trim_host(host)
+    var selected = LISTENERS[listener].route
+    var best: usize = 0
+    for i in 0..NHOSTS {
+        if HOSTS[i].listener != listener { continue }
+        let name = &HOSTS[i].name
+        if str.starts_with(name, "*.") {
+            let n = name.len() - 1
+            if n > best && h.len() > n && str.eq_ignore_case(&h[h.len() - n..h.len()], &name[1..name.len()]) {
+                best = n
+                selected = HOSTS[i].backend
+            }
+        } else if str.eq_ignore_case(name, h) { return Some(HOSTS[i].backend) }
+    }
+    if selected == NONE { None } else { Some(selected) }
+}
+
+pub fn route(listener: usize, host: &[u8]) -> Option<usize> {
+    match route_target(listener, host) { Some(t) => Some(target_slot(t)), None => None }
+}
+
+pub fn route_generation(listener: usize, host: &[u8]) -> u64 {
+    target_generation(route_target(listener, host).unwrap_or(NONE))
+}
+
+// Hooks may return the supplied default unchanged. Preserve whether it
+// was a group alias or the first game, even though both use one index.
+pub fn route_label(listener: usize, host: &[u8]) -> &[u8] {
+    target_label(route_target(listener, host).unwrap_or(NONE))
+}
+
+pub fn target_label(target: usize) -> &[u8] {
+    let i = target_slot(target)
+    if !present(i) { return "" }
+    if target_generation(target) != 0 { return &FIRST_NAMES[i] }
+    if FIRST_NAMES[i].len() > 0 { &BACKENDS[i].name } else { instance(i) }
+}

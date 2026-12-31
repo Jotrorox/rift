@@ -1,0 +1,329 @@
+// Optional native WASI Preview 2 preopens. Each Rift worker hosts one
+// instance. Only this process-local table knows native paths and handles.
+// An inactive candidate may read its mounts but cannot change host state.
+use hal.host
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use str.utf8
+use wasm
+
+static var HOST_ACTIVE: bool = false
+static var HOST_NETWORK: bool = false
+struct HostHandle { path: [u8; ..4096], root: usize, raw: i32, kind: u8 }
+const NO_HOST: HostHandle = HostHandle { path: [], root: NONE, raw: -1, kind: 0 }
+static var HOST_FDS: [HostHandle; MAX_FDS] = [NO_HOST; MAX_FDS]
+static var HOST_INOS: [usize; MAX_FDS] = [NONE; MAX_FDS]
+
+pub fn host_activate(network: bool) {
+    HOST_ACTIVE = true
+    HOST_NETWORK = network
+}
+
+fn host_release(fd: usize) {
+    let raw = HOST_FDS[fd].raw
+    HOST_FDS[fd] = NO_HOST
+    if raw != -1 { let _ = sys.close(host.fd_from_raw(raw)) }
+}
+
+fn host_allocate(c: &mut Context, fd: usize, kind: u8, rights: u64, child: u64) -> bool {
+    if HOST_INOS[fd] == NONE {
+        if c.nodes.len() >= MAX_NODES { return false }
+        HOST_INOS[fd] = c.nodes.len()
+        c.nodes.push(node(kind, c.now))
+    }
+    let ino = HOST_INOS[fd]
+    c.nodes[ino] = node(kind, c.now)
+    c.fds[fd] = Fd { ino: ino, rights: rights, child: child, ..CLOSED }
+    true
+}
+
+fn host_directory(value: &[u8]) -> bool {
+    match file.lstat(value) { Ok(s) => s.kind == file.Kind.Dir, Err(_) => false }
+}
+
+pub fn host_mount(c: &mut Context, guest: &[u8], base: &[u8], writable: bool) -> bool {
+    if !path.is_abs(base) || !host_directory(base) || base.len() > 4095 { return false }
+    var real: [u8; >..] = []
+    if path.canonicalize(&mut real, base).is_err() || !str.eq(&real, base) { return false }
+    let fd = match preopen(c, guest) { Ok(fd) => fd, Err(_) => return false }
+    if !writable && freeze(c, fd).is_err() { return false }
+    HOST_FDS[fd] = HostHandle { kind: DIR, root: fd, ..NO_HOST }
+    HOST_FDS[fd].path.extend(base)
+    true
+}
+
+// Reject link traversal and device names on every host. No capability
+// creates links. Validate each existing parent, including directories
+// retained across callbacks, before resolving a new path below it.
+fn host_path_part(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 255 || !utf8.valid(name) { return false }
+    if name[name.len() - 1] == b'.' || name[name.len() - 1] == b' ' { return false }
+    for ch in name {
+        if ch < 32 || ch == 127 || ch == b':' || ch == b'/' || ch == b'\\' { return false }
+    }
+    let base = &name[0..str.find(name, b'.').unwrap_or(name.len())]
+    if str.eq_ignore_case(base, "nul") || str.eq_ignore_case(base, "prn") ||
+        str.eq_ignore_case(base, "aux") || str.eq_ignore_case(base, "con") { return false }
+    if base.len() == 4 && str.is_digit(base[3]) &&
+        (str.eq_ignore_case(&base[0..3], "com") || str.eq_ignore_case(&base[0..3], "lpt")) { return false }
+    true
+}
+
+fn host_path(fd: usize, name: &[u8], out: &mut [u8; >..]) -> bool {
+    if name.len() == 0 || name[0] == b'/' || HOST_FDS[fd].kind != DIR { return false }
+    let base = &HOST_FDS[fd].path
+    if !host_directory(base) { return false }
+    var canonical: [u8; >..] = []
+    if path.canonicalize(&mut canonical, base).is_err() || !str.eq(&canonical, base) { return false }
+    out.extend(base)
+    var it = str.split(name, b'/')
+    while let Some(part) = it.next() {
+        if str.eq(part, ".") || part.len() == 0 { continue }
+        if !host_path_part(part) || out.len() + 1 + part.len() >= 4096 || !host_directory(out) { return false }
+        if out[out.len() - 1] != b'/' && out[out.len() - 1] != b'\\' { out.push(if sys.EXE_SUFFIX.len() == 0 { b'/' } else { b'\\' }) }
+        out.extend(part)
+    }
+    match file.lstat(out) {
+        Ok(s) => s.kind == file.Kind.File || s.kind == file.Kind.Dir,
+        Err(e) => e.code == sys.ENOENT,
+    }
+}
+
+fn host_errno(code: i32) -> i32 {
+    if code == sys.ENOENT { return NOENT }
+    if code == sys.EEXIST { return EXIST }
+    if code == sys.ENOTDIR { return NOTDIR }
+    if code == sys.EISDIR { return ISDIR }
+    if code == sys.EACCES || code == sys.EPERM { return DENIED }
+    if code == sys.EINVAL { return INVAL }
+    IO
+}
+
+fn host_open(c: &mut Context, d: P2Handle, a: &[usize; 16], target: &[u8]) -> Result<usize, i32> {
+    let flags = a[4]
+    let mode = a[5]
+    if flags > 15 || mode > 63 || a[1] > 1 { return Err(INVAL) }
+    let create = flags & 1 != 0
+    let truncate = flags & 8 != 0
+    let writable = mode & 2 != 0
+    if (create || truncate || mode & 34 != 0) && (d.flags & 32 == 0 || !HOST_ACTIVE) { return Err(DENIED) }
+    if create && flags & 2 != 0 { return Err(INVAL) }
+    let fd = free_fd(c)?
+    let root = HOST_FDS[d.fd].root
+    let child = c.fds[d.fd].child
+    var state = HostHandle { root: root, ..NO_HOST }
+    state.path.extend(target)
+    var rights = RIGHT_FD_FILESTAT_GET | RIGHT_FD_SYNC | RIGHT_FD_DATASYNC | RIGHT_FD_ADVISE
+    if host_directory(target) {
+        if create && flags & 4 != 0 { return Err(EXIST) }
+        if writable || truncate { return Err(ISDIR) }
+        state.kind = DIR
+        rights |= RIGHT_PATH_OPEN | RIGHT_FD_READDIR | RIGHT_PATH_FILESTAT_GET
+        if mode & 32 != 0 { rights |= DIR_RIGHTS }
+    } else {
+        if flags & 2 != 0 { return Err(NOTDIR) }
+        state.kind = FILE
+        if mode & 1 != 0 { rights |= RIGHT_FD_READ }
+        if writable { rights |= RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_SET_SIZE }
+        if rights & child & (RIGHT_FD_READ | RIGHT_FD_WRITE) != rights & (RIGHT_FD_READ | RIGHT_FD_WRITE) { return Err(DENIED) }
+        var open_flags = if writable || truncate { if mode & 1 != 0 { sys.O_RDWR } else { sys.O_WRONLY } } else { sys.O_RDONLY }
+        if create { open_flags |= sys.O_CREAT }
+        if create && flags & 4 != 0 { open_flags |= sys.O_EXCL }
+        // O_NOFOLLOW differs on Darwin, Linux x86_64 and Linux aarch64.
+        if sys.EXE_SUFFIX.len() == 0 {
+            open_flags |= sys.O_NONBLOCK | if sys.DARWIN_SA { 0x100 } else if sys.O_DIRECTORY == 0x10000 { 0x20000 } else { 0x8000 }
+        }
+        let z = match sys.cpath(target) { Ok(z) => z, Err(_) => return Err(INVAL) }
+        let opened = match sys.open(sys.first(&z), open_flags, 0x180) { Ok(f) => f, Err(e) => return Err(host_errno(e.code)) }
+        let regular = match sys.fstat(&opened) { Ok(s) => s.fmt == sys.S_IFREG, Err(_) => false }
+        if !regular || (truncate && sys.ftruncate(&opened, 0).is_err()) {
+            let _ = sys.close(opened)
+            return Err(DENIED)
+        }
+        state.raw = host.fd_into_raw(opened)
+    }
+    if !host_allocate(c, fd, state.kind, rights & child, if state.kind == DIR { child } else { 0 }) {
+        if state.raw != -1 { let _ = sys.close(host.fd_from_raw(state.raw)) }
+        return Err(MFILE)
+    }
+    HOST_FDS[fd] = state
+    Ok(fd)
+}
+
+fn host_stat(m: &mut [u8], name: &[u8], dst: usize, hash: bool, fd: usize = NONE) -> Result<wasm.Value, wasm.Error> {
+    // A retained file may have been moved or unlinked since open-at.
+    // Always report metadata for the descriptor the guest actually owns.
+    let s = if fd != NONE && HOST_FDS[fd].kind == FILE {
+        let handle = host.fd_from_raw(HOST_FDS[fd].raw)
+        let result = sys.fstat(&handle)
+        let _ = host.fd_into_raw(handle)
+        let st = match result { Ok(v) => v, Err(e) => return fs_err(m, dst, 8, host_errno(e.code)) }
+        file.Metadata { kind: file.Kind.File, size: st.size, mtime: st.mtime, mode: st.perm }
+    } else {
+        if fd != NONE {
+            var target: [u8; >..] = []
+            if !host_path(fd, ".", &mut target) { return fs_err(m, dst, 8, DENIED) }
+        }
+        match file.lstat(name) { Ok(v) => v, Err(e) => return fs_err(m, dst, 8, host_errno(e.code)) }
+    }
+    if s.kind != file.Kind.File && s.kind != file.Kind.Dir { return fs_err(m, dst, 8, DENIED) }
+    if hash {
+        p2_ok(m, dst, 24)?
+        var key: u64 = 0
+        for b in name { key = key *% 1099511628211 ^ b as u64 }
+        put(m, dst + 8, 8, key as usize)
+        put(m, dst + 16, 8, (s.mtime ^ s.size) as usize)
+    } else {
+        p2_ok(m, dst, 104)?
+        m[dst + 8] = fs_type(if s.kind == file.Kind.Dir { DIR } else { FILE })
+        put(m, dst + 16, 8, 1)
+        put(m, dst + 24, 8, s.size as usize)
+        fs_datetime(m, dst + 56, s.mtime)
+    }
+    Ok(wasm.UNIT)
+}
+
+fn host_at(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, d: P2Handle, op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    let m = p2_mem(p, vm)
+    let stat = str.eq(op, "stat-at") || str.eq(op, "metadata-hash-at")
+    let open = str.eq(op, "open-at")
+    let rename = str.eq(op, "rename-at")
+    if str.eq(op, "symlink-at") { return fs_err(m, a[5], 1, DENIED) }
+    if str.eq(op, "readlink-at") { return fs_err(m, a[3], 4, DENIED) }
+    if str.eq(op, "link-at") { return fs_err(m, a[7], 1, DENIED) }
+    if str.eq(op, "set-times-at") { return fs_err(m, a[10], 1, DENIED) }
+    let j: usize = if open || stat { 2 } else { 1 }
+    var names: [u8; >..] = []
+    lift_text(c, p, m, a[j], a[j + 1], &mut names)?
+    var target: [u8; >..] = []
+    let allowed = host_path(d.fd, &names, &mut target)
+    if open {
+        if !allowed { return fs_err(m, a[6], 4, DENIED) }
+        let fd = match host_open(c, d, a, &target) { Ok(v) => v, Err(e) => return fs_err(m, a[6], 4, e) }
+        let h = p2_resource(p, P2_DESCRIPTOR, fd, 0)?
+        p.handles[h.bits as usize - 1].flags = if HOST_FDS[fd].kind == DIR { a[5] } else { a[5] & 31 }
+        return p2_return_handle(m, a[6], h)
+    }
+    if stat {
+        if !allowed { return fs_err(m, a[4], 8, DENIED) }
+        return host_stat(m, &target, a[4], str.eq(op, "metadata-hash-at"))
+    }
+    let dst = if rename { a[6] } else { a[3] }
+    if !HOST_ACTIVE || !allowed || d.flags & 32 == 0 || str.eq(&target, &HOST_FDS[d.fd].path) { return fs_err(m, dst, 1, DENIED) }
+    let result = if rename {
+        let other = p.handles[p2_handle(p, a[3], P2_DESCRIPTOR)?]
+        if other.flags & 32 == 0 || HOST_FDS[other.fd].root != HOST_FDS[d.fd].root { return fs_err(m, dst, 1, DENIED) }
+        var second: [u8; >..] = []
+        lift_text(c, p, m, a[4], a[5], &mut second)?
+        var dest: [u8; >..] = []
+        if !host_path(other.fd, &second, &mut dest) || str.eq(&dest, &HOST_FDS[other.fd].path) { return fs_err(m, dst, 1, DENIED) }
+        file.rename(&target, &dest)
+    } else if str.eq(op, "create-directory-at") { dir.create(&target) } else if str.eq(op, "remove-directory-at") { dir.remove(&target) } else if str.eq(op, "unlink-file-at") { file.remove(&target) } else { return fs_err(m, dst, 1, DENIED) }
+    if let Err(e) = result { return fs_err(m, dst, 1, host_errno(e.code)) }
+    p2_ok(m, dst, 2)?
+    Ok(wasm.UNIT)
+}
+
+fn host_entry(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, i: usize, dst: usize) -> Result<wasm.Value, wasm.Error> {
+    let h = p.handles[i]
+    var target: [u8; >..] = []
+    if !host_path(h.fd, ".", &mut target) { return fs_err(p2_mem(p, vm), dst, 4, DENIED) }
+    var directory = match dir.open(&target) { Ok(f) => f, Err(e) => return fs_err(p2_mem(p, vm), dst, 4, host_errno(e.code)) }
+    var buf: [u8; 256] = [0; 256]
+    var index: u64 = 0
+    let eof: Option<dir.Entry> = None
+    let entry: Result<Option<dir.Entry>, i32> = loop {
+        let next = match dir.next(&mut directory, &mut buf) {
+            Ok(Some(e)) => e,
+            Ok(None) => break Ok(eof),
+            Err(_) => break Err(IO),
+        }
+        if spend(c, 1).is_err() { break Err(NOSPC) }
+        if (next.kind != dir.Kind.File && next.kind != dir.Kind.Dir) || !host_path_part(&buf[0..next.len]) { continue }
+        if index == h.pos { break Ok(Some(next)) }
+        index += 1
+    }
+    let _ = dir.close(directory)
+    p2_ok(p2_mem(p, vm), dst, 20)?
+    match entry {
+        Ok(Some(e)) => {
+            lower_text(p, vm, dst + 12, &buf[0..e.len])?
+            let m = p2_mem(p, vm)
+            m[dst + 4] = 1
+            m[dst + 8] = fs_type(if e.kind == dir.Kind.Dir { DIR } else { FILE })
+            p.handles[i].pos += 1
+        }
+        Ok(None) => {}
+        Err(e) => return fs_err(p2_mem(p, vm), dst, 4, e),
+    }
+    Ok(wasm.UNIT)
+}
+
+fn host_file_read(fd: usize, bytes: &mut [u8], offset: u64) -> Result<usize, i32> {
+    if offset > file.OFFSET_MAX { return Err(INVAL) }
+    let handle = host.fd_from_raw(HOST_FDS[fd].raw)
+    let result = sys.pread(&handle, bytes, offset)
+    let _ = host.fd_into_raw(handle)
+    match result { Ok(n) => Ok(n), Err(e) => Err(host_errno(e.code)) }
+}
+
+fn host_file_write(fd: usize, bytes: &[u8], offset: u64, append: bool) -> Result<usize, i32> {
+    if !HOST_ACTIVE || offset > file.OFFSET_MAX { return Err(DENIED) }
+    let handle = host.fd_from_raw(HOST_FDS[fd].raw)
+    let at = if append { match sys.fstat(&handle) { Ok(s) => s.size, Err(_) => file.OFFSET_MAX } } else { offset }
+    let result = sys.pwrite(&handle, bytes, at)
+    let _ = host.fd_into_raw(handle)
+    match result { Ok(n) => Ok(n), Err(e) => Err(host_errno(e.code)) }
+}
+
+fn host_file(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, i: usize, op: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    let h = p.handles[i]
+    let fd = h.fd
+    if h.kind == P2_DIRECTORY { return host_entry(c, p, vm, i, a[1]) }
+    if str.ends_with(op, "-at") { return host_at(c, p, vm, h, op, a) }
+    let m = p2_mem(p, vm)
+    if str.ends_with(op, "-via-stream") || str.eq(op, "read-directory") { return fs_stream(c, p, m, h, op, a) }
+    if str.eq(op, "stat") || str.eq(op, "metadata-hash") {
+        return host_stat(m, &HOST_FDS[fd].path, a[1], str.eq(op, "metadata-hash"), fd)
+    }
+    if str.eq(op, "read") {
+        if need(c, fd, RIGHT_FD_READ).is_err() || HOST_FDS[fd].kind != FILE { return fs_err(m, a[3], 4, BADF) }
+        let size = a[1].min(1048576)
+        p2_spend(c, size)?
+        let ptr = p2_alloc(p, vm, 1, size)?
+        let mem = p2_mem(p, vm)
+        let n = match host_file_read(fd, &mut mem[ptr..ptr + size], a[2] as u64) {
+            Ok(n) => n, Err(e) => return fs_err(mem, a[3], 4, e),
+        }
+        p2_ok(mem, a[3], 16)?
+        put(mem, a[3] + 4, 4, ptr)
+        put(mem, a[3] + 8, 4, n)
+        if n < size { mem[a[3] + 12] = 1 }
+        return Ok(wasm.UNIT)
+    }
+    if str.eq(op, "write") {
+        if need(c, fd, RIGHT_FD_WRITE).is_err() || HOST_FDS[fd].kind != FILE { return fs_err(m, a[4], 8, BADF) }
+        p2_check(m, a[1], a[2])?
+        p2_spend(c, a[2])?
+        let n = match host_file_write(fd, &m[a[1]..a[1] + a[2]], a[3] as u64, false) {
+            Ok(n) => n, Err(e) => return fs_err(m, a[4], 8, e),
+        }
+        p2_ok(m, a[4], 16)?
+        put(m, a[4] + 8, 8, n)
+        return Ok(wasm.UNIT)
+    }
+    if str.eq(op, "set-times") { return fs_err(m, a[7], 1, DENIED) }
+    if str.eq(op, "advise") { p2_ok(m, a[4], 2)?; return Ok(wasm.UNIT) }
+    let truncate = str.eq(op, "set-size")
+    let dst = if truncate { a[2] } else { a[1] }
+    if HOST_FDS[fd].kind != FILE || (truncate && (!HOST_ACTIVE || need(c, fd, RIGHT_FD_WRITE).is_err())) { return fs_err(m, dst, 1, DENIED) }
+    let f = host.fd_from_raw(HOST_FDS[fd].raw)
+    let result = if truncate { sys.ftruncate(&f, a[1] as u64) } else { sys.fsync(&f) }
+    let _ = host.fd_into_raw(f)
+    if let Err(e) = result { return fs_err(m, dst, 1, host_errno(e.code)) }
+    p2_ok(m, dst, 2)?
+    Ok(wasm.UNIT)
+}

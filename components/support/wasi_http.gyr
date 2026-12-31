@@ -1,0 +1,127 @@
+// A persistent component can hold a WASI HTTP handle across callbacks.
+// Reclaim only dropped messages, keeping the opaque handles themselves
+// stable, and retain every unused exact-route grant in registration order.
+use collections.map
+use wasm
+
+// Exact URL grants are persistent capabilities. Give each matching
+// future its own response, even if a previous future was never polled.
+fn reserve_provider(c: &mut Context, id: usize) -> Result<usize, wasm.Error> {
+    var msg = c.http_messages[id]
+    if msg.provider.is_none() { return Ok(id) }
+    if c.http_messages.len() >= MAX_HTTP_MESSAGES { return Err(wasm.Error.Limit) }
+    msg.available = false
+    msg.ino = http_node(c, "")?
+    c.http_messages.push(msg)
+    Ok(c.http_messages.len() - 1)
+}
+
+fn message_handle(kind: u8) -> bool {
+    kind >= HTTP_REQUEST && kind <= HTTP_TRAILERS || kind == HTTP_SENT
+}
+
+fn keep_span(dst: &mut [u8; >..], src: &[u8], s: Span) -> Span {
+    let at = dst.len()
+    dst.extend(&src[s.start..s.end])
+    Span { start: at, end: dst.len() }
+}
+
+// Cloned headers and reserved routes share byte spans. Preserve them
+// so compaction never increases the storage charged to the instance.
+fn keep_shared(dst: &mut [u8; >..], src: &[u8], s: Span, spans: &mut [map.Slot<Span, Span>; >..]) -> Span {
+    if s.start == NONE { return s }
+    if let Some(kept) = map.get(spans, s) { return kept }
+    let kept = keep_span(dst, src, s)
+    let _ = map.insert(spans, s, kept)
+    kept
+}
+
+// HTTP shares the WASI byte arena with snapshot files and virtual
+// datagrams. Relocate all live extents without renumbering descriptors
+// or moving inodes, including those held by a native directory.
+fn reclaim_http_bytes(c: &mut Context) {
+    var bytes: [u8; >..] = []
+    for k in 0..c.nodes.len() {
+        let n = &mut c.nodes[k]
+        let start = bytes.len()
+        bytes.extend(&c.data[n.base..n.base + n.capacity])
+        n.base = start
+    }
+    for k in 0..c.packets.len() {
+        let packet = &mut c.packets[k]
+        if packet.socket == NONE { continue }
+        let start = bytes.len()
+        bytes.extend(&c.data[packet.base..packet.base + packet.len])
+        packet.base = start
+    }
+    var spans: [map.Slot<Span, Span>; >..] = []
+    for k in 0..c.http_messages.len() {
+        let msg = &mut c.http_messages[k]
+        msg.custom = keep_shared(&mut bytes, &c.data, msg.custom, &mut spans)
+        msg.other = keep_shared(&mut bytes, &c.data, msg.other, &mut spans)
+        msg.authority = keep_shared(&mut bytes, &c.data, msg.authority, &mut spans)
+        msg.path = keep_shared(&mut bytes, &c.data, msg.path, &mut spans)
+        msg.error_text = keep_shared(&mut bytes, &c.data, msg.error_text, &mut spans)
+    }
+    for k in 0..c.http_fields.len() {
+        let field = &mut c.http_fields[k]
+        field.key = keep_shared(&mut bytes, &c.data, field.key, &mut spans)
+        field.value = keep_shared(&mut bytes, &c.data, field.value, &mut spans)
+    }
+    c.data.clear()
+    c.data.extend(&bytes)
+}
+
+// One worker process hosts one instance. Avoid repeatedly copying a large
+// file snapshot when the guest only makes small requests.
+static var LAST_HTTP_STORAGE: usize = 0
+
+pub fn collect_http(i: &mut Instance) {
+    let c = &mut i.ctx
+    if c.http_pending != NONE || c.http_messages.len() == 0 && c.http_fields.len() == 0 { return }
+    let p = &mut i.preview
+    var live: [usize; MAX_HTTP_MESSAGES] = [NONE; MAX_HTTP_MESSAGES]
+    var owners: [map.Slot<usize, bool>; >..] = []
+    for k in 0..p.handles.len() {
+        let h = &mut p.handles[k]
+        if h.kind == HTTP_FIELDS { let _ = map.insert(&mut owners, h.fd, true) }
+        if !message_handle(h.kind) { continue }
+        live[h.fd] = 0
+        if h.kind == HTTP_FUTURE { live[h.pos as usize] = 0 }
+        // The Preview 2 runtime trims trailing dropped stream handles
+        // before the next export, so clear the parent reference first.
+        if h.extra != 0 && p.handles[h.extra - 1].kind == 0 { h.extra = 0 }
+    }
+    var n: usize = 0
+    for j in 0..c.http_messages.len() {
+        let msg = c.http_messages[j]
+        if !msg.available && live[j] == NONE {
+            if msg.ino != NONE { c.nodes[msg.ino] = node(0, c.now) }
+            continue
+        }
+        live[j] = n
+        if msg.headers != 0 { let _ = map.insert(&mut owners, msg.headers, true) }
+        if msg.trailers != 0 { let _ = map.insert(&mut owners, msg.trailers, true) }
+        if n != j { c.http_messages[n] = msg }
+        n += 1
+    }
+    while c.http_messages.len() > n { _ = c.http_messages.pop() }
+    while c.nodes.len() > 3 && c.nodes[c.nodes.len() - 1].kind == 0 { _ = c.nodes.pop() }
+    for k in 0..p.handles.len() {
+        let h = &mut p.handles[k]
+        if !message_handle(h.kind) { continue }
+        h.fd = live[h.fd]
+        if h.kind == HTTP_FUTURE { h.pos = live[h.pos as usize] as u64 }
+    }
+    n = 0
+    for j in 0..c.http_fields.len() {
+        if map.get(&owners, c.http_fields[j].owner).is_none() { continue }
+        if n != j { c.http_fields[n] = c.http_fields[j] }
+        n += 1
+    }
+    while c.http_fields.len() > n { _ = c.http_fields.pop() }
+    if c.data.len() >= LAST_HTTP_STORAGE + 1048576 || c.storage - c.data.len() < 1048576 {
+        reclaim_http_bytes(c)
+        LAST_HTTP_STORAGE = c.data.len()
+    }
+}

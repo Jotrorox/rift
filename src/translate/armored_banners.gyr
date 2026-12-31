@@ -1,0 +1,94 @@
+// 1.20.4 uses short block-entity pattern codes. Their positions in
+// this table are the vanilla 766 registry indices.
+use wire
+
+static ARMORED_PATTERNS: [&[u8]; 41] = [
+    "b", "bo", "bri", "mc", "cre", "cr", "cbo", "ld", "rud", "lud",
+    "rd", "flo", "glb", "gra", "gru", "hh", "hhb", "vh", "vhr", "moj",
+    "pig", "mr", "sku", "ss", "bl", "br", "tl", "tr", "sc", "bs",
+    "cs", "dls", "drs", "ls", "ms", "rs", "ts", "bt", "tt", "bts",
+    "tts",
+]
+
+fn armored_banner_up(r: &mut Reader, parts: &mut Fields, b: &mut ArmoredBuilder) {
+    let base = field(r, parts, "Base")
+    if base.kind >= 1 && base.kind <= 3 {
+        let color = armored_numeric(r, base)
+        if color >= 0 && color <= 15 {
+            if armored_add(r, b, 49) { wire.put_varint(r.out, color) }
+            let _ = armored_take(r, parts, "Base")
+        }
+    }
+    let patterns = field(r, parts, "Patterns")
+    let n = armored_list_count(r, patterns, 10)
+    if n < 0 || n > 256 { return }
+    let at = r.at
+    let end = r.end
+    r.at = patterns.value + 5
+    r.end = patterns.stop
+    var names: [i32; 256] = [0; 256]
+    var colors: [i32; 256] = [0; 256]
+    var list: Fields = []
+    var valid = true
+    for i in 0..n as usize {
+        list.clear()
+        fields(r, &mut list)
+        let raw = field_text(r, field(r, &list, "Pattern"))
+        let id = armored_name_id(&ARMORED_PATTERNS, raw)
+        colors[i] = armored_numeric(r, field(r, &list, "Color"))
+        if r.bad || id < 0 || colors[i] < 0 || colors[i] > 15 { valid = false; break }
+        names[i] = armored_holder_id(r, 7, id as usize)
+        if names[i] < 0 { valid = false; break }
+    }
+    r.at = at
+    r.end = end
+    if !valid { return }
+    if armored_add(r, b, 48) {
+        wire.put_varint(r.out, n)
+        for i in 0..n as usize { wire.put_varint(r.out, names[i] + 1); wire.put_varint(r.out, colors[i]) }
+    }
+    let _ = armored_take(r, parts, "Patterns")
+}
+
+fn armored_banner_down(r: &mut Reader, values: &mut ArmoredPatch) {
+    if values[49].kind == 1 {
+        r.at = values[49].value
+        r.end = values[49].stop
+        tag_name(r.out, 3, "Base")
+        put_bits(r.out, vint(r) as u32)
+        values[49].kind = 0
+    }
+    if values[48].kind == 1 { let _ = armored_banner_layers(r, values[48], true) }
+}
+
+// A custom or inline pattern has no old short code. Leave the entire
+// component in the saved patch if any layer cannot be represented.
+fn armored_banner_layers(r: &mut Reader, f: Field, emit: bool) -> bool {
+    r.at = f.value
+    r.end = f.stop
+    let n = count(r)
+    if n > 256 { return false }
+    var ids: [usize; 256] = [0; 256]
+    var colors: [i32; 256] = [0; 256]
+    for i in 0..n {
+        let wire_id = vint(r)
+        if wire_id <= 0 { return false }
+        let index = armored_holder_index(r, 7, wire_id - 1)
+        if index < 0 { return false }
+        ids[i] = index as usize
+        colors[i] = vint(r)
+        if colors[i] < 0 || colors[i] > 15 { return false }
+    }
+    if !done(r) { r.bad = true; return false }
+    if !emit { return true }
+    tag_name(r.out, 9, "Patterns")
+    r.out.push(10)
+    put_bits(r.out, n as u32)
+    for i in 0..n {
+        name_field(r.out, "Pattern", ARMORED_PATTERNS[ids[i]])
+        tag_name(r.out, 3, "Color")
+        put_bits(r.out, colors[i] as u32)
+        r.out.push(0)
+    }
+    true
+}

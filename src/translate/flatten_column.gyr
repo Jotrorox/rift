@@ -1,0 +1,127 @@
+// Read the section data and the trailing block entities before emitting
+// a 1.13 column. The inverse direction needs the original 1.13 states to
+// restore block entity fields that disappear in the older palette.
+use link
+use link.Fault
+
+fn flatten_local_tile(tile: FlattenTile, x: i32, z: i32, mask: i32) -> usize {
+    if tile.y < 0 || tile.y > 255 || tile.x >> 4 != x || tile.z >> 4 != z || mask & (1 << (tile.y / 16)) == 0 { return 0 }
+    flatten_grid((tile.x & 15) as usize, tile.y as usize, (tile.z & 15) as usize)
+}
+
+fn flatten_read_tiles(r: &mut Reader, x: i32, z: i32, mask: i32) {
+    for _i in 0..count(r, 65536) {
+        let tile = flatten_read_tile(r)
+        if r.bad { return }
+        let i = flatten_local_tile(tile, x, z, mask)
+        if i != 0 && tile.kind != 0 { FLATTEN_GRID[i] = flatten_apply_tile(r, tile.tag, FLATTEN_GRID[i], tile.kind) }
+    }
+}
+
+fn flatten_write_tiles(t: &mut State, r: &mut Reader, x: i32, z: i32, mask: i32) {
+    let old = r.source == 340
+    let at = r.at
+    let n = count(r, 65536)
+    let pos = reserve(r, at)
+    var kept: usize = 0
+    for _i in 0..n {
+        let tile = flatten_read_tile(r)
+        if r.bad { return }
+        if old && (tile.kind == FLATTEN_POT || tile.kind == FLATTEN_NOTE) { continue }
+        let i = flatten_local_tile(tile, x, z, mask)
+        let state = if i == 0 { FLATTEN_UNSEEN } else { FLATTEN_GRID[i] & 32767 }
+        if !old && i != 0 { FLATTEN_GRID[i] |= 32768 }
+        if !old && i != 0 && tile.kind != 0 {
+            let _ = flatten_recent(t, FlattenPosition { x: tile.x, y: tile.y, z: tile.z }, state, false)
+        }
+        flatten_write_tile(r, tile.tag, tile.kind, state)
+        kept += 1
+        if r.bad || r.out.len() > link.MAX_PACKET { r.bad = true; return }
+    }
+    if !old {
+        for section in 0..16 {
+            if mask & (1 << section) == 0 { continue }
+            for j in 0..4096 {
+                let state = FLATTEN_GRID[flatten_section_cell(section, j)]
+                if flatten_special(state) == 0 { continue }
+                let bx = x * 16 + (j & 15) as i32
+                let by = (section * 16 + j / 256) as i32
+                let bz = z * 16 + (j / 16 & 15) as i32
+                let _ = flatten_recent(t, FlattenPosition { x: bx, y: by, z: bz }, state, false)
+                flatten_new_tile(r.out, bx, by, bz, state)
+                kept += 1
+                if kept > 65536 || r.out.len() > link.MAX_PACKET { r.bad = true; return }
+            }
+        }
+    }
+    r.mark = r.at
+    finish_count(r, pos, kept)
+}
+
+fn flatten_column(t: &mut State, r: &mut Reader, cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    let old = r.source == 340
+    let x = int32(r)
+    let z = int32(r)
+    let full = flag(r)
+    let mask = vint(r)
+    let header = r.at
+    let size = count(r)
+    if r.bad || x < -2097152 || x >= 2097152 || z < -2097152 || z >= 2097152 || mask < 0 || mask > 65535 {
+        return Err(Fault.Invalid)
+    }
+    if !old && full { flatten_forget_tiles(t, x, z) }
+    var slot: usize = FLATTEN_COLUMNS
+    if old {
+        slot = flatten_load_column(t, x, z)
+        flatten_watch_edges(mask, full)
+    }
+    let light: usize = if t.sky { 4096 } else { 2048 }
+    let end = r.end
+    r.end = r.at + size
+    var layers: [FlattenLayout; 16] = [FlattenLayout { start: 0, light: 0 }; 16]
+    for section in 0..16 {
+        if mask & (1 << section) != 0 {
+            layers[section] = flatten_read_section(r, section, light)
+            if r.bad { return Err(Fault.Invalid) }
+        } else if old && full {
+            for j in 0..4096 { FLATTEN_GRID[flatten_section_cell(section, j)] = 0 }
+        }
+    }
+    let biomes = r.at
+    if full { skip(r, if old { 256 } else { 1024 }) }
+    if !done(r) { return Err(Fault.Invalid) }
+    r.end = end
+    let entities = r.at
+    if old {
+        flatten_read_tiles(r, x, z, mask)
+        if !done(r) { return Err(Fault.Invalid) }
+    }
+    r.out.push(if old { 34 } else { 32 })
+    r.out.extend(&r.bytes[0..header])
+    r.mark = r.at
+    let size_at = reserve(r, r.at)
+    for section in 0..16 {
+        if mask & (1 << section) == 0 { continue }
+        flatten_write_section(r, section, layers[section], light)
+        if r.bad { return Err(Fault.Invalid) }
+    }
+    r.at = biomes
+    if full {
+        for _i in 0..256 {
+            let biome = if old { byte(r) as i32 } else { int32(r) }
+            let mapped = flatten_map(r.source, FLATTEN_BIOME, biome)
+            let value: u32 = if mapped < 0 { 1 } else { mapped as u32 }
+            if old { put_bits(r.out, value) } else { r.out.push(value as u8) }
+        }
+    }
+    if r.bad || r.at != entities { return Err(Fault.Invalid) }
+    r.mark = r.at
+    finish_size(r, size_at)
+    flatten_write_tiles(t, r, x, z, mask)
+    if !done(r) { return Err(Fault.Invalid) }
+    if old {
+        flatten_save_column(t, slot, x, z)
+        flatten_send_edges(r, cuts, x, z)
+    }
+    Ok(())
+}

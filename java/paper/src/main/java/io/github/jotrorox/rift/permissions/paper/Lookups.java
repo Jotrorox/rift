@@ -1,9 +1,8 @@
 package io.github.jotrorox.rift.permissions.paper;
 
-import io.github.jotrorox.rift.permissions.Applied;
-import io.github.jotrorox.rift.permissions.Change;
+import io.github.jotrorox.rift.permissions.CommandReply;
+import io.github.jotrorox.rift.permissions.CompiledGroup;
 import io.github.jotrorox.rift.permissions.ContextSet;
-import io.github.jotrorox.rift.permissions.GroupInfo;
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.time.Duration;
 import java.util.Optional;
@@ -29,13 +28,16 @@ final class Lookups {
     private final String server;
     private final Duration timeout;
     private final Logger logger;
+    private final PaperConfig.Vault vault;
 
-    Lookups(PermissionsClient client, PaperPlatform platform, String server, Duration timeout, Logger logger) {
+    Lookups(PermissionsClient client, PaperPlatform platform, String server, Duration timeout,
+            Logger logger, PaperConfig.Vault vault) {
         this.client = client;
         this.platform = platform;
         this.server = server;
         this.timeout = timeout;
         this.logger = logger;
+        this.vault = vault;
     }
 
     PermissionsClient client() {
@@ -64,32 +66,53 @@ final class Lookups {
         return contexts.build();
     }
 
-    /**
-     * {@code server}, plus {@code world} when given: where a Vault write lands. Not {@code group},
-     * which would only make the node more specific without changing where it applies.
-     */
-    ContextSet scope(String world) {
-        ContextSet.Builder contexts = ContextSet.builder().add(ContextSet.SERVER, server);
-        if (world != null) {
-            contexts.add(ContextSet.WORLD, world);
-        }
-        return contexts.build();
-    }
-
     /** Make sure the replica holds the player, fetching an offline player's snapshot. */
     boolean load(UUID uuid) {
         return client.compiled(uuid).isPresent() || await(client.load(uuid), "load " + uuid) != null;
     }
 
-    Optional<GroupInfo> group(String name) {
-        Optional<GroupInfo> group = await(client.fetchGroup(name), "fetch group " + name);
+    Optional<CompiledGroup> group(String name) {
+        Optional<CompiledGroup> group = await(client.fetchGroup(name), "fetch group " + name);
         return group == null ? Optional.empty() : group;
     }
 
-    /** Apply and wait; false when the proxy refused, failed or timed out. */
-    boolean apply(Change change) {
-        Applied applied = await(client.apply(change), "apply " + change);
-        return applied != null;
+    int decorationPriority() {
+        return vault.decorationPriority();
+    }
+
+    // The proxy accepts one command, using double quotes with backslash escaping.
+    // Always quote every argument, including group names, world names and meta text.
+    static String line(String server, String world, String... words) {
+        StringBuilder out = new StringBuilder();
+        for (String word : words) {
+            argument(out, word);
+        }
+        if (world != null) {
+            argument(out, "server=" + server);
+            argument(out, "world=" + world);
+        }
+        return out.toString();
+    }
+
+    private static void argument(StringBuilder out, String word) {
+        if (!out.isEmpty()) {
+            out.append(' ');
+        }
+        out.append('"').append(word.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+    }
+
+    boolean apply(String world, String... words) {
+        if (!vault.writes()) {
+            return false;
+        }
+        CommandReply reply = await(client.command(null, line(server, world, words)), "apply Vault change");
+        if (reply == null) {
+            return false;
+        }
+        if (!reply.accepted()) {
+            logger.warning("Rift refused a Vault change. " + reply.text());
+        }
+        return reply.accepted();
     }
 
     @SuppressWarnings("deprecation")

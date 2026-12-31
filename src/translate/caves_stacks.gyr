@@ -1,0 +1,88 @@
+// Item identities are authoritative on the backend. A stand-in can carry
+// a readable name, but never an original item ID supplied by the client.
+use str
+
+const CAVES_ITEM_ID: i32 = 2047
+const CAVES_NAMED: i32 = 2048
+const CAVES_DISPLAY: i32 = 4096
+const CAVES_TAGLESS: i32 = 8192
+
+fn caves_slot(r: &mut Reader) {
+    let _ = caves_stack(r, 0)
+}
+
+// Return the ID, count and fields inserted on a lossy conversion, for
+// inventory snapshots only. A negative edit removes our own additions
+// from a stack matching a previously issued snapshot.
+fn caves_stack(r: &mut Reader, restore: i32) -> i32 {
+    if !flag(r) { return 0 }
+    let pos = r.at
+    let id = vint(r)
+    let mapped = caves_item_id(r.source, id)
+    if r.bad || mapped < 0 { r.bad = true; return 0 }
+    let target = if restore == 0 { mapped } else { restore & CAVES_ITEM_ID }
+    if id != target { replace_id(r, pos, target) }
+    let amount = byte(r)
+    if r.bad || r.at >= r.end { r.bad = true; return 0 }
+    if r.suppress { nbt(r, true); return 0 }
+    if (r.source == 754 && id == 733) || (r.source == 755 && id == 847) {
+        caves_map_number(r)
+        return 0
+    }
+
+    var edit = -restore
+    if r.source > r.target && caves_item_id(r.target, mapped) != id {
+        if caves_label(r.source, id).len() != 0 { edit = id }
+    }
+    let start = r.at
+    if restore & CAVES_TAGLESS != 0 {
+        nbt(r, true)
+        replace(r, start, &[0])
+        return 0
+    }
+    if edit > 0 && r.bytes[start] == 0 {
+        skip(r, 1)
+        flush_to(r, start)
+        r.out.extend(&[10, 0, 0])
+        caves_new_display(r.out, caves_label(r.source, id))
+        r.out.push(0)
+        r.mark = r.at
+        return edit | CAVES_TAGLESS | CAVES_DISPLAY | CAVES_NAMED | ((amount as i32) << 16)
+    }
+    if r.bytes[start] != 10 { nbt(r, true); return 0 }
+    if edit == 0 && r.source >= 754 {
+        nbt(r, true)
+        if r.bad || r.source == 756 { return 0 }
+        let raw = &r.bytes[start..r.at]
+        if !str.contains(raw, "Items") && !str.contains(raw, "ChargedProjectiles") { return 0 }
+        r.at = start
+    }
+    let result = caves_legacy_tag(r, true, edit)
+    if result > 0 { result | ((amount as i32) << 16) } else { 0 }
+}
+
+// In 1.17 filled maps gained an explicit map number. Distinguish a
+// number supplied by the backend from a zero inserted by the bridge.
+fn caves_map_number(r: &mut Reader) {
+    if r.bytes[r.at] != 10 { nbt(r, true); return }
+    skip(r, 1)
+    let _ = nbt_string(r)
+    var list: Fields = []
+    fields(r, &mut list)
+    if r.bad { return }
+    let inserted = field(r, &list, "rift:754")
+    let number = field(r, &list, "map")
+    if r.target == 755 && number.kind == 0 && inserted.kind == 0 {
+        flush_to(r, r.at - 1)
+        caves_integer(r.out, "map", 0)
+        put_flag(r.out, "rift:754", true)
+    } else if r.target == 754 && field_flag(r, inserted, false) {
+        for i in 0..list.len() {
+            let f = list[i]
+            if str.eq(field_key(r, f), "rift:754") || str.eq(field_key(r, f), "map") && f.kind == 3 && field_bits(r, f) == 0 {
+                flush_to(r, f.start)
+                r.mark = f.stop
+            }
+        }
+    }
+}

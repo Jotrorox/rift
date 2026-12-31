@@ -7,7 +7,7 @@ import (
 
 	"go.bytecodealliance.org/cm"
 
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/types"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/types"
 )
 
 // Text is text shown to a player: plain text, shown exactly as written, or a
@@ -23,10 +23,9 @@ type Text struct {
 // as markup, so player input cannot add tags or click events.
 func Plain(text string) Text { return Text{value: text} }
 
-// JSON is a JSON text component of at most 32 KiB written by hand, such as
-// `{"text":"Hi","color":"gold"}` or a mini or legacy authoring object (see
-// docs/text.md). Rift rejects it at the call when it is not a valid text
-// component. The builders Mini, Legacy and Component write one for you.
+// JSON wraps a text component such as {"text":"Hi","color":"gold"}.
+// Mini, Legacy, Msg and Component build JSON values. Host calls and
+// decisions enforce their own length limits.
 func JSON(component string) Text { return Text{json: true, value: component} }
 
 // IsZero reports whether t is the zero Text, which stands for no text.
@@ -61,24 +60,6 @@ func (t Text) lowerOpt() cm.Option[types.Text] {
 	return cm.Some(t.lower())
 }
 
-// Text builders write JSON text components without encoding/json, which would
-// add hundreds of kilobytes to every plugin, and escape everything they
-// write:
-//
-//   - Mini writes Rift markup as {"mini": "...", "args": {...}}; Rift turns
-//     it into a component (see docs/text.md for the tags).
-//   - Legacy writes &c codes as {"legacy": "...", "marker": "&"}.
-//   - Msg names a message from the plugin's messages.toml as
-//     {"message": "...", "args": {...}}; Rift renders it in the player's
-//     language.
-//   - Component builds a JSON text component field by field, with the 1.21.5
-//     spellings click_event and hover_event (Rift rewrites them for older
-//     clients).
-//
-// Each builder's Text method returns the Text that host calls, decisions and
-// records take. Markup is only read from a Mini object, so player input
-// passed through Arg or Plain cannot add tags or click events.
-
 // TextJSON is a piece of text the builders nest: a builder or a Text.
 type TextJSON interface {
 	// JSON returns the value as JSON text.
@@ -93,8 +74,7 @@ type MiniText struct {
 	args   []jsonField
 }
 
-// Mini is Rift markup such as "<gold>Hi <player>!". Add arguments with Arg
-// and ArgComponent.
+// Mini is Rift markup such as "<gold>Hi <player>!". Add literal arguments with Arg.
 func Mini(markup string) *MiniText { return &MiniText{markup: markup} }
 
 // setField sets key in fields, replacing an earlier value.
@@ -108,30 +88,11 @@ func setField(fields []jsonField, key, value string) []jsonField {
 	return append(fields, jsonField{key, value})
 }
 
-func (m *MiniText) set(name, value string) *MiniText {
-	m.args = setField(m.args, name, value)
+// Arg substitutes literal text for <name>. Player input cannot add markup.
+func (m *MiniText) Arg(name, text string) *MiniText {
+	m.args = setField(m.args, name, jsonQuote(text))
 	return m
 }
-
-// styleJSON is the value of a style argument: {"style": markup}.
-func styleJSON(markup string) string { return `{"style":` + jsonQuote(markup) + `}` }
-
-// Arg makes <name> show text exactly as written: it is never parsed, so a
-// player name cannot add tags.
-func (m *MiniText) Arg(name, text string) *MiniText { return m.set(name, jsonQuote(text)) }
-
-// ArgComponent makes <name> show a component with its own formatting, such as
-// a Component, a Legacy object or a JSON Text.
-func (m *MiniText) ArgComponent(name string, component TextJSON) *MiniText {
-	return m.set(name, component.JSON())
-}
-
-// ArgStyle makes <name> a style: markup made only of formatting tags, such
-// as "<#55ffff><bold>". It wraps whatever the template puts inside
-// <name>...</name>:
-//
-//	rift.Mini("<team>[<tag>]</team>").ArgStyle("team", "<#55ffff><bold>").Arg("tag", "RED")
-func (m *MiniText) ArgStyle(name, markup string) *MiniText { return m.set(name, styleJSON(markup)) }
 
 // JSON returns the authoring object.
 func (m *MiniText) JSON() string {
@@ -176,33 +137,14 @@ type MessageText struct {
 	args []jsonField
 }
 
-// Msg is a message from the plugin's messages.toml, by key. A key with ":"
-// names another catalog, such as "party:invited" or "rift:queue.full". Rift
-// renders it in the recipient's language and checks the key and the
-// arguments at the call:
+// Msg selects an entry in the proxy text catalogue by key.
 //
-//	rift.SendMessage(target, rift.Msg("invited").Arg("from", ctx.Name).Text())
-//
-// (rift.Message is the decision that shows a player text.)
+//	rift.SendMessage(target, rift.Msg("welcome").Arg("who", ctx.Name).Text())
 func Msg(key string) *MessageText { return &MessageText{key: key} }
 
 // Arg makes name show text exactly as written: it is never parsed.
 func (m *MessageText) Arg(name, text string) *MessageText {
 	m.args = setField(m.args, name, jsonQuote(text))
-	return m
-}
-
-// ArgComponent makes name show a component with its own formatting, such as
-// a Component or a Mini object.
-func (m *MessageText) ArgComponent(name string, component TextJSON) *MessageText {
-	m.args = setField(m.args, name, component.JSON())
-	return m
-}
-
-// ArgStyle makes name a style argument (see MiniText.ArgStyle); the catalog
-// declares it under styles.
-func (m *MessageText) ArgStyle(name, markup string) *MessageText {
-	m.args = setField(m.args, name, styleJSON(markup))
 	return m
 }
 
@@ -225,27 +167,15 @@ func (m *MessageText) Text() Text { return JSON(m.JSON()) }
 // String returns the same as JSON.
 func (m *MessageText) String() string { return m.JSON() }
 
-// LegacyText is text with legacy formatting codes; build one with Legacy.
-type LegacyText struct {
-	text   string
-	marker rune
-}
+// LegacyText is text with legacy formatting codes.
+type LegacyText struct{ text string }
 
-// Legacy is text with legacy formatting codes and the & marker, such as
-// "&cRed &lbold"; &#rrggbb writes a hex colour. Use Marker for another
-// marker.
-func Legacy(text string) LegacyText { return LegacyText{text: text, marker: '&'} }
-
-// Marker sets the character that starts a code, such as '§': one symbol, not
-// a letter, digit or space.
-func (l LegacyText) Marker(marker rune) LegacyText {
-	l.marker = marker
-	return l
-}
+// Legacy supports & and § codes, including RGB colors such as "&#52c3b9".
+func Legacy(text string) LegacyText { return LegacyText{text: text} }
 
 // JSON returns the authoring object.
 func (l LegacyText) JSON() string {
-	return `{"legacy":` + jsonQuote(l.text) + `,"marker":` + jsonQuote(string(l.marker)) + `}`
+	return `{"legacy":` + jsonQuote(l.text) + `}`
 }
 
 // Text returns the builder's result as a JSON Text.
@@ -277,8 +207,7 @@ func Translate(key string) *ComponentText {
 	return &ComponentText{fields: []jsonField{{"translate", jsonQuote(key)}}}
 }
 
-// With appends arguments of a Translate component: Components, authoring
-// objects or Plain text.
+// With appends translation arguments. Use components or plain text.
 func (c *ComponentText) With(args ...TextJSON) *ComponentText {
 	for _, arg := range args {
 		c.with = append(c.with, arg.JSON())

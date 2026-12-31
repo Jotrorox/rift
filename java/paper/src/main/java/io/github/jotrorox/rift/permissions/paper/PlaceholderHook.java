@@ -21,14 +21,19 @@ final class PlaceholderHook extends PlaceholderExpansion {
     private final PermissionsClient client;
     private final Lookups lookups;
 
-    private PlaceholderHook(Plugin plugin, PermissionsClient client, Lookups lookups) {
+    PlaceholderHook(Plugin plugin, PermissionsClient client, Lookups lookups) {
         this.plugin = plugin;
         this.client = client;
         this.lookups = lookups;
     }
 
-    static void register(Plugin plugin, PermissionsClient client, Lookups lookups) {
-        new PlaceholderHook(plugin, client, lookups).register();
+    static Runnable install(Plugin plugin, PermissionsClient client, Lookups lookups) {
+        PlaceholderHook expansion = new PlaceholderHook(plugin, client, lookups);
+        if (!expansion.register()) {
+            plugin.getLogger().warning("PlaceholderAPI could not register the rift expansion.");
+            return null;
+        }
+        return expansion::unregister;
     }
 
     @Override

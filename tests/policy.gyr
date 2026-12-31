@@ -1,0 +1,162 @@
+use config
+use control
+use lua
+use os.socket
+use os.wake
+use permissions
+use players
+use policy
+use session
+use translate
+
+fn parse(source: &[u8], groups: &[usize] = &[]) -> bool {
+    var m = lua.create()
+    var out: [u8; >..] = []
+    lua.init(&mut m, &lua.DEFAULT_LIMITS).unwrap()
+    let result = lua.exec_values(&mut m, source, &mut out).unwrap()
+    match result { lua.Step.Done(_) => {}, _ => assert(false) }
+    let root = lua.result_value(&mut m, 0).unwrap()
+    let valid = policy.configure(&mut m, root, groups).unwrap() && permissions.configure(&mut m, root).unwrap_or(false)
+    if valid { policy.commit(); permissions.commit() }
+    lua.close(&mut m, &mut out).unwrap()
+    valid
+}
+
+#[test]
+fn validated_policy_keeps_order_and_rejects_bad_reload() {
+    config.NLISTENERS = 1
+    config.LISTENERS[0].name.extend("public")
+    config.NBACKENDS = 3
+    config.BACKENDS[0].name.extend("one")
+    config.BACKENDS[1].name.extend("two")
+    config.BACKENDS[2].name.extend("three")
+    assert(parse("return { backends = {one = {address='localhost:1', version='1.21.8'}, two='localhost:2'}, network = {initial={'two', 'one'}, hub='three', access={two={allow={'Ada'}, deny={'Eve'}}, three={allow={}}}}, limits={max_players=44}, queue={capacity={two=1}}, proxy_protocol={trusted_proxies={'127.0.0.1'}, listeners={'public'}}, fallbacks={one={'two', 'three'}} }"))
+    assert(policy.maximum() == 44 && policy.capacity(1) == 1)
+    assert(policy.trusted(socket.localhost(123).ip))
+    assert(!policy.trusted(socket.localhost6(123).ip))
+    assert(policy.CURRENT.versions[0] == 772)
+    assert(permissions.allowed("ADA", "two", "") && !permissions.allowed("Eve", "two", ""))
+    assert(!permissions.allowed("Ada", "three", ""))
+    let targets = policy.order(0, policy.first_choice(false))
+    assert(targets.len() == 2 && targets[0] == 1 && targets[1] == 0)
+    let matched = policy.order(0, policy.first_choice(true))
+    assert(matched.len() == 3 && matched[0] == 0 && matched[1] == 1 && matched[2] == 2)
+    let explicit = policy.order(0, policy.Selection.Hook)
+    assert(explicit.len() == 1 && explicit[0] == 0)
+    let hubs = policy.order(0, policy.Selection.Recovery)
+    assert(hubs.len() == 2 && hubs[0] == 2 && hubs[1] == 1)
+    assert(!parse("return {limits={max_players=0}}"))
+    assert(!parse("return {forwarding={mode='v1234567'}}"))
+    assert(!parse("return {authentication={online_mode=true}}"))
+    assert(!parse("return {network={access={three={allow={'Eve'}, typo=true}}}}"))
+    assert(!parse("return {proxy_protocol={trusted_proxies={}}}"))
+    assert(!parse("return {network={hubs={'two', nil, 'one'}}}"))
+    assert(!parse("return {network={initial={'typo'}}}"))
+    assert(!parse("return {backends={two={version=999}}}"))
+    assert(!parse("return {health_check={healthy_threshold=false}}"))
+    assert(policy.maximum() == 44 && policy.capacity(1) == 1)
+    assert(!permissions.allowed("Eve", "three", ""))
+}
+
+#[test]
+fn group_fallbacks_follow_member_preferences_without_duplicates() {
+    config.NBACKENDS = 5
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("games")
+    config.BACKENDS[1].name = []
+    config.BACKENDS[1].name.extend("games-2")
+    config.BACKENDS[2].name = []
+    config.BACKENDS[2].name.extend("lounge")
+    config.BACKENDS[3].name = []
+    config.BACKENDS[3].name.extend("lobby")
+    config.BACKENDS[4].name = []
+    config.BACKENDS[4].name.extend("hub")
+    assert(parse("return {network={hub='hub'}, fallbacks={games={'games-2','lobby','lounge'}, ['games-2']={'lounge'}}}", &[2]))
+    let route = policy.order(1, policy.Selection.Route)
+    assert(route.len() == 3 && route[0] == 1 && route[1] == 2 && route[2] == 3)
+    let recovery = policy.order(1, policy.Selection.Recovery)
+    assert(recovery.len() == 3 && recovery[0] == 4 && recovery[1] == 2 && recovery[2] == 3)
+    let hook = policy.order(1, policy.Selection.Hook)
+    assert(hook.len() == 1 && hook[0] == 1)
+}
+
+#[test]
+fn first_member_selection_is_distinct_from_the_group_alias() {
+    config.NBACKENDS = 3
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("games")
+    config.BACKENDS[1].name = []
+    config.BACKENDS[1].name.extend("games-2")
+    config.BACKENDS[2].name = []
+    config.BACKENDS[2].name.extend("lobby")
+    config.FIRST_NAMES[0].extend("games-1")
+    assert(parse("return {network={initial={'games-1','games'},hub='games-1'}, draining={'games-1'}, queue={capacity={games=8,['games-1']=2}}, fallbacks={games={'lobby'},['games-1']={'games','lobby'}}}", &[2]))
+    let options = policy.order(0, policy.Selection.Initial)
+    assert(options.len() == 2 && policy.target_slot(options[0]) == 0 && options[1] == 0)
+    assert(policy.target_generation(options[0]) == 1 && policy.target_generation(options[1]) == 0)
+    let direct = policy.order(0, policy.Selection.Route, 1)
+    assert(direct.len() == 3 && direct[0] == options[0] && direct[1] == 0 && direct[2] == 2)
+    let group = policy.order(0, policy.Selection.Route)
+    assert(group.len() == 2 && group[0] == 0 && group[1] == 2)
+    assert(policy.member_capacity(0) == 2 && policy.capacity(0) == 8)
+    assert(policy.candidate_member_capacity(0) == 2 && policy.candidate_capacity(0) == 8)
+    assert(control.drained(0) && !control.CORDON[0] && !control.drained(1))
+    assert(!parse("return {network={hubs={'games-1','games-1'}}}", &[2]))
+    assert(!parse("return {fallbacks={['games-1']={'games-1'}}}", &[2]))
+    config.FIRST_NAMES[0].clear()
+}
+
+#[test]
+fn players_and_pending_transfers_leave_runtime_io_capacity() {
+    assert(policy.CONNECTIONS * 2 + policy.STAGING + 1024 <= wake.OPS_MAX)
+    assert(policy.CONNECTIONS <= players.MAX)
+    assert(parse("return {limits={max_players=65535,max_connections=65535,max_connections_per_address=65535}}"))
+    assert(!parse("return {limits={max_players=65536}}"))
+    assert(!parse("return {limits={max_connections=65536}}"))
+    assert(!parse("return {limits={max_connections_per_address=65536}}"))
+}
+
+#[test]
+fn shared_queues_can_exceed_local_capacity() {
+    config.NBACKENDS = 1
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("one")
+    assert(!parse("return {queue={max_waiting=65536}}"))
+    assert(!parse("return {cluster={queues=false},queue={capacity={one=65536}}}"))
+    assert(!parse("return {cluster={queues=true},queue={max_waiting=16711426}}"))
+    assert(!parse("return {cluster={queues=true},queue={capacity={one=16711426}}}"))
+    assert(parse("return {cluster={queues=true},backends={one={capacity=16711425}},queue={max_waiting=16711425}}"))
+    assert(policy.capacity(0) == 16711425 && policy.CURRENT.queue_limit == 16711425)
+    assert(parse("return {cluster={queues=true},queue={capacity={one=16711425}}}"))
+    assert(policy.capacity(0) == 16711425)
+}
+
+#[test]
+fn configured_client_filters_are_validated_before_commit() {
+    config.NBACKENDS = 2
+    config.BACKENDS[0].name = []
+    config.BACKENDS[0].name.extend("alpha")
+    config.BACKENDS[1].name = []
+    config.BACKENDS[1].name.extend("beta")
+    assert(parse("return {translation={clients='newer'},backends={alpha='localhost:1',beta={translation={'1.12.*','1.20.4-1.21.4','26.2+'}}}}"))
+    assert(translate.accepts(policy.clients(0), 775, 771))
+    assert(!translate.accepts(policy.clients(0), 770, 771))
+    let rule = policy.clients(1)
+    assert(translate.accepts(rule, 338, 768))
+    assert(!translate.accepts(rule, 764, 768))
+    assert(translate.accepts(rule, 765, 768))
+    assert(translate.accepts(rule, 769, 768))
+    assert(!translate.accepts(rule, 770, 768))
+    assert(translate.accepts(rule, 777, 768))
+    assert(!parse("return {translation={clients='1.21.*-1.13'}}"))
+    assert(!parse("return {translation={clients={true,'older'}}}"))
+    assert(!parse("return {translation={clients={newer=true}}}"))
+    assert(!parse("return {translation={clients={[2]='1.21.4'}}}"))
+    assert(!parse("local t={} for i=1,65 do t[i]='all' end return {translation={clients=t}}"))
+    assert(!parse("return {backends={alpha={translation='*'}}}"))
+    assert(policy.clients(1) == rule)
+    assert(parse("return {translation={clients={}},backends={beta={translation=true}}}"))
+    assert(policy.clients(0) == 0 && policy.clients(1) == translate.ALL_CLIENTS)
+    assert(parse("return {translation=false,backends={beta={translation=true}}}"))
+    assert(policy.clients(0) == 0 && policy.clients(1) == 0)
+}

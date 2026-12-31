@@ -1,0 +1,318 @@
+// The cluster owns authenticated transport and one expiring contribution
+// per peer. The supervisor sees the sum in the same counters it already
+// checks for idle shutdown, stop, restart and backup. A delegated backend
+// has only local demand here. It never has a launch spec or a worker.
+use bus
+use config
+use control
+use lua
+use os.socket
+
+pub const SERVICE_LEASE_MS: u64 = 6000
+pub const FRESH_MS: u64 = 3000
+const UNREACHABLE: u8 = 0
+pub const UNEXPORTED: u8 = 1
+const BLOCKED: u8 = 2
+pub const UNUSED: u8 = 3
+const SLEEPING: u8 = 4
+const WAKING: u8 = 5
+pub const SERVING: u8 = 6
+pub const VACANT: u8 = 7
+
+pub const ACTIVE_SLOT: u8 = 1
+pub const MAY_CONTROL: u8 = 2
+pub const GRANTED: u8 = 4
+pub const PAUSED: u8 = 8
+pub const DEVELOPMENT: u8 = 16
+
+pub struct Demand { pub reservations: usize, pub players: usize }
+pub const NO_DEMAND: Demand = Demand { reservations: 0, players: 0 }
+
+struct Delegation {
+    route: usize, reply: u64, fresh_until: u64, status: u8,
+    active: bool, control: bool, granted: bool, paused: bool, others: Demand, waiting: usize, op: Operation,
+    usage: HostUsage, dev: bool, matches: bool, reservation_mb: usize,
+}
+const LOCAL: Delegation = Delegation {
+    route: 0, reply: 0, fresh_until: 0, status: UNREACHABLE,
+    active: false, control: false, granted: false, paused: false, others: NO_DEMAND, waiting: 0, op: IDLE_OP, usage: UNBOUNDED, dev: false, matches: false, reservation_mb: 0,
+}
+static var REMOTE: [Delegation; MAX] = [LOCAL; MAX]
+static var CHANGES: [u64; config.SERVICE_ROUTES] = [0; config.SERVICE_ROUTES]
+static var WAIT_MS: u64 = 0
+static var NEXT_EXPORT: [bool; MAX] = [false; MAX]
+static var EXPORTED: [bool; MAX] = [false; MAX]
+static var RECOVER_UNTIL: [u64; MAX] = [0; MAX]
+
+// Only explicitly exported worlds can bind outside loopback. Keep the
+// keeper's local control channel separate from the game's TCP address.
+pub fn private_game(a: socket.SocketAddr) -> bool {
+    if a.port == 0 { return false }
+    match a.ip {
+        socket.IpAddr.V4(b) => b[0] == 10 || b[0] == 172 && b[1] >= 16 && b[1] < 32 || b[0] == 192 && b[1] == 168,
+        socket.IpAddr.V6(b) => b[0] & 0xfe == 0xfc,
+    }
+}
+
+// Read the allowlist before validating the game binds. The cluster
+// separately checks membership, credentials and delegated destinations.
+fn read_exports(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
+    NEXT_HOST = UNBOUNDED
+    NEXT_LABELS = []
+    NEXT_EXPORT = [false; MAX]
+    let (settings, _) = service_settings(m, root)?
+    if missing(settings) { return Ok(()) }
+    let services = lua.get_field(m, settings, "services")?
+    if missing(services) { return Ok(()) }
+    read_capacity(m, services)?
+    let labels = lua.get_field(m, services, "labels")?
+    NEXT_LABELS = read_labels(m, labels)?
+    let exports = lua.get_field(m, services, "exports")?
+    if missing(exports) { return Ok(()) }
+    let n = count_array(m, exports, MAX, "cluster.services.exports")?
+    for j in 0..n {
+        let name = checked_name(m, lua.table_get(m, exports, lua.HostValue.Integer(j as i64 + 1))?)?
+        let i = match config.backend(&name) {
+            Some(i) => i,
+            None => return Err(invalid("unknown server in cluster.services.exports", &name)),
+        }
+        if NEXT_EXPORT[i] { return Err(invalid("duplicate service export", &name)) }
+        NEXT_EXPORT[i] = true
+    }
+    Ok(())
+}
+
+pub fn candidate_export(i: usize) -> bool { i < MAX && NEXT_EXPORT[i] }
+pub fn candidate_plain(i: usize) -> bool {
+    i < MAX && NEXT[i].name.len() == 0 && NEXT[i].group.slots == 0 && NEXT[i].place.owner.len() == 0
+}
+
+pub fn delegate(i: usize, peer: usize, wait_ms: u64) {
+    REMOTE[i].route = peer + 1
+    WAIT_MS = wait_ms
+}
+
+static var OWNER_NAMES: [[u8; ..64]; config.SERVICE_ROUTES] = [[]; config.SERVICE_ROUTES]
+
+pub fn note_owner(peer: usize, name: &[u8]) {
+    OWNER_NAMES[peer] = []
+    OWNER_NAMES[peer].extend(name)
+}
+
+fn remote_owner(i: usize) -> &[u8] {
+    if distributed(i) { return &LIVE[i].place.owner }
+    &OWNER_NAMES[REMOTE[i].route - 1]
+}
+
+pub fn delegated(i: usize) -> bool { i < MAX && REMOTE[i].route != 0 }
+
+pub fn demand(i: usize) -> Demand {
+    Demand { reservations: SERVERS[i].reservations, players: SERVERS[i].players }
+}
+
+fn changed(i: usize) -> u64 {
+    let peer = REMOTE[i].route - 1
+    CHANGES[peer] += 1
+    CHANGES[peer]
+}
+
+pub fn demand_version(peer: usize) -> u64 { CHANGES[peer] }
+
+// A reply is fresh from the time the request was *sent*. A delayed
+// response must never extend the lifetime of an already expired lease.
+pub fn service_reply(i: usize, version: u64, sent_ms: u64, status: u8, flags: u8, others: Demand, waiting: usize, result: u8) {
+    let previous = remote_status(i)
+    let changed = previous <= UNEXPORTED || REMOTE[i].active != (flags & ACTIVE_SLOT != 0) ||
+        elastic(i) && previous == BLOCKED && status != BLOCKED
+    REMOTE[i].reply = version
+    REMOTE[i].status = status
+    // Let a cached vacancy lapse before the old owner's promise can
+    // expire and a replacement elsewhere can start serving the place.
+    REMOTE[i].fresh_until = sent_ms + (if elastic(i) { PERMIT_MS } else { FRESH_MS })
+    REMOTE[i].active = flags & ACTIVE_SLOT != 0
+    REMOTE[i].control = flags & MAY_CONTROL != 0
+    REMOTE[i].granted = flags & GRANTED != 0
+    REMOTE[i].paused = flags & PAUSED != 0
+    REMOTE[i].dev = flags & DEVELOPMENT != 0
+    REMOTE[i].others = others
+    REMOTE[i].waiting = waiting
+    // A blocked owner may be retaining a registration through quorum
+    // loss. Only an observed vacancy should retire the original drain.
+    if changed && status > UNEXPORTED && (!elastic(i) || status != BLOCKED || REMOTE[i].active) {
+        registration_drain(i, REMOTE[i].active)
+    }
+    complete_operation(i, result)
+}
+
+pub fn current_owner(i: usize, peer: usize) -> bool {
+    on_peer(i, peer) && REMOTE[i].fresh_until > now_ms() && REMOTE[i].status != UNEXPORTED
+}
+
+pub fn service_lost(i: usize) {
+    bus.owner_lost(i)
+    REMOTE[i].fresh_until = 0
+    abandon_operation(i)
+}
+
+fn remote_status(i: usize) -> u8 {
+    if now_ms() >= REMOTE[i].fresh_until { return UNREACHABLE }
+    REMOTE[i].status
+}
+
+pub fn service_status(i: usize) -> u8 {
+    if delegated(i) { return remote_status(i) }
+    if i >= MAX || !EXPORTED[i] { return UNEXPORTED }
+    if !control.READY || control.DRAINING || control.MAINTENANCE || !control.available(i) || !control.available(group_base(i)) { return BLOCKED }
+    if distributed(i) && !SERVERS[i].active {
+        let open = vacancy(i)
+        if open == VACANT && SERVERS[i].reservations != 0 { return WAKING }
+        return open
+    }
+    if !eligible(i) { return BLOCKED }
+    if running(i) { return SERVING }
+    if SERVERS[i].start || SERVERS[i].state == State.Starting { WAKING } else { SLEEPING }
+}
+
+pub fn service_label(i: usize) -> &[u8] {
+    match service_status(i) {
+        UNEXPORTED => "not_exported",
+        BLOCKED => "blocked",
+        UNUSED => "inactive",
+        VACANT => "available",
+        SLEEPING => "sleeping",
+        WAKING => "starting",
+        SERVING => "running",
+        _ => "unreachable",
+    }
+}
+
+// Replace, never accumulate, one peer's contribution. A cordon or drain
+// keeps previously admitted players and permits their departures. Stale
+// joined-only reports after an exit cannot launch a fresh process.
+pub fn renew_service(i: usize, old: Demand, requested: Demand, moves: usize = 0) -> Demand {
+    if i >= MAX || !EXPORTED[i] { return NO_DEMAND }
+    let status = service_status(i)
+    var next = requested
+    if status == VACANT && next.reservations == next.players { next = NO_DEMAND }
+    // Never use an outstanding sibling transfer twice to discount a
+    // fresh arrival in a later heartbeat.
+    let retained_moves = moves - moves.min(old.reservations - old.players)
+    if status < SLEEPING || distributed(i) && next.reservations > old.reservations &&
+        !admit_local(i, next.reservations - old.reservations, retained_moves) {
+        // A kept game can still have joined players when its controller
+        // rejoins without a permit. Retain them through reconciliation
+        // without granting new joins or waking a dormant registration.
+        let retained = if elastic(i) && REATTACHED[i] && running(i) && !can_serve(i) {
+            old.reservations.max(next.players)
+        } else { old.reservations }
+        next.reservations = next.reservations.min(retained)
+        next.players = next.players.min(next.reservations)
+    }
+    if status == SLEEPING && next.players == next.reservations { next = NO_DEMAND }
+    let s = &mut SERVERS[i]
+    s.reservations = s.reservations - old.reservations + next.reservations
+    s.players = s.players - old.players + next.players
+    if s.reservations == 0 && old.reservations != 0 { s.empty_since = now_ms() }
+    if status == SLEEPING && next.reservations > next.players { s.start = true }
+    next
+}
+
+// A reply excludes the demand of its requester. Add the latest local
+// counters instead, so simultaneous joins on one proxy immediately see
+// one another without counting the previous snapshot twice.
+pub fn total_demand(i: usize) -> Demand {
+    var d = demand(i)
+    if delegated(i) && remote_status(i) > UNEXPORTED {
+        d.reservations += REMOTE[i].others.reservations
+        d.players += REMOTE[i].others.players
+    }
+    d
+}
+
+pub fn slot_active(i: usize) -> bool {
+    if delegated(i) { return remote_status(i) > UNEXPORTED && REMOTE[i].active }
+    SERVERS[i].active && can_serve(i)
+}
+
+pub fn slot_paused(i: usize) -> bool {
+    if delegated(i) { return remote_status(i) > UNEXPORTED && REMOTE[i].paused }
+    paused(i)
+}
+
+pub fn service_waiting(i: usize) -> usize {
+    if !distributed(i) { return 0 }
+    SERVERS[group_base(i)].waiting
+}
+
+// Every owner receives each proxy's queue depth exactly once per group.
+// Ingress-only proxies display the freshest owner's aggregate, adding
+// their current local count instead of their previous contribution.
+pub fn waiting_total(i: usize) -> usize {
+    let g = LIVE[i].group
+    if g.slots == 0 { return 0 }
+    let own = SERVERS[g.first].waiting
+    var freshest: u64 = 0
+    var others: usize = 0
+    for j in g.first..g.first + g.slots {
+        if owns(j) { return own + SERVERS[g.first].remote_waiting }
+        if remote_status(j) > UNEXPORTED && REMOTE[j].fresh_until > freshest {
+            freshest = REMOTE[j].fresh_until
+            others = REMOTE[j].waiting
+        }
+    }
+    own + others
+}
+
+pub fn replace_waiting(base: usize, old: usize, next: usize) {
+    SERVERS[base].remote_waiting = SERVERS[base].remote_waiting - old + next
+}
+
+fn vacancy(i: usize) -> u8 {
+    let g = LIVE[i].group
+    if !owns(i) || !distributed(i) || !free_slot(i) || paused(i) || CLOSING || OWNER == i ||
+        !control.READY || control.DRAINING || control.MAINTENANCE || !control.available(g.first) { return BLOCKED }
+    if !g.scale || !LIVE[i].policy.wake || dev_mode(i) { return UNUSED }
+    VACANT
+}
+
+// The permit plan and the final admission decision use the same host
+// ordering. Callers walk the endpoints in order to break exact ties.
+fn better_host(placement: u8, current: usize, best: usize, free: usize, previous: usize) -> bool {
+    if placement == LEAST_MEMORY { return free > previous || free == previous && current < best }
+    if placement == PACK { current > best } else { current < best }
+}
+
+// Spread selects a quieter host. Pack fills the busiest host first.
+// Break ties by slot order and account for speculative demand that
+// has not reached the owner yet. Headroom is checked again on admission.
+fn choose_open(g: Group, tried: &[bool; MAX], scaling: bool) -> Option<usize> {
+    var headroom: [usize; config.SERVICE_ROUTES + 1] = [0; config.SERVICE_ROUTES + 1]
+    var counts: [usize; config.SERVICE_ROUTES + 1] = [0; config.SERVICE_ROUTES + 1]
+    var seen: [bool; config.SERVICE_ROUTES + 1] = [false; config.SERVICE_ROUTES + 1]
+    for j in g.first..g.first + g.slots {
+        let route = REMOTE[j].route
+        if !seen[route] {
+            let u = owner_usage(j)
+            headroom[route] = memory_headroom(u)
+            counts[route] = u.instances
+            seen[route] = true
+        }
+        if delegated(j) && remote_status(j) == VACANT && demand(j).reservations != 0 {
+            counts[route] += 1
+            if headroom[route] != UNKNOWN {
+                headroom[route] -= owner_cost(j).min(headroom[route])
+            }
+        }
+    }
+    var selected = config.NONE
+    for j in g.first..g.first + g.slots {
+        if tried[j] || control.drained(j) || total_demand(j).reservations > 0 { continue }
+        let status = service_status(j)
+        if status != VACANT && (!scaling || status != UNUSED) { continue }
+        if selected == config.NONE { selected = j; continue }
+        let route = REMOTE[j].route
+        let old = REMOTE[selected].route
+        if better_host(g.placement, counts[route], counts[old], headroom[route], headroom[old]) { selected = j }
+    }
+    if selected == config.NONE { None } else { Some(selected) }
+}

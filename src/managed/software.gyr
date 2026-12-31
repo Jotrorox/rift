@@ -1,0 +1,230 @@
+// Downloaded artifacts and their records become visible together. The
+// previous generation survives a failed refresh or interrupted rename.
+// Only an entry bound to the exact cache key is ever replaced.
+use config
+use crypto.sha1
+use crypto.sha256
+use encoding.json
+use fmt
+use hal.host.Errno
+use hal.timer
+use os.clock
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+
+const SOFTWARE_INFO: &[u8] = "rift-software.json"
+const SOFTWARE_MARK: &[u8] = ".rift-software"
+
+fn package_label(p: &Package) -> [u8; ..64] { hex_digest(&sha256.digest_of(&p.folder)) }
+
+fn owned_package(p: &Package, folder: &[u8]) -> bool {
+    if !absent(folder) {
+        let stat = match file.lstat(folder) { Ok(m) => m, Err(_) => return false }
+        if stat.kind != file.Kind.Dir { return false }
+        var buf: [u8; 65] = [0; 65]
+        let label = file_path(folder, SOFTWARE_MARK).unwrap()
+        let n = read_small(&label, &mut buf).unwrap_or(0)
+        return config.equal(&buf[0..n], &package_label(p))
+    }
+    false
+}
+
+fn cache_info(k: usize) -> Option<Artifact> {
+    let p = &ASSETS.packages[k]
+    if !owned_package(p, &p.folder) { return None }
+    let entry = file_path(&p.folder, SOFTWARE_INFO).unwrap()
+    var buf: [u8; 1024] = [0; 1024]
+    let n = read_small(&entry, &mut buf).unwrap_or(0)
+    if n == 0 { return None }
+    var nodes: [json.Node; 32] = [json.NODE; 32]
+    let meta = match json.parse(&buf[0..n], &mut nodes) { Ok(v) => v, Err(_) => return None }
+    if meta.get("format").as_u32() != Some(1) { return None }
+    let digest = meta.get("sha256").as_str().unwrap_or("")
+    if !valid_digest(digest, 64) || p.pin.len() != 0 && !config.equal(digest, &p.pin) { return None }
+    let size = meta.get("size").as_u64().unwrap_or(0)
+    let m = match file.lstat(&p.jar) { Ok(m) => m, Err(_) => return None }
+    if m.kind != file.Kind.File || size == 0 || size > JAR_LIMIT as u64 || m.size != size { return None }
+    let version = meta.get("resolved_version").as_str().unwrap_or("")
+    let build = meta.get("build").as_str().unwrap_or("")
+    if version.len() > 0 && !release_name(version) || !config.equal(&p.kind, "url") && version.len() == 0 ||
+        !config.equal(&p.version, "latest") && !config.equal(&p.version, version) || build.len() > 144 { return None }
+    for c in build { if !str.is_alnum(c) && c != b'+' && c != b'-' && c != b'.' && c != b'_' { return None } }
+    var info = NO_ARTIFACT
+    info.version.extend(version)
+    info.build.extend(build)
+    info.digest.extend(digest)
+    info.size = size as usize
+    info.time = meta.get("downloaded_at").as_u64().unwrap_or(0)
+    Some(info)
+}
+
+fn write_info(folder: &[u8], info: &Artifact) -> Result<(), Errno> {
+    var record: [u8; >..] = []
+    fmt.push(&mut record, "{{\"format\":1,\"resolved_version\":\"{}\",\"build\":\"{}\",", &info.version, &info.build)
+    fmt.push(&mut record, "\"size\":{},\"sha256\":\"{}\",\"downloaded_at\":{}}}\n", info.size, &info.digest, info.time)
+    file.write_atomic_mode(&file_path(folder, SOFTWARE_INFO)?, &record, 0x180)
+}
+
+async fn valid_jar(f: &mut file.File, info: &Artifact) -> bool {
+    var h = sha256.new()
+    var size: usize = 0
+    var turns: usize = 0
+    loop {
+        if install_stopped() { return false }
+        let n = match file.read(f, &mut DOWNLOAD_BUFFER) { Ok(n) => n, Err(_) => return false }
+        if n == 0 { break }
+        size += n
+        if size > info.size { return false }
+        sha256.update(&mut h, &DOWNLOAD_BUFFER[0..n])
+        turns += 1
+        if turns % 4 == 0 { await timer.after(1.ms()) }
+    }
+    size == info.size && config.equal(&hex_digest(&sha256.finish(&mut h)), &info.digest)
+}
+
+async fn verify_entry(k: usize) -> bool {
+    let info = match cache_info(k) { Some(a) => a, None => return false }
+    var input = match regular(&ASSETS.packages[k].jar, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
+    let verified = await valid_jar(&mut input, &info)
+    let _ = file.close(input)
+    if verified { ARTIFACTS[k] = info }
+    verified
+}
+
+async fn write_jar(p: &Package, r: &Release, folder: &[u8]) -> Result<Artifact, Errno> {
+    let name = file_path(folder, "server.jar")?
+    var f = regular(&name, sys.O_CREAT | sys.O_EXCL | sys.O_WRONLY)?
+    var data = payload(r.legacy.len() != 0)
+    var result = await get_software(&r.url, Some(&mut f), &mut data)
+    if result.is_ok() { result = file.sync(&f) }
+    let closed = file.close(f)
+    result?
+    closed?
+    let digest = hex_digest(&sha256.finish(&mut data.hash))
+    if r.digest.len() > 0 && !config.equal(&r.digest, &digest) || p.pin.len() > 0 && !config.equal(&p.pin, &digest) {
+        return Err(install_failed("server software SHA-256 mismatch"))
+    }
+    if data.need_legacy && !config.equal(&r.legacy, &hex_digest(&sha1.finish(&mut data.legacy))) {
+        return Err(install_failed("Minecraft server SHA-1 mismatch"))
+    }
+    if r.size > 0 && r.size != data.size { return Err(install_failed("software size differs from the catalog")) }
+    let info = Artifact { version: r.version, build: r.build, digest: digest, size: data.size, time: clock.realtime_ns() / 1000000000 }
+    write_info(folder, &info)?
+    Ok(info)
+}
+
+fn cache_neighbor(p: &Package, tag: &[u8]) -> [u8; ..1024] {
+    var name: [u8; ..128] = []
+    name.extend(tag)
+    name.extend(path.basename(&p.folder))
+    file_path(&ASSETS.cache, &name).unwrap()
+}
+
+// An unexpected file blocks the swap before any previous files are
+// removed. Never turn a directory containing a user's data into an
+// unmarked half-deleted cache entry.
+fn check_package_layout(folder: &[u8]) -> Result<(), Errno> {
+    var d = dir.open(folder)?
+    var buf: [u8; 1024] = [0; 1024]
+    var result: Result<(), Errno> = Ok(())
+    loop {
+        let entry = match dir.next(&mut d, &mut buf) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => { result = Err(e); break }
+        }
+        let name = &buf[0..entry.len]
+        if entry.kind != dir.Kind.File ||
+            !config.equal(name, "server.jar") && !config.equal(name, SOFTWARE_INFO) && !config.equal(name, SOFTWARE_MARK) {
+            result = Err(install_failed("unexpected files in software cache entry"))
+            break
+        }
+    }
+    dir.close(d)?
+    result
+}
+
+fn discard_package(p: &Package, folder: &[u8]) -> Result<(), Errno> {
+    if absent(folder) { return Ok(()) }
+    if !owned_package(p, folder) { return Err(install_failed("unrecognized software cache entry")) }
+    check_package_layout(folder)?
+    let files: [&[u8]; 3] = ["server.jar", SOFTWARE_INFO, SOFTWARE_MARK]
+    for name in files {
+        let f = file_path(folder, name)?
+        if !absent(&f) { file.remove(&f)? }
+    }
+    dir.remove(folder)
+}
+
+fn prepare_package(p: &Package, stage: &[u8], old: &[u8]) -> Result<(), Errno> {
+    if !absent(old) {
+        if !owned_package(p, old) { return Err(install_failed("unrecognized previous software cache entry")) }
+        if absent(&p.folder) { file.rename(old, &p.folder)? } else { discard_package(p, old)? }
+    }
+    if !absent(&p.folder) && !owned_package(p, &p.folder) {
+        return Err(install_failed("refusing to replace unowned software cache files"))
+    }
+    if !absent(&p.folder) { check_package_layout(&p.folder)? }
+    discard_package(p, stage)
+}
+
+fn start_package(p: &Package, stage: &[u8]) -> Result<(), Errno> {
+    let temp = private_stage(&ASSETS.cache, ".rift-jar-")?
+    let result = file.write_atomic_mode(&file_path(&temp, SOFTWARE_MARK)?, &package_label(p), 0x180)
+    if result.is_err() { let _ = dir.remove(&temp); return result }
+    if let Err(e) = file.rename(&temp, stage) { let _ = discard_package(p, &temp); return Err(e) }
+    Ok(())
+}
+
+async fn replace_jar(k: usize, stage: &[u8], old: &[u8]) -> Result<(), Errno> {
+    let p = &ASSETS.packages[k]
+    var release = NO_RELEASE
+    await resolve_release(p, &mut release)?
+    if install_stopped() { return Err(STOPPED) }
+    if release.digest.len() > 0 && p.pin.len() > 0 && !config.equal(&p.pin, &release.digest) {
+        return Err(install_failed("SHA-256 pin differs from software catalog"))
+    }
+    start_package(p, stage)?
+    let info = await write_jar(p, &release, stage)?
+    await before_replace(&p.folder)?
+    let previous = !absent(&p.folder)
+    if previous {
+        if !owned_package(p, &p.folder) { return Err(CONFLICT) }
+        file.rename(&p.folder, old)?
+    }
+    if let Err(e) = file.rename(stage, &p.folder) {
+        if previous { let _ = file.rename(old, &p.folder) }
+        return Err(e)
+    }
+    ARTIFACTS[k] = info
+    if previous { let _ = discard_package(p, old) }
+    Ok(())
+}
+
+async fn ensure_jar(k: usize, refresh: bool) -> Result<(), Errno> {
+    let p = &ASSETS.packages[k]
+    let old = cache_neighbor(p, ".old-")
+    let stage = cache_neighbor(p, ".part-")
+    if let Err(e) = prepare_package(p, &stage, &old) {
+        ARTIFACTS[k] = cache_info(k).unwrap_or(NO_ARTIFACT)
+        return Err(e)
+    }
+    if !refresh {
+        if await verify_entry(k) { return Ok(()) }
+        if install_stopped() { return Err(STOPPED) }
+        ARTIFACTS[k] = NO_ARTIFACT
+    }
+    let result = await replace_jar(k, &stage, &old)
+    if result.is_err() { let _ = discard_package(p, &stage) }
+    result
+}
+
+async fn software(k: usize, refresh: bool) -> Result<(), Errno> {
+    let lock = install_lock(&ASSETS.cache, ".rift-versioncache.lock")?
+    let result = await ensure_jar(k, refresh)
+    let _ = file.close(lock)
+    result
+}

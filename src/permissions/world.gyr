@@ -1,0 +1,269 @@
+// A world report is valid only for the session and backend which supplied
+// it. Slot reuse, disconnects and server changes cannot leak old contexts.
+use config
+use encoding.json
+use lua
+use lua.HostValue
+use mem
+use os.clock
+use players
+use str
+use str.utf8
+
+struct Report { id: u64, backend: usize, dimension: Text, mode: [u8; ..16], custom: Context, deadline: u64, provided: Context }
+const NO_REPORT: Report = Report { id: 0, backend: 0, dimension: [], mode: [], custom: GLOBAL, deadline: 0, provided: GLOBAL }
+static var REPORTS: [Report; players.MAX] = [NO_REPORT; players.MAX]
+static var REPORTING: bool = false
+static var NEXT_REPORT: u64 = 0
+static var REPORT_CHANGED: bool = false
+static var PROVIDERS: bool = false
+
+pub fn provider_key(key: &[u8]) -> bool {
+    context_key(key) && !reserved(&normalized(key))
+}
+
+// Pack ordinary reports into lazy 8 or 64 KiB pages. Giving every
+// provider and backend report a separate mapping would use over 130,000
+// mappings at the session limit. Larger reports own a variable-size row.
+const PAGE_SLOTS: usize = 64
+const REPORT_PAGES: usize = ((players.MAX * 2 + PAGE_SLOTS - 1) / PAGE_SLOTS) * 2
+static var REPORT_OCCUPANCY: [u8; REPORT_PAGES] = [0; REPORT_PAGES]
+
+fn release_report(old: Blob) {
+    if old.size == 0 { return }
+    let pool = old.pool as usize
+    let page = pool - REPORT_POOL
+    if page < REPORT_PAGES {
+        REPORT_OCCUPANCY[page] -= 1
+        if REPORT_OCCUPANCY[page] != 0 { return }
+    }
+    reset_payload(pool, true)
+}
+
+fn save_report(id: usize, old: Blob, text: &[u8]) -> Option<Blob> {
+    if text.len() == 0 { release_report(old); return Some(EMPTY_BLOB) }
+    if text.len() > 1024 {
+        let b = match save_bytes(REPORT_POOL + REPORT_PAGES + id, text) { Some(b) => b, None => return None }
+        if b.pool != old.pool { release_report(old) }
+        return Some(b)
+    }
+    let width: usize = if text.len() <= 128 { 128 } else { 1024 }
+    let page = id / PAGE_SLOTS * 2 + (if width == 128 { 0 } else { 1 })
+    let pool = REPORT_POOL + page
+    let start = id % PAGE_SLOTS * width
+    var rows = take_payloads()
+    if !payload_room(&mut rows, pool) { PAYLOADS = Some(rows); return None }
+    var buf = mem.empty<u8>()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    let ok = mem.len(&buf) != 0 || mem.try_extend_zeroed(&mut buf, width * PAGE_SLOTS).is_ok()
+    if ok {
+        let dst = mem.values_mut(&mut buf)
+        for i, b in text { dst[start + i] = b }
+    }
+    mem.swap_row(&mut rows, pool, &mut buf)
+    PAYLOADS = Some(rows)
+    let _ = mem.release(buf)
+    if !ok { return None }
+    if old.pool as usize != pool {
+        REPORT_OCCUPANCY[page] += 1
+        release_report(old)
+    }
+    Some(Blob { pool: pool as u32, at: start as u32, size: text.len() as u32 })
+}
+
+fn clear_provided(slot: usize) {
+    release_report(REPORTS[slot].provided.data)
+    REPORTS[slot].provided = GLOBAL
+}
+
+fn clear_custom(slot: usize) {
+    release_report(REPORTS[slot].custom.data)
+    REPORTS[slot].custom = GLOBAL
+    REPORTS[slot].deadline = 0
+}
+
+pub fn provider_policy(enabled: bool) {
+    if PROVIDERS {
+        for i in 0..players.limit() { clear_provided(i) }
+        players.refresh()
+    }
+    PROVIDERS = enabled
+}
+
+pub fn provide(m: &mut lua.VM, slot: usize, id: u64, backend: usize, values: HostValue) -> Result<bool, lua.Error> {
+    if !PROVIDERS || slot >= players.limit() { return Ok(false) }
+    let p = &players.SLOTS[slot]
+    if !p.joined || p.backend != backend || p.id != id { return Ok(false) }
+    var ctx = GLOBAL
+    if !lua_contexts(m, values, &mut ctx)? { return Ok(false) }
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var pairs = str.lines(&text)
+    while let Some(pair) = pairs.next() {
+        let (key, _) = str.split_once(pair, b'=').unwrap()
+        if reserved(key) { return Ok(false) }
+    }
+    bind_report(slot)
+    if !same_bytes(ctx.data, REPORTS[slot].provided.data) {
+        ctx.data = match save_report(slot * 2, REPORTS[slot].provided.data, &text) { Some(b) => b, None => return Ok(false) }
+        REPORTS[slot].provided = ctx
+        players.refresh()
+    }
+    Ok(true)
+}
+
+pub fn forget_report(slot: usize) {
+    if !REPORTING || slot >= players.MAX { return }
+    clear_provided(slot)
+    clear_custom(slot)
+    REPORTS[slot] = NO_REPORT
+}
+
+fn bind_report(slot: usize) {
+    let p = &players.SLOTS[slot]
+    let r = &mut REPORTS[slot]
+    if r.id != p.id || r.backend != p.backend {
+        forget_report(slot)
+        r.id = p.id
+        r.backend = p.backend
+    }
+    REPORTING = true
+}
+
+fn same_context_policy(a: &State, b: &State) -> bool {
+    if a.report_contexts.len() != b.report_contexts.len() { return false }
+    for i in 0..a.report_contexts.len() {
+        if !equal(&a.report_contexts[i], &b.report_contexts[i]) { return false }
+    }
+    true
+}
+
+fn revoke_reports() {
+    for slot in 0..players.limit() { clear_custom(slot) }
+    NEXT_REPORT = 0
+    REPORT_CHANGED = false
+    players.refresh()
+}
+
+fn schedule_report(deadline: u64) {
+    if NEXT_REPORT == 0 || deadline < NEXT_REPORT { NEXT_REPORT = deadline }
+}
+
+// Reads check the deadline directly. A roster that is otherwise idle must
+// also drop decorations and visibility supplied by an expired report.
+fn expire_reports() {
+    // Many players can change region on one server tick. Wake viewers once
+    // for the whole batch. Permission checks use the new values immediately.
+    if REPORT_CHANGED {
+        REPORT_CHANGED = false
+        players.refresh()
+    }
+    if NEXT_REPORT == 0 { return }
+    let at = clock.monotonic_us()
+    if at < NEXT_REPORT { return }
+    NEXT_REPORT = 0
+    var changed = false
+    for slot in 0..players.limit() {
+        let deadline = REPORTS[slot].deadline
+        if deadline == 0 { continue }
+        if deadline > at { schedule_report(deadline); continue }
+        clear_custom(slot)
+        changed = true
+    }
+    if changed { players.refresh() }
+}
+
+fn reportable(ctx: &Context) -> bool {
+    let s = current()
+    if s.report_contexts.len() == 0 || ctx.count > MAX_PAIRS { return false }
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var pairs = str.lines(&text)
+    while let Some(pair) = str.next(&mut pairs) {
+        let (key, _) = str.split_once(pair, b'=').unwrap()
+        var allowed = false
+        for i in 0..s.report_contexts.len() {
+            if equal(key, &s.report_contexts[i]) { allowed = true; break }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+// Only the broker calls this, synchronously after matching server.NAME to
+// the player's current backend. Reports are transient, complete replacements.
+pub fn report_contexts(slot: usize, contexts: json.Value, ttl_ms: u64) -> bool {
+    if !ready() || ttl_ms < 500 || ttl_ms > 15000 || !json.is_object(contexts) { return false }
+    if slot >= players.limit() || !players.SLOTS[slot].joined { return false }
+    var custom = GLOBAL
+    if !read_contexts(contexts, &mut custom) || !reportable(&custom) { return false }
+    bind_report(slot)
+    let r = &mut REPORTS[slot]
+    let at = clock.monotonic_us()
+    let changed = !same_bytes(r.custom.data, custom.data) || (r.deadline <= at && custom.count != 0)
+    var text: [u8; >..] = []
+    load_bytes(custom.data, &mut text)
+    custom.data = match save_report(slot * 2 + 1, r.custom.data, &text) { Some(b) => b, None => return false }
+    r.custom = custom
+    r.deadline = 0
+    if custom.count != 0 {
+        r.deadline = at + ttl_ms * 1000
+        schedule_report(r.deadline)
+    }
+    if changed { REPORT_CHANGED = true }
+    true
+}
+
+fn valid_mode(mode: &[u8]) -> bool {
+    equal(mode, "survival") || equal(mode, "creative") || equal(mode, "adventure") || equal(mode, "spectator")
+}
+
+pub fn world(name: &[u8], dimension: &[u8], mode: &[u8]) {
+    let slot = match players.find(name) { Some(i) => i, None => return }
+    bind_report(slot)
+    let r = &mut REPORTS[slot]
+    let old_dimension = r.dimension
+    let old_mode = r.mode
+    // The session resets the world before publishing a backend switch.
+    // Rejoining the old backend must not revive the previous report.
+    if mode.len() == 0 && dimension.len() == 0 && (r.deadline != 0 || r.provided.count != 0) {
+        clear_custom(slot)
+        clear_provided(slot)
+        players.refresh()
+    }
+    r.dimension = []
+    r.mode = []
+    var test = GLOBAL
+    if utf8.valid(dimension) && add_context(&mut test, "dimension", dimension) { r.dimension.extend(dimension) }
+    if valid_mode(mode) { r.mode.extend(mode) }
+    // A changed context can affect what every viewer sees, including
+    // visibility and decorations inherited through a contextual parent.
+    if WORLD_SCOPED && (!equal(&old_dimension, &r.dimension) || !equal(&old_mode, &r.mode)) { players.refresh() }
+}
+
+pub fn gamemode(name: &[u8], mode: &[u8]) {
+    let slot = match players.find(name) { Some(i) => i, None => return }
+    bind_report(slot)
+    let old = REPORTS[slot].mode
+    REPORTS[slot].mode = []
+    if valid_mode(mode) { REPORTS[slot].mode.extend(mode) }
+    if WORLD_SCOPED && !equal(&old, &REPORTS[slot].mode) { players.refresh() }
+}
+
+fn player_context(player: &[u8], server: &[u8]) -> Option<Context> {
+    if remote_actor(player, server) { return Some(ACTOR_PROOF.ctx) }
+    var ctx = match server_context(server) { Some(c) => c, None => return None }
+    if (!WORLD_SCOPED && NEXT_REPORT == 0 && !PROVIDERS) || !REPORTING || server.len() == 0 { return Some(ctx) }
+    if let Some(slot) = players.find(player) {
+        let p = &players.SLOTS[slot]
+        let r = &REPORTS[slot]
+        if p.joined && p.id == r.id && p.backend == r.backend && p.backend < config.NBACKENDS &&
+            str.eq_ignore_case(config.instance(p.backend), server) {
+            if r.mode.len() != 0 && !add_context(&mut ctx, "gamemode", &r.mode) { return None }
+            if r.dimension.len() != 0 && !add_context(&mut ctx, "dimension", &r.dimension) { return None }
+            if PROVIDERS && !merge(&mut ctx, &r.provided) { return None }
+            if r.deadline != 0 && clock.monotonic_us() < r.deadline && !merge(&mut ctx, &r.custom) { return None }
+        }
+    }
+    Some(ctx)
+}

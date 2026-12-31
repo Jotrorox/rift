@@ -1,0 +1,175 @@
+// A host with no Lua file has transport credentials but cannot yet derive
+// the normal membership proof. A separate QUIC traffic class exposes one
+// read operation to enrolled identities. It cannot register a route, send
+// consensus traffic or replace a member's working connection.
+use bus
+use config
+use control
+use crypto.hkdf
+use crypto.sha256
+use os.file
+use os.dir
+use raft
+use encoding.json
+use mem
+use os.env
+use os.path
+use quic
+use quic.peers
+use str
+
+const FETCH_SOURCE: u8 = 81
+const ENROLLMENT: &[u8] = "{\"deployment\":1}"
+const MAX_DOWNLOADS: usize = 8
+static var DOWNLOADS: usize = 0
+
+fn can_fetch(i: usize) -> bool {
+    LIVE.configuration && !control.DRAINING && REVISION != 0 && recent_quorum() &&
+        allocated(LIVE.id) && allocated(LIVE.members[i].id) && !omitted(LIVE.members[i].id)
+}
+
+fn snapshot_source(peer: usize, out: &mut mem.Buffer<u8>) -> bool {
+    var image: [u8; >..] = []
+    let id = LIVE.members[peer].id
+    let role: [u8; 2] = [id as u8, if voter(id) || raft.has(LEAVING, id) { 1 } else { 0 }]
+    let proof = wire_proof(feature(QUEUE_FEATURE))
+    if mem.try_extend(out, &role).is_err() || mem.try_extend(out, &sha256.digest_of(proof)).is_err() { return false }
+    cache_image(&mut image)
+    mem.try_extend(out, &image).is_ok()
+}
+
+async fn serve_source(c: &quic.Connection, peer: usize) {
+    var s = match await quic.next(c, RPC_TIMEOUT) { Ok(s) => s, Err(_) => return }
+    var frame: [u8; 2] = [0; 2]
+    let valid = match await peers.read(&mut s, &mut frame, RPC_TIMEOUT) {
+        Ok(Some(request)) => request.kind == FETCH_SOURCE && request.reply && request.end == 2,
+        _ => false,
+    }
+    var sent = false
+    if valid && can_fetch(peer) && DOWNLOADS < MAX_DOWNLOADS {
+        DOWNLOADS += 1
+        var buffer = mem.empty<u8>()
+        if snapshot_source(peer, &mut buffer) { sent = (await peers.respond(&mut s, peers.OK, mem.values(&buffer), RPC_TIMEOUT)).is_ok() }
+        let _ = mem.release(buffer)
+        DOWNLOADS -= 1
+    }
+    quic.close_stream(s)
+    if sent {
+        // Keep pumping until the reader has consumed the FIN. Closing the
+        // connection immediately can discard the last response datagrams.
+        if let Ok(ack) = await quic.next(c, RPC_TIMEOUT) {
+            var stream = ack
+            let _ = await peers.read(&mut stream, &mut frame, RPC_TIMEOUT)
+            quic.close_stream(stream)
+        }
+    }
+}
+
+struct Enrollment {
+    via: [u8; ..64], address: [u8; ..255], name: [u8; ..64], group: [u8; ..64],
+    cert: [u8; ..2048], key: [u8; ..2048], ca: [u8; ..2048], token: [u8; ..1024],
+}
+static var ENROLL: Enrollment = Enrollment { via: [], address: [], name: [], group: [], cert: [], key: [], ca: [], token: [] }
+static var DOWNLOAD: [u8; CACHE_SIZE + 35] = [0; CACHE_SIZE + 35]
+
+fn credential(base: &[u8], field: json.Value, out: &mut [u8; ..2048]) -> bool {
+    var buf: [u8; 2048] = [0; 2048]
+    let name = match field.text(&mut buf) { Some(s) => s, None => return false }
+    if name.len() == 0 || str.find(name, 0).is_some() { return false }
+    var full: [u8; >..] = []
+    if path.is_native_abs(name) { full.extend(name) } else { path.join(&mut full, base, name) }
+    if full.len() > 2048 { return false }
+    out.extend(&full)
+    true
+}
+
+fn read_enrollment(filename: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    if !read_local(filename, 16384, &mut data) { return false }
+    var tape: [json.Node; 24] = [json.NODE; 24]
+    let doc = match json.parse(&data, &mut tape) { Ok(v) => v, Err(_) => return false }
+    let via = doc.get("via").as_str().unwrap_or("")
+    let address = doc.get("address").as_str().unwrap_or("")
+    let group = if doc.has("group") { doc.get("group").as_str().unwrap_or("") } else { "rift" }
+    let variable = if doc.has("token_env") { doc.get("token_env").as_str().unwrap_or("") } else { "RIFT_CLUSTER_TOKEN" }
+    if !bus.valid_name(via) || !bus.valid_name(group) || address.len() == 0 || address.len() > 255 ||
+        str.find(address, 0).is_some() || variable.len() == 0 || variable.len() > 255 ||
+        str.find(variable, 0).is_some() || str.find(variable, b'=').is_some() { return false }
+    let base = path.dirname(filename)
+    if !credential(base, doc.get("certificate"), &mut ENROLL.cert) ||
+        !credential(base, doc.get("private_key"), &mut ENROLL.key) ||
+        !credential(base, doc.get("ca"), &mut ENROLL.ca) { return false }
+    var name: [u8; 65] = [0; 65]
+    let n = env.get("RIFT_PEER", &mut name).unwrap_or(0)
+    var token: [u8; 1025] = [0; 1025]
+    let len = config.credential(variable, &mut token).unwrap_or(0)
+    if n == 0 || n > 64 || !bus.valid_name(&name[0..n]) || len < 16 || len > 1024 { return false }
+    for b in &token[0..len] { if b < 32 || b == 127 { return false } }
+    ENROLL.name.extend(&name[0..n])
+    ENROLL.token.extend(&token[0..len])
+    ENROLL.via.extend(via)
+    ENROLL.address.extend(address)
+    ENROLL.group.extend(group)
+    true
+}
+
+async fn fetch_deployment(filename: &[u8]) -> bool {
+    if !read_enrollment(filename) {
+        return bad("invalid --join-from descriptor, RIFT_PEER, or cluster token")
+    }
+    let secrets: [peers.Secret; 1] = [peers.Secret { name: "deployment_group", value: &ENROLL.group }]
+    let id = peers.Identity { alpn: &ALPN, name: &ENROLL.name, token: &ENROLL.token, secrets: &secrets, metadata: ENROLLMENT }
+    let keys = peers.Credentials { chain: &ENROLL.cert, key: &ENROLL.key, ca: &ENROLL.ca }
+    var options = peers.DEFAULT_ROUTE
+    options.transport = transport()
+    var route = match peers.route(&ENROLL.via, peers.Class.Bulk, &ALPN, options) {
+        Ok(r) => r, Err(_) => return bad("invalid enrollment peer"),
+    }
+    let accepted = match await peers.maintain(&mut route, &id, &ENROLL.address, &keys) {
+        Ok(Some(peer)) => equal_bytes(&peer.metadata, ENROLLMENT),
+        _ => false,
+    }
+    if !accepted {
+        peers.close(route)
+        return bad("enrollment failed, check the member name, group, transport credentials and quorum")
+    }
+    let kind = peers.Kind { code: FETCH_SOURCE, class: peers.Class.Bulk }
+    let n = (await peers.call(&mut route, kind, "", &mut DOWNLOAD, RPC_TIMEOUT)).unwrap_or(0)
+    if n != 0 {
+        if let Some(c) = peers.active(&route) { let _ = await peers.ping(c, 500.ms()) }
+    }
+    peers.close(route)
+    if n <= 35 { return bad("the enrollment peer did not return a deployment") }
+    if !decode_deployment(&DOWNLOAD[35..n]) { return bad("damaged enrollment response") }
+    // The disk identity in the envelope belongs to the source peer.
+    STARTUP.group = 0
+    RESTORING = true
+    true
+}
+
+fn target_matches() -> bool {
+    if ENROLL.name.len() == 0 { return true }
+    RESTORING = false
+    // An older group still requires the original ordered layout. Once
+    // upgraded, a fresh learner can start with the latest deployment.
+    let offered = &DOWNLOAD[3..35]
+    let matches = hkdf.ct_eq(&sha256.digest_of(&NEXT.identity), offered) ||
+        NEXT.queues && hkdf.ct_eq(&sha256.digest_of(&NEXT.modern_identity), offered)
+    if NEXT.id != DOWNLOAD[1] as usize || !equal_bytes(&NEXT.name, &ENROLL.name) ||
+        !equal_bytes(&NEXT.group, &ENROLL.group) || !hkdf.ct_eq(&NEXT.token, &ENROLL.token) ||
+        !matches { return false }
+    let state = companion(&NEXT.store, "/raft.state")
+    let marker = companion(&NEXT.store, "/raft.lock")
+    if !missing(&state) || !missing(&marker) {
+        NEXT.bootstrap = false
+        return file.is_file(&state) && file.is_file(&marker)
+    }
+    // Never recreate a voting disk with no term/vote history. An empty
+    // disk may only join as a previously enrolled non-voting learner.
+    if DOWNLOAD[2] != 0 || raft.has(NEXT.voters, NEXT.id) {
+        return bad("a fresh disk must be enrolled as a learner")
+    }
+    if missing(&NEXT.store) && (dir.create(&NEXT.store).is_err() || file.chmod(&NEXT.store, 0x1C0).is_err()) { return false }
+    NEXT.bootstrap = true
+    true
+}

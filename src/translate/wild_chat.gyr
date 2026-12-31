@@ -1,0 +1,172 @@
+use encoding.json
+use str.utf8
+use wire
+
+struct WildMessage {
+    sender_id: &[u8],
+    sender: &[u8],
+    target: &[u8],
+    kind: i32,
+    plain: &[u8],
+    json: &[u8],
+    signed: bool,
+    hidden: bool,
+    mask: &[u8],
+}
+
+fn wild_component(out: &mut [u8; >..], value: &[u8]) {
+    var nodes: [json.Node; 2048] = [json.NODE; 2048]
+    if value.len() > 0 && json.parse(value, &mut nodes).is_ok() {
+        out.extend(value)
+    } else {
+        out.extend("{\"text\":\"")
+        wire.put_escaped(out, value)
+        out.extend("\"}")
+    }
+}
+
+fn wild_hidden(mask: &[u8], index: usize) -> bool {
+    let pos = index / 64 * 8 + 7 - (index / 8 % 8)
+    pos < mask.len() && mask[pos] & (1 << (index % 8) as u8) != 0
+}
+
+// Partial filter bits address UTF-16 code units within the original
+// text. Never send the associated unfiltered formatted component, and
+// redact a complete supplementary character if either half was masked.
+fn wild_content(r: &mut Reader, chat: &WildMessage) {
+    if chat.json.len() != 0 && chat.mask.len() == 0 {
+        wild_component(r.out, chat.json)
+        return
+    }
+    let text = chat.plain
+    r.out.extend("{\"text\":\"")
+    if chat.mask.len() == 0 { wire.put_escaped(r.out, text) } else {
+        var index: usize = 0
+        var i: usize = 0
+        while i < text.len() {
+            let (cp, width) = match utf8.decode(&text[i..text.len()]) {
+                Some(x) => x,
+                None => { r.bad = true; return }
+            }
+            if wild_hidden(chat.mask, index) || cp >= 65536 && wild_hidden(chat.mask, index + 1) {
+                r.out.push(b'#')
+                if cp >= 65536 { r.out.push(b'#') }
+            } else { wire.put_escaped(r.out, &text[i..i + width]) }
+            index += if cp >= 65536 { 2 } else { 1 }
+            i += width
+        }
+    }
+    r.out.extend("\"}")
+}
+
+fn wild_message(r: &mut Reader, disguised: bool) -> WildMessage {
+    var chat = WildMessage { sender_id: "", sender: "", target: "", kind: 0, plain: "", json: "", signed: false, hidden: false, mask: "" }
+    if disguised || r.source == 759 {
+        chat.json = string(r, 262144)
+        if !disguised && flag(r) { chat.json = string(r, 262144) }
+    } else {
+        if r.source == 760 && flag(r) { wild_blob(r) }
+        skip(r, 16)
+        if r.source == 760 { wild_blob(r) } else {
+            if vint(r) < 0 { r.bad = true }
+            chat.signed = flag(r)
+            if chat.signed { skip(r, 256) }
+        }
+        chat.plain = string(r, 256)
+        if wild_units(r, chat.plain) > 256 { r.bad = true }
+        if r.source == 760 && flag(r) { chat.json = string(r, 262144) }
+        skip(r, 16)
+        if r.source == 760 { wild_last_seen(r, false) } else {
+            for _i in 0..count(r, 20) {
+                let signature = vint(r)
+                if signature == 0 { skip(r, 256) } else if signature < 0 { r.bad = true }
+            }
+        }
+        if flag(r) { chat.json = string(r, 262144) }
+        let filter = vint(r)
+        if filter == 1 { chat.hidden = true } else if filter == 2 {
+            let words = count(r, 4)
+            let start = r.at
+            skip(r, words * 8)
+            chat.mask = &r.bytes[start..r.at]
+        } else if filter != 0 { r.bad = true }
+    }
+    chat.kind = vint(r)
+    if r.source == 759 {
+        let start = r.at
+        skip(r, 16)
+        chat.sender_id = &r.bytes[start..r.at]
+    }
+    chat.sender = string(r, 262144)
+    if flag(r) { chat.target = string(r, 262144) }
+    if r.source == 759 {
+        skip(r, 16)
+        wild_blob(r)
+    }
+    chat
+}
+
+fn wild_placement(t: &State, r: &mut Reader, overlay: bool, uuid: &[u8]) {
+    if r.target == 758 {
+        if overlay { r.out.push(2) } else { r.out.push(if uuid.len() == 16 { 0 } else { 1 }) }
+        if uuid.len() == 16 { r.out.extend(uuid) } else {
+            for _i in 0..16 { r.out.push(0) }
+        }
+    } else if r.target == 759 {
+        let canonical: i32 = if overlay { 2 } else { 1 }
+        wire.put_varint(r.out, if t.registries == 0 { canonical } else { t.slots[canonical as usize + 1] })
+    } else { r.out.push(if overlay { 1 } else { 0 }) }
+}
+
+fn wild_system(t: &State, r: &mut Reader) {
+    let content = string(r, 262144)
+    var overlay = false
+    if r.source == 758 {
+        overlay = byte(r) == 2
+        skip(r, 16)
+    } else if r.source == 759 {
+        let id = vint(r)
+        if !done(r) { return }
+        overlay = wild_lookup_chat(t, r, id).overlay
+    } else { overlay = flag(r) }
+    if !done(r) { return }
+    r.mark = r.at
+    wire.put_varint(r.out, wild_packet(r.target, true, if r.target == 758 { 115 } else { 100 }))
+    wire.put_string(r.out, content)
+    wild_placement(t, r, overlay, "")
+}
+
+fn wild_player_chat(t: &mut State, r: &mut Reader, disguised: bool) {
+    let chat = wild_message(r, disguised)
+    if !done(r) { return }
+    r.mark = r.at
+    // Older clients never receive the signed chain. The offset advances
+    // over received messages while all acknowledgement bits remain zero.
+    if chat.signed {
+        t.serial += 1
+        if t.serial > 64 {
+            let ack = [wild_packet(761, false, 3) as u8, t.serial as u8]
+            if respond(t, &ack).is_err() { r.bad = true; return }
+            t.serial = 0
+        }
+    }
+    if chat.hidden { return }
+    if r.target == 761 {
+        wire.put_varint(r.out, wild_packet(761, true, 27))
+        let prefix = reserve(r, r.at)
+        wild_content(r, &chat)
+        finish_size(r, prefix)
+        wire.put_varint(r.out, chat.kind)
+        wire.put_string(r.out, chat.sender)
+        r.out.push(if chat.target.len() == 0 { 0 } else { 1 })
+        if chat.target.len() != 0 { wire.put_string(r.out, chat.target) }
+        return
+    }
+    let display = wild_lookup_chat(t, r, chat.kind)
+    if !display.show || r.bad { return }
+    wire.put_varint(r.out, wild_packet(r.target, true, if r.target == 758 { 115 } else { 100 }))
+    let prefix = reserve(r, r.at)
+    wild_decorate(r, &display, &chat)
+    finish_size(r, prefix)
+    wild_placement(t, r, display.overlay, chat.sender_id)
+}

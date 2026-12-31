@@ -1,0 +1,301 @@
+// Functions exposed by the host. No operation that changes live players or
+// publishes messages can run while evaluating a configuration candidate.
+use bus
+use cluster
+use config
+use lua
+use lua.HostValue
+use managed
+use os.clock
+use permissions
+use players
+use presentation
+use queue
+use str
+use str.utf8
+
+const REQUIRE: u32 = 1
+const PLUGIN: u32 = 2
+const SETUP: u32 = 3
+const ON: u32 = 4
+const REGISTER: u32 = 5
+const EVERY: u32 = 6
+const AFTER: u32 = 7
+const CANCEL: u32 = 8
+const REGISTER_HTTP: u32 = 9
+const COUNT: u32 = 10
+const PLAYER: u32 = 11
+const NAMES: u32 = 12
+const LIST: u32 = 13
+const HAS_SELF: u32 = 14
+const HAS: u32 = 15
+const CHECK: u32 = 16
+const MEMBER: u32 = 17
+const META: u32 = 18
+const POSITION: u32 = 19
+const WAITING_COUNT: u32 = 20
+const NETWORK_GET: u32 = 21
+const VISIBLE: u32 = 22
+const RIFT_CLOCK: u32 = 25
+const RIFT_TIME: u32 = 26
+static var SCRIPT_ORIGIN: u64 = 0
+const SEND: u32 = 30
+const BROADCAST: u32 = 31
+const REMOVE: u32 = 32
+const MOVE: u32 = 33
+const PUBLISH: u32 = 34
+const QUEUE: u32 = 35
+const UNQUEUE: u32 = 36
+const NETWORK_SET: u32 = 37
+const DOWNLOAD: u32 = 45
+const SYNC_TEMPLATE: u32 = 46
+const PEER: u32 = 38
+const LEADER: u32 = 39
+
+fn native(m: &mut lua.VM, api: HostValue, name: &[u8], id: u32) -> Result<(), lua.Error> {
+    lua.set_field(m, api, name, HostValue.Native(id))
+}
+
+fn bind(m: &mut lua.VM, rt: &Runtime, out: &mut [u8; >..]) -> Result<(), lua.Error> {
+    let a = rt.api
+    if SCRIPT_ORIGIN == 0 { SCRIPT_ORIGIN = clock.monotonic_us() }
+    native(m, a, "clock", RIFT_CLOCK)?
+    native(m, a, "time", RIFT_TIME)?
+    let protected = lua.global_value(m, "pcall")?
+    lua.set_field(m, a, "try", protected)?
+    native(m, a, "setup", SETUP)?
+    native(m, a, "plugin", PLUGIN)?
+    native(m, a, "on", ON)?
+    native(m, a, "command", REGISTER)?
+    bind_http(m, rt, out)?
+    native(m, a, "every", EVERY)?
+    native(m, a, "after", AFTER)?
+    native(m, a, "cancel", CANCEL)?
+    native(m, a, "message", SEND)?
+    native(m, a, "broadcast", BROADCAST)?
+    native(m, a, "kick", REMOVE)?
+    native(m, a, "transfer", MOVE)?
+    native(m, a, "queue", QUEUE)?
+    native(m, a, "unqueue", UNQUEUE)?
+    native(m, a, "position", POSITION)?
+    native(m, a, "waiting", WAITING_COUNT)?
+    native(m, a, "publish", PUBLISH)?
+    native(m, a, "cluster_get", NETWORK_GET)?
+    native(m, a, "cluster_set", NETWORK_SET)?
+    native(m, a, "has_permission", HAS)?
+
+    let p = lua.new_table(m)?
+    native(m, p, "get", PLAYER)?
+    native(m, p, "lookup", DIRECTORY_LOOKUP)?
+    native(m, p, "search", DIRECTORY_SEARCH)?
+    native(m, p, "set_language", SET_LANGUAGE)?
+    native(m, p, "visible", VISIBLE)?
+    native(m, p, "count", COUNT)?
+    native(m, p, "names", NAMES)?
+    native(m, p, "list", LIST)?
+    native(m, p, "message", SEND)?
+    native(m, p, "kick", REMOVE)?
+    native(m, p, "transfer", MOVE)?
+    native(m, p, "broadcast", BROADCAST)?
+    let mt = lua.new_table(m)?
+    native(m, mt, "__call", COUNT)?
+    let set = lua.global_value(m, "setmetatable")?
+    let _ = lua.call_value(m, set, &[p, mt], out)?
+    lua.set_field(m, a, "players", p)?
+    lua.set_field(m, rt.loaded, "rift.players", p)?
+
+    bind_store(m, rt)?
+    let network = lua.new_table(m)?
+    native(m, network, "peer", PEER)?
+    native(m, network, "is_leader", LEADER)?
+    native(m, network, "lease", LEASE)?
+    native(m, network, "renew", RENEW)?
+    native(m, network, "release", RELEASE)?
+    lua.set_field(m, a, "cluster", network)?
+    lua.set_field(m, rt.loaded, "rift.cluster", network)?
+
+    let servers = lua.new_table(m)?
+    native(m, servers, "create", CREATE_SERVER)?
+    native(m, servers, "remove", REMOVE_SERVER)?
+    native(m, servers, "start", START_SERVER)?
+    native(m, servers, "stop", STOP_SERVER)?
+    native(m, servers, "download", DOWNLOAD)?
+    native(m, servers, "sync", SYNC_TEMPLATE)?
+    lua.set_field(m, a, "servers", servers)?
+    lua.set_field(m, rt.loaded, "rift.servers", servers)?
+
+    let perms = lua.new_table(m)?
+    native(m, perms, "check", CHECK)?
+    native(m, perms, "has", HAS)?
+    native(m, perms, "in_group", MEMBER)?
+    native(m, perms, "meta", META)?
+    bind_permission_edits(m, perms)?
+    lua.set_field(m, a, "permissions", perms)?
+    lua.set_field(m, rt.loaded, "rift.permissions", perms)
+}
+
+fn permission(m: &mut lua.VM, rt: &Runtime, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if id == HAS_SELF {
+        if rt.subject.len() == 0 { return Err(error("no player in this callback")) }
+        let node = lua.value_bytes(m, a)?
+        return Ok(HostValue.Bool(permissions.has(&rt.subject, node, &rt.server)))
+    }
+    let player = lua.value_bytes(m, a)?
+    if id == META && (is_nil(b) || is_table(m, b)) {
+        if rt.loading || !is_nil(c) { return Err(error("expected a running callback and optional contexts")) }
+        var data: [u8; >..] = []
+        let doc = match permissions.lua_meta(m, player, b, &mut data)? { Some(v) => v, None => return Ok(HostValue.Nil) }
+        return presentation.as_lua(m, doc, 0)
+    }
+    let key = lua.value_bytes(m, b)?
+    if (id == CHECK || id == HAS) && is_table(m, c) {
+        let decision = permissions.check_contexts(m, player, key, c)?
+        if decision.is_none() && id == CHECK { return Ok(HostValue.Nil) }
+        return Ok(HostValue.Bool(decision.unwrap_or(false)))
+    }
+    let server: &[u8] = if is_nil(c) { &rt.server } else { lua.value_bytes(m, c)? }
+    match id {
+        HAS => Ok(HostValue.Bool(permissions.has(player, key, server))),
+        MEMBER => Ok(HostValue.Bool(permissions.in_group(player, key, server))),
+        CHECK => match permissions.check(player, key, server) {
+            Some(v) => Ok(HostValue.Bool(v)),
+            None => Ok(HostValue.Nil),
+        },
+        _ => {
+            let value = permissions.meta(player, key, server)
+            lua.new_string(m, &value)
+        }
+    }
+}
+
+fn action(m: &mut lua.VM, id: u32, a: HostValue, b: HostValue, c: HostValue) -> Result<HostValue, lua.Error> {
+    if id == BROADCAST {
+        var encoded: [u8; >..] = []
+        if !presentation.to_text(m, a, &mut encoded)? || encoded.len() == 0 || encoded.len() > 32773 || !utf8.valid(&encoded) {
+            return Err(error("invalid broadcast text"))
+        }
+        let filter = if is_nil(b) { bus.ALL_PLAYERS } else {
+            match bus.player_scope(lua.value_bytes(m, b)?) { Some(i) => i, None => return Err(error("unknown backend")) }
+        }
+        return Ok(HostValue.Integer(bus.broadcast_text(&encoded, filter) as i64))
+    }
+    if id == PUBLISH {
+        let name = lua.value_bytes(m, a)?
+        let payload = lua.value_bytes(m, b)?
+        let reply: &[u8] = if is_nil(c) { "" } else { lua.value_bytes(m, c)? }
+        return Ok(HostValue.Integer(bus.host_publish(name, payload, reply, "lua") as i64))
+    }
+    if id == WAITING_COUNT {
+        let name = lua.value_bytes(m, a)?
+        let backend = match managed.destination(name) { Some(i) => i, None => return Err(error("unknown backend")) }
+        return Ok(HostValue.Integer(queue.waiting(backend) as i64))
+    }
+    let row = match online_arg(m, a)? {
+        Some(p) => p,
+        None => return Ok(if id == POSITION || id == QUEUE { HostValue.Integer(0) } else { HostValue.Bool(false) }),
+    }
+    if row.peer != bus.LOCAL && (id == POSITION || id == QUEUE || id == UNQUEUE) {
+        return Ok(if id == UNQUEUE { HostValue.Bool(false) } else { HostValue.Integer(0) })
+    }
+    let slot = row.index
+    if id == POSITION { return Ok(HostValue.Integer(queue.position(slot) as i64)) }
+    if id == UNQUEUE { return Ok(HostValue.Bool(queue.leave(slot))) }
+    if id == SEND || id == REMOVE {
+        var encoded: [u8; >..] = []
+        if !presentation.to_text(m, b, &mut encoded)? || encoded.len() == 0 || encoded.len() > 32773 || !utf8.valid(&encoded) {
+            return Err(error("invalid player message"))
+        }
+        return Ok(HostValue.Bool(bus.player_text(&row, &encoded, id == REMOVE)))
+    }
+    let value = lua.value_bytes(m, b)?
+    let backend = match managed.destination(value) { Some(i) => i, None => return Err(error("unknown backend")) }
+    if id == QUEUE { return Ok(HostValue.Integer(queue.enter(slot, backend, managed.requested_id(backend, value)) as i64)) }
+    Ok(HostValue.Bool(bus.move_player(&row, "", backend, "extension", 0, value)))
+}
+
+fn host(m: &mut lua.VM, rt: &mut Runtime, req: lua.Request, out: &mut [u8; >..]) -> Result<lua.Step, lua.Error> {
+    let id = req.id
+    if rt.loading && ((id >= SEND && id < 200) || id >= 210) {
+        return lua.raise_values(m, "this host operation requires a running hook", out)
+    }
+    if id >= 200 && id < 220 { return presentation.host(m, req, out) }
+    if id >= PERM_USER_OBJECT && id <= PERM_LAST_METHOD {
+        let v = permission_method(m, rt, req)?
+        return lua.resume_values(m, &[v], out)
+    }
+    if req.count > 3 && !((id == EVERY || id == RENEW) && req.count == 4) { return lua.raise_values(m, "too many arguments", out) }
+    let a = if req.count > 0 { lua.arg_value(m, 0)? } else { HostValue.Nil }
+    let b = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
+    let c = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
+    let value = match id {
+        RIFT_CLOCK | RIFT_TIME => {
+            if req.count != 0 { return Err(error("clock and time expect no arguments")) }
+            if id == RIFT_CLOCK {
+                HostValue.Number((clock.monotonic_us() - SCRIPT_ORIGIN) as f64 / 1000000.0)
+            } else {
+                HostValue.Integer((clock.realtime_ns() / 1000000000) as i64)
+            }
+        }
+        SETUP => {
+            if !rt.loading { return lua.raise_values(m, "setup is only available during configuration", out) }
+            merge(m, rt.root, a)?
+            rt.root
+        }
+        ON => {
+            let event = match event_id(lua.value_bytes(m, a)?) { Some(i) => i, None => return Err(error("unknown event name")) }
+            on(m, rt, event, b, false)?
+            HostValue.Nil
+        }
+        PERM_ON_CHANGE | PERM_PROVIDER => register_permission(m, rt, req, a, b)?,
+        HTTP_REQUEST => enqueue_http(m, rt, req, a, b, c)?,
+        REGISTER_HTTP => {
+            if req.count != 3 { return Err(error("expected an extension name and handler")) }
+            register_http(m, rt, b, c)?
+            HostValue.Nil
+        }
+        REGISTER => {
+            command(m, rt, a, b)?
+            HostValue.Nil
+        }
+        EVERY | AFTER | CANCEL => timer_call(m, rt, req, a, b, c)?,
+        PLAYER | NAMES | COUNT | LIST => lookup(m, id, a, b)?,
+        DIRECTORY_LOOKUP | DIRECTORY_SEARCH | SET_LANGUAGE => directory_call(m, req, a, b)?,
+        VISIBLE => HostValue.Bool(visible(m, a, b)?),
+        HAS_SELF | HAS | CHECK | MEMBER | META => permission(m, rt, id, a, b, c)?,
+        PERM_APPLY | PERM_VERSION | PERM_GROUPS | PERM_TRACK | PERM_COMPILED | PERM_GROUP | PERM_NODES | PERM_PROFILE =>
+            permission_report(m, rt, req, a, b)?,
+        STORE_READ | STORE_PUT | STORE_DELETE | STORE_ADD => store_call(m, req, a, b, c)?,
+        PEER => if cluster.local_name().len() == 0 { HostValue.Nil } else { lua.new_string(m, cluster.local_name())? },
+        LEADER => HostValue.Bool(cluster.job_leader()),
+        LEASE | RENEW | RELEASE => lease_call(m, rt, req, a, b, c)?,
+        NETWORK_GET => match cluster.get(lua.value_bytes(m, a)?) {
+            Some(data) => lua.new_string(m, data)?,
+            None => HostValue.Nil,
+        },
+        NETWORK_SET => HostValue.Bool(cluster.set(lua.value_bytes(m, a)?, lua.value_bytes(m, b)?)),
+        SYNC_TEMPLATE => {
+            if !server_allowed(&rt.current_job, "sync") { return Err(error("operator needs servers permission")) }
+            if req.count != 1 { return Err(error("expected a Git source name")) }
+            HostValue.Bool(managed.sync_source(lua.value_bytes(m, a)?))
+        }
+        CREATE_SERVER | REMOVE_SERVER | START_SERVER | STOP_SERVER => request_server(m, rt, req, a, b)?,
+        DOWNLOAD => {
+            if !server_allowed(&rt.current_job, "download") { return Err(error("operator needs servers permission")) }
+            let refresh = match req.count {
+                1 => false,
+                2 => match b {
+                    HostValue.Bool(flag) => flag,
+                    _ => {
+                        let address = request_server(m, rt, req, a, b)?
+                        return lua.resume_values(m, &[address], out)
+                    }
+                },
+                _ => return Err(error("expected a template name and optional refresh flag")),
+            }
+            HostValue.Bool(managed.download(lua.value_bytes(m, a)?, refresh))
+        }
+        SEND | REMOVE | BROADCAST | MOVE | PUBLISH | QUEUE | UNQUEUE | POSITION | WAITING_COUNT => action(m, id, a, b, c)?,
+        _ => return Err(error("unknown host function")),
+    }
+    lua.resume_values(m, &[value], out)
+}

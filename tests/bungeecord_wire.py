@@ -6,15 +6,17 @@ no Minecraft server, Java plugin, network download or Rift codec is required.
 """
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import io
 from pathlib import Path
 import struct
 import tempfile
 import time
 
-from minecraft import ROOT, process, string, unused_port, wait_ready
+from managed_gyr import Proxy, command, free_range
+from minecraft import ROOT, process, string, wait_listener
 from network_wire import Backend, NetworkClient, identity, nbt_text, read_string
+from proxy import Player
 
 
 CHANNEL = "bungeecord:main"
@@ -119,7 +121,6 @@ def barrier(client, record):
 def network(binary, backends, enabled=True, omit=False, draining=()):
     with tempfile.TemporaryDirectory(prefix="rift-bungeecord-") as tmp:
         directory = Path(tmp)
-        port = unused_port()
         addresses = ",".join(f"{name}='127.0.0.1:{backend.port}'"
                              for name, backend in backends.items())
         option = "" if omit else "bungeecord=" + str(enabled).lower() + ","
@@ -128,8 +129,7 @@ def network(binary, backends, enabled=True, omit=False, draining=()):
         # No initial/hubs list: compatibility must activate protocol handling
         # and transfer capability independently of the built-in commands.
         drained = ",".join(repr(name) for name in draining)
-        config.write_text("return {listeners={public='127.0.0.1:" + str(port)
-                          + "'},backends={" + addresses + ",dns='localhost:25565',"
+        config.write_text("return {listeners={public='127.0.0.1:0'},backends={" + addresses + ",dns='localhost:25565',"
                           + "ipv6='[::1]:25566'},routes={public='lobby'},"
                           # The backends are byte fixtures that answer no status request.
                           + "translation={detect=false},"
@@ -139,8 +139,7 @@ def network(binary, backends, enabled=True, omit=False, draining=()):
         log = directory / "proxy.log"
         with process([str(binary), "--config", str(config)], directory, "proxy.log") as proxy:
             try:
-                wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
-                yield port
+                yield wait_listener(proxy, log)
                 assert proxy.poll() is None, log.read_text()
             except Exception:
                 print(log.read_text(), flush=True)
@@ -396,6 +395,30 @@ def relay_checks(binary):
         assert not [body for body in alice.messages if b"raw" in body]
 
 
+def group_transfer(binary):
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="rift-group-connect-")))
+        lobby = stack.enter_context(closing(Backend("lobby", 11)))
+        base = free_range(4)
+        settings = f"""network={{bungeecord=true}}, translation={{detect=false}},
+            service_groups={{arena={{instances=2,port_range={{{base + 2},{base + 3}}},{command()} }}}}"""
+        proxy = Proxy(binary, root, base, f"lobby='127.0.0.1:{lobby.port}'", "lobby", settings)
+        proxy.path.write_text(proxy.source.replace("public='lobby'",
+            "public={['arena.example']='arena',['*']='lobby'}"))
+        stack.enter_context(proxy.running())
+        caller = stack.enter_context(PluginClient(base, "Caller"))
+        caller.joined("lobby")
+        player = stack.enter_context(closing(Player(base, "Member", 774, "arena.example")))
+        assert not player.kicked and player.where() == "arena"
+        # A group name can share its slot with the player's current server.
+        # Resolve the alias to a different member before testing equality.
+        send(connection(lobby, "Caller"), fields("ConnectOther", "Member", "ARENA"))
+        player.moved()
+        assert player.where() == "arena-2"
+        caller.probe("lobby")
+    print("ok: ConnectOther to a group alias selects another member")
+
+
 def check(binary):
     assert write_utf("\0😀") == b"\0\x08\xc0\x80\xed\xa0\xbd\xed\xb8\x80"
     for threshold in (-1, 0, 256):
@@ -404,10 +427,11 @@ def check(binary):
     disabled_checks(binary, omit=True)
     rejected_transfer_checks(binary)
     relay_checks(binary)
+    group_transfer(binary)
     print("BungeeCord compatibility wire checks passed (compression off/0/256, aliases, queries, server states, transfers, forwards, messages, kicks, trust boundary, opt-in)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target" / "release" / "rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     check(parser.parse_args().binary.resolve())

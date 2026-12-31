@@ -5,17 +5,17 @@ import (
 
 	"go.bytecodealliance.org/cm"
 
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/background"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/bus"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/log"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/meta"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/permissions"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/players"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/servers"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/store"
-	hosttext "github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/text"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/timers"
-	"github.com/Jotrorox/rift/sdk/go/gen/rift/plugin/types"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/background"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/bus"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/log"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/meta"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/permissions"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/players"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/servers"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/store"
+	hosttext "github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/text"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/timers"
+	"github.com/Jotrorox/rift/sdk/go/internal/gen/rift/plugin/types"
 )
 
 // HostError is an error the host returned from a host call.
@@ -38,17 +38,7 @@ func optional(s string) cm.Option[string] {
 	return cm.Some(s)
 }
 
-func optionalTime(unixSeconds uint64) cm.Option[uint64] {
-	if unixSeconds == 0 {
-		return cm.None[uint64]()
-	}
-	return cm.Some(unixSeconds)
-}
-
-// Players
-
-// Players lists joined players, optionally only those on one server or
-// service group ("" for all).
+// Players lists joined players. An empty server includes every backend.
 func Players(server string) ([]PlayerInfo, error) {
 	list, err := unwrap(players.List(optional(server)))
 	if err != nil {
@@ -103,11 +93,9 @@ func Search(prefix string, limit uint32) ([]PlayerRecord, error) {
 	return out, nil
 }
 
-// SetLanguage sets the language Rift's own messages use for a player, online
-// or not: a tag of 2..=16 bytes of a-z0-9_, such as "de" or "de_de"; ""
-// goes back to the client's locale. target is a UUID or a name Rift has
-// seen. The language is remembered across sessions, so it is known in
-// OnLogin. It reports whether the player is known.
+// SetLanguage saves a language preference for a remembered player by name
+// or UUID. Use an empty tag to return to the client locale. Language tags
+// contain up to 32 ASCII letters, digits, underscores or hyphens.
 func SetLanguage(target, language string) (bool, error) {
 	return unwrap(players.SetLanguage(target, optional(language)))
 }
@@ -210,7 +198,7 @@ func Transfer(target, server string) (bool, error) { return unwrap(players.Trans
 // Broadcast messages every joined player and returns how many received it.
 func Broadcast(text Text) (uint32, error) { return unwrap(players.Broadcast(text.lower())) }
 
-// Store. Namespaces are prefixed with plugin.<name>. by the host.
+// Each component has a private persistent store.
 
 // StoreGet reads a value; ok is false when the key is missing.
 func StoreGet(namespace, key string) (value []byte, ok bool, err error) {
@@ -263,37 +251,38 @@ func StoreList(namespace, prefix string) ([]StoreEntry, error) {
 // HasPermission reports whether a player (by UUID) has a permission node.
 func HasPermission(uuid, node string) bool { return permissions.Has(uuid, node) }
 
-// SetPermission grants (true) or denies (false) a node directly; nil removes
-// the direct entry.
+// SetPermission grants or denies a global node on this user. Pass nil
+// to remove the direct entry and resume normal permission inheritance.
 func SetPermission(uuid, node string, value *bool) error {
 	_, err := unwrap(permissions.Set(uuid, node, lowerOpt(value)))
 	return err
 }
 
-// AddGroup adds a player to a group, until expiresAt Unix seconds (0 for no
-// expiry; a new expiry replaces an earlier one). It reports whether anything
-// changed:
-//
-//	rift.AddGroup(uuid, "vip", uint64(rift.Time())+30*24*3600)
-func AddGroup(uuid, group string, expiresAt uint64) (bool, error) {
-	return unwrap(permissions.AddGroup(uuid, group, optionalTime(expiresAt)))
+func expiry(seconds uint64) cm.Option[uint64] {
+	if seconds == 0 {
+		return cm.None[uint64]()
+	}
+	return cm.Some(seconds)
 }
 
-// RemoveGroup removes a player from a group and reports whether membership
-// changed.
+// AddGroup sets membership until expiresAt (Unix seconds, 0 for permanent)
+// and reports whether membership or its expiry changed.
+func AddGroup(uuid, group string, expiresAt uint64) (bool, error) {
+	return unwrap(permissions.AddGroup(uuid, group, expiry(expiresAt)))
+}
+
+// RemoveGroup removes direct membership and reports whether it changed.
 func RemoveGroup(uuid, group string) (bool, error) {
 	return unwrap(permissions.RemoveGroup(uuid, group))
 }
 
-// Groups lists a player's groups, including inherited ones and default.
+// Groups returns the user's effective groups, including inherited groups.
 func Groups(uuid string) []string { return permissions.Groups(uuid).Slice() }
 
-// ListGroupsJSON returns the configured groups and their permissions as a
-// JSON object.
+// ListGroupsJSON returns the group definitions as a JSON object.
 func ListGroupsJSON() string { return permissions.ListGroups() }
 
-// VisibleToKey is the meta key that makes a player visible only to viewers
-// holding the node in its value.
+// VisibleToKey names the permission metadata used to restrict visibility.
 const VisibleToKey = "rift.visible-to"
 
 // Meta returns one meta value in the player's current contexts, and false
@@ -306,16 +295,11 @@ func Meta(uuid, key string) (string, bool) {
 	return "", false
 }
 
-// SetMeta sets the user's meta node key to value in the contexts of
-// contextsJSON ("" for global), expiring at expiresAt Unix seconds (0 for
-// never); remove deletes the node in those contexts instead. It reports
-// whether anything changed.
-func SetMeta(uuid, key, value string, remove bool, contextsJSON string, expiresAt uint64) (bool, error) {
-	v := cm.Some(value)
-	if remove {
-		v = cm.None[string]()
-	}
-	return unwrap(permissions.SetMeta(uuid, key, v, optional(contextsJSON), optionalTime(expiresAt)))
+// SetMeta updates a user's metadata and reports whether it changed. Pass
+// nil to remove the value, "" for global contexts and 0 for no expiry.
+// Other expiresAt values are absolute Unix seconds.
+func SetMeta(uuid, key string, value *string, contextsJSON string, expiresAt uint64) (bool, error) {
+	return unwrap(permissions.SetMeta(uuid, key, lowerOpt(value), optional(contextsJSON), expiry(expiresAt)))
 }
 
 // Bus
@@ -326,28 +310,30 @@ func Publish(subject string, payload []byte, reply string) (uint32, error) {
 	return unwrap(bus.Publish(subject, cm.ToList(payload), optional(reply)))
 }
 
-// Reply publishes payload to msg's reply subject. It does nothing and
-// returns false when msg has no reply subject.
+// Reply publishes to msg's reply subject, returning false if the message
+// has no reply address or the broker reported zero deliveries.
 func Reply(msg BusMessage, payload []byte) (bool, error) {
 	if msg.Reply == nil {
 		return false, nil
 	}
-	_, err := Publish(*msg.Reply, payload, "")
-	return err == nil, err
+	n, err := Publish(*msg.Reply, payload, "")
+	return n > 0, err
 }
 
-// Request sends a request and waits up to timeoutMs for the first reply.
-func Request(subject string, payload []byte, timeoutMs uint32) ([]byte, error) {
-	reply, err := unwrap(bus.Request(subject, cm.ToList(payload), timeoutMs))
+// Request waits for the first reply. Use a timeout of 1 through 60000 ms
+// and a separate responder on the primary. Rift reserves at least 100 ms
+// of the remaining callback or job budget for subsequent guest work.
+func Request(subject string, payload []byte, timeoutMS uint32) ([]byte, error) {
+	reply, err := unwrap(bus.Request(subject, cm.ToList(payload), timeoutMS))
 	if err != nil {
 		return nil, err
 	}
 	return reply.Slice(), nil
 }
 
-// Subscribe delivers messages on subject to the OnMessage handler with the
+// Subscribe in OnInit to deliver messages to OnMessage with the
 // returned handle. A non-empty queueGroup load-balances between subscribers
-// of the same group.
+// of the same group. Each plugin can hold up to 256 subscriptions.
 func Subscribe(subject, queueGroup string) (uint64, error) {
 	return unwrap(bus.Subscribe(subject, optional(queueGroup)))
 }
@@ -355,20 +341,32 @@ func Subscribe(subject, queueGroup string) (uint64, error) {
 // Unsubscribe ends a subscription and reports whether it existed.
 func Unsubscribe(handle uint64) bool { return bus.Unsubscribe(handle) }
 
-// StreamPublish appends to a durable stream and returns the sequence number.
+// StreamPublish appends to the single stream matching subject and returns
+// its retained sequence number. The same remaining callback or job budget
+// limits as Request apply when waiting for an acknowledgement.
 func StreamPublish(subject string, payload []byte) (uint64, error) {
 	return unwrap(bus.StreamPublish(subject, cm.ToList(payload)))
 }
 
-// Managed servers. Results are the control service's JSON replies.
+// ServerCreate creates an instance in a managed group.
+func ServerCreate(group string) (string, error) { return unwrap(servers.Create(group)) }
 
-func ServerCreate(group string) (string, error)        { return unwrap(servers.Create(group)) }
-func ServerRemove(name string) (string, error)         { return unwrap(servers.Remove(name)) }
-func ServerStart(name string) (string, error)          { return unwrap(servers.Start(name)) }
-func ServerStop(name string) (string, error)           { return unwrap(servers.Stop(name)) }
+// ServerRemove removes a managed instance.
+func ServerRemove(name string) (string, error) { return unwrap(servers.Remove(name)) }
+
+// ServerStart starts a managed instance.
+func ServerStart(name string) (string, error) { return unwrap(servers.Start(name)) }
+
+// ServerStop stops a managed instance.
+func ServerStop(name string) (string, error) { return unwrap(servers.Stop(name)) }
+
+// TemplateDownload requests a download for a configured template.
 func TemplateDownload(template string) (string, error) { return unwrap(servers.Download(template)) }
 
-// Control runs any other rift.control.<operation> with a JSON payload.
+// Control sends a management operation with a JSON object of at most
+// 8192 bytes. Pass "{}" for status, nodes, servers, groups or templates.
+// Console and HTTP operators need the servers permission to list nodes.
+// Mutations also require explicit grants for their underlying actions.
 func Control(operation, payloadJSON string) (string, error) {
 	return unwrap(servers.Control(operation, payloadJSON))
 }
@@ -384,28 +382,19 @@ func After(ms uint32) uint64 { return timers.After(ms) }
 // CancelTimer stops a timer and reports whether it existed.
 func CancelTimer(handle uint64) bool { return timers.Cancel(handle) }
 
-// Background work. A plugin runs one call at a time, so a slow lookup in a
-// hook would keep every other hook waiting. Instead the hook defers its
-// answer, queues the lookup for a background worker and returns; the OnJobDone
-// handler answers with Resolve.
-
-// Defer makes the running decision hook (login, initial-server,
-// before-transfer, command, chat or kick) answer later: the handler's return
-// value is ignored, and the answer is the one given to Resolve with the
-// returned ticket. The hook's deadline keeps running. It is an error outside
-// those hooks or when the call was deferred already.
+// Defer reserves a ticket during OnLogin, OnInitialServer, OnBeforeTransfer,
+// OnCommand, OnChat or OnKick. It replaces the callback's return value.
+// Resolve on the primary within one second of admission, usually from OnJobDone.
 func Defer() (ticket uint64, err error) { return unwrap(background.Defer()) }
 
-// Resolve answers a deferred hook. It reports false when nobody waits for the
-// ticket any more: the deadline passed, or it was answered.
+// Resolve submits the decision for a ticket. It returns false when the
+// ticket is no longer waiting, for example after a timeout.
 func Resolve(ticket uint64, decision Decision) (bool, error) {
 	return unwrap(background.Resolve(ticket, decision.lower()))
 }
 
-// Run queues payload for the plugin's background workers (manifest
-// [background] workers; an error without any). One of them calls the OnWork
-// handler with it, and the result comes back to this instance's OnJobDone
-// handler with the returned handle. At most 1024 jobs wait at a time.
+// Run queues payload for OnWork in a separate instance. Enable background
+// in the component configuration and handle results in OnJobDone.
 func Run(payload []byte) (handle uint64, err error) {
 	return unwrap(background.Run(cm.ToList(payload)))
 }
@@ -426,25 +415,13 @@ func Errorf(format string, args ...any) { log.Log(LevelError, fmt.Sprintf(format
 
 // Plugin metadata
 
-// Name returns the plugin name from plugin.toml.
+// Name returns the component name configured in Rift.
 func Name() string { return meta.Name() }
 
-// Version returns the plugin version from plugin.toml.
+// Version returns the running Rift release. API reports the WIT version.
 func Version() string { return meta.Version() }
 
-// DataDir returns the guest path of the plugin's private data directory.
-func DataDir() string { return meta.DataDir() }
-
-// ConfigDir returns the guest path of the configuration directory, if granted.
-func ConfigDir() (string, bool) {
-	opt := meta.ConfigDir()
-	if dir := opt.Some(); dir != nil {
-		return *dir, true
-	}
-	return "", false
-}
-
-// Clock returns monotonic seconds since Rift started.
+// Clock returns monotonic seconds since component startup.
 func Clock() float64 { return meta.Clock() }
 
 // Time returns Unix time in seconds.
@@ -456,9 +433,7 @@ func API() string { return meta.API() }
 // Text conversions
 
 // RenderText returns the JSON text component t becomes, with markup, legacy
-// codes and messages resolved, in language (such as "de" or "de_de"; "" for
-// the default). Plain text becomes a JSON string. It also checks a template
-// from the plugin's configuration during Init.
+// codes and messages resolved in language. Use "" for the default.
 func RenderText(t Text, language string) (string, error) {
 	return unwrap(hosttext.Render(t.lower(), optional(language)))
 }
@@ -475,8 +450,7 @@ func ToLegacy(t Text, language string) (string, error) {
 	return unwrap(hosttext.ToLegacy(t.lower(), optional(language)))
 }
 
-// ToMini returns markup that writes t (plain text comes back escaped), with
-// messages resolved in language ("" for the default).
+// ToMini converts text to Rift markup in language ("" for the default).
 func ToMini(t Text, language string) (string, error) {
 	return unwrap(hosttext.ToMini(t.lower(), optional(language)))
 }

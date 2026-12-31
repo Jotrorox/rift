@@ -36,6 +36,14 @@ final class Store {
         groups.put(RiftPermissions.DEFAULT_GROUP, new Compiler.Group(RiftPermissions.DEFAULT_GROUP, 0, null, List.of()));
     }
 
+    Store copy() {
+        Store other = new Store();
+        other.users.putAll(users);
+        other.groups.putAll(groups);
+        other.tracks.putAll(tracks);
+        return other;
+    }
+
     Map<UUID, Compiler.User> users() {
         return users;
     }

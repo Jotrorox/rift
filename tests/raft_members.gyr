@@ -1,0 +1,339 @@
+use raft
+use raft.disk
+use raft.wire
+use bytes
+use math.crc32c
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn raft_members_cover_all_byte_ids() {
+    assert(raft.MEMBERS_MAX == 255 && raft.MEMBERS_BYTES == 32)
+    let empty = raft.EMPTY_MEMBERS
+    assert(!raft.any(raft.member(0)) && !raft.any(raft.member(256)) && !raft.any(raft.prefix(256)))
+    var all = empty
+    for id in 1..256 {
+        let one = raft.member(id)
+        assert(!raft.has(all, id) && raft.has(one, id) && raft.count(one) == 1)
+        let before = all
+        all = raft.add(all, id)
+        assert(raft.equal(all, raft.prefix(id)) && raft.count(all) == id)
+        assert(raft.equal(raft.remove(all, id), before) && raft.equal(raft.toggle(before, id), all))
+        assert(raft.equal(raft.combine(before, one), all) && raft.equal(raft.intersect(all, one), one))
+        assert(raft.subset(before, all) && !raft.subset(all, before) && raft.equal(raft.difference(all, before), one))
+        let encoded = raft.encode_members(one)
+        assert(raft.equal(raft.decode_members(&encoded).unwrap(), one))
+    }
+    assert(!raft.has(all, 0) && !raft.has(all, 256))
+    var raw = raft.encode_members(all)
+    for i, b in raw { assert(b == if i == 24 { 127 } else { 255 }) }
+    assert(raft.decode_members(&raw[0..31]).is_none())
+    raw[24] |= 128
+    assert(raft.decode_members(&raw).is_none())
+    var bad = all
+    bad.words[3] |= (1 as u64) << 63
+    var node = raft.new()
+    assert(raft.init_group(&mut node, 1, 255, 0, bad) == Err(raft.Error.InvalidConfig))
+    assert(raft.init_group(&mut node, 1, 254, 0, all) == Err(raft.Error.InvalidConfig))
+    assert(raft.init(&mut node, 1, 256, 0) == Err(raft.Error.InvalidConfig))
+}
+
+#[test]
+fn raft_wire_keeps_both_voter_sets_and_rejects_reserved_ids() {
+    let old = raft.add(raft.prefix(64), 192)
+    let next = raft.add(raft.member(128), 255)
+    var request = raft.Request {
+        kind: raft.Kind.Config, sender: 255, target: 192, term: 2, index: 1,
+        log_term: 1, entry_term: 2, commit: 1, voters: next, outgoing: old, data: "",
+    }
+    var frame: [u8; wire.REQUEST_HEADER] = [0; wire.REQUEST_HEADER]
+    assert(wire.encode_request(&request, &mut frame).unwrap() == 116)
+    assert(str.eq(&frame[0..4], "GRF3") && frame[6] == 255 && frame[7] == 192)
+    assert(frame[60] == 128 && frame[76] == 64 && frame[84] == 255 && frame[100] == 128)
+    let decoded = wire.decode_request(&frame).unwrap()
+    assert(raft.equal(decoded.voters, next) && raft.equal(decoded.outgoing, old))
+    let offsets: [usize; 3] = [3, 76, 108]
+    for i in offsets {
+        frame[i] ^= 128
+        assert(wire.decode_request(&frame).is_err())
+        frame[i] ^= 128
+    }
+    request.outgoing.words[3] |= (1 as u64) << 63
+    assert(wire.encode_request(&request, &mut frame) == Err(wire.Error.Malformed))
+    var node = raft.new()
+    raft.init_group(&mut node, 192, 255, 0, old).unwrap()
+    assert(raft.receive(&mut node, &request) == Err(raft.Error.InvalidMessage))
+    assert(!raft.dirty(&node))
+}
+
+// Each of 254 followers has a separate durable checkpoint and restarts
+// before every RPC. Only the leader and one follower need live peer tables.
+struct RaftReplica {
+    bytes: [u8; 640],
+    len: usize,
+}
+
+fn raft_checkpoint(replica: &mut RaftReplica, node: &raft.Node) {
+    var image: [u8; >..<] = []
+    raft.save(node, &mut image).unwrap()
+    assert(image.len() <= replica.bytes.len())
+    for i, b in image { replica.bytes[i] = b }
+    replica.len = image.len()
+}
+
+fn raft_start(leader: &mut raft.Node, replicas: &mut [RaftReplica; >..], voters: raft.Members) {
+    raft.init_group(leader, 255, 255, 255, voters).unwrap()
+    for id in 1..255 {
+        var node = raft.new()
+        raft.init_group(&mut node, id, 255, id as u64, voters).unwrap()
+        replicas.push(RaftReplica { bytes: [0; 640], len: 0 })
+        raft_checkpoint(&mut replicas[id - 1], &node)
+    }
+    raft.campaign(leader).unwrap()
+}
+
+fn raft_restore(replica: &RaftReplica, node: &mut raft.Node, id: usize) {
+    raft.restore(node, id, 255, id as u64, &replica.bytes[0..replica.len]).unwrap()
+}
+
+fn raft_send(leader: &mut raft.Node, replicas: &mut [RaftReplica], id: usize) -> raft.Reply {
+    let request = raft.poll_peer(leader, id).unwrap()
+    assert(request.sender == 255 && request.target == id)
+    var frame: [u8; 1024] = [0; 1024]
+    let end = wire.encode_batch(leader, &request, &mut frame).unwrap()
+    var node = raft.new()
+    raft_restore(&replicas[id - 1], &mut node, id)
+    let ack = wire.receive_batch(&mut node, 255, &frame[0..end]).unwrap()
+    raft_checkpoint(&mut replicas[id - 1], &node)
+    let n = wire.encode_reply(&ack, &mut frame).unwrap()
+    let reply = wire.decode_reply(&frame[0..n]).unwrap()
+    assert(reply.sender == id && reply.target == 255)
+    raft.respond(leader, reply).unwrap()
+    reply
+}
+
+fn raft_send_to(leader: &mut raft.Node, replicas: &mut [RaftReplica], first: usize, last: usize) {
+    for id in first..last + 1 { assert(raft_send(leader, replicas, id).success) }
+}
+
+#[test]
+fn raft_all_255_active_with_a_high_id_leader() {
+    var leader = raft.new()
+    var replicas: [RaftReplica; >..] = []
+    raft_start(&mut leader, &mut replicas, raft.prefix(255))
+    let invalid: [usize; 3] = [0, 255, 256]
+    for id in invalid {
+        raft.retry_peer(&mut leader, id)
+        assert(raft.poll_peer(&mut leader, id).is_none())
+    }
+    raft_send_to(&mut leader, &mut replicas, 1, 126)
+    assert(raft.poll_peer(&mut leader, 64).is_none())
+    raft.retry_peer(&mut leader, 64)
+    assert(raft_send(&mut leader, &mut replicas, 64).success)
+    assert(raft.role(&leader) == raft.Role.Candidate)
+    assert(raft_send(&mut leader, &mut replicas, 127).success)
+    assert(raft.role(&leader) == raft.Role.Leader)
+    raft_send_to(&mut leader, &mut replicas, 1, 126)
+    assert(raft.committed(&leader) == 0)
+    raft_send_to(&mut leader, &mut replicas, 127, 254)
+    assert(raft.committed(&leader) == 1)
+    assert(raft.propose(&mut leader, "all members").unwrap() == 2)
+    raft_send_to(&mut leader, &mut replicas, 128, 253)
+    assert(raft.committed(&leader) == 1)
+    assert(raft_send(&mut leader, &mut replicas, 254).success)
+    assert(raft.committed(&leader) == 2)
+    raft_send_to(&mut leader, &mut replicas, 1, 254)
+    assert(raft.poll(&mut leader).is_none())
+    for id in 1..255 {
+        var node = raft.new()
+        raft_restore(&replicas[id - 1], &mut node, id)
+        assert(raft.committed(&node) == 2 && raft.matched(&leader, id) == 2)
+        assert(str.eq(raft.entry(&node, 2).unwrap().data, "all members"))
+        assert(raft.equal(raft.config(&node).voters, raft.prefix(255)))
+    }
+}
+
+// The outgoing 127 voters need 64 votes (including server 255). The
+// disjoint incoming 128 voters need 65 votes, including high-word IDs.
+#[test]
+fn raft_joint_election_commit_restart_and_leader_removal() {
+    let old = raft.add(raft.prefix(126), 255)
+    let next = raft.difference(raft.prefix(255), old)
+    assert(raft.count(old) == 127 && raft.count(next) == 128)
+    var first = raft.new()
+    var replicas: [RaftReplica; >..] = []
+    raft_start(&mut first, &mut replicas, old)
+    raft_send_to(&mut first, &mut replicas, 1, 63)
+    assert(raft.role(&first) == raft.Role.Leader)
+    raft_send_to(&mut first, &mut replicas, 1, 63)
+    assert(raft.reconfigure(&mut first, next) == Err(raft.Error.Lagging))
+    raft_send_to(&mut first, &mut replicas, 64, 254)
+    assert(raft.reconfigure(&mut first, next).unwrap() == 2)
+    raft_send_to(&mut first, &mut replicas, 1, 62)
+    raft_send_to(&mut first, &mut replicas, 127, 191)
+    assert(raft.changing(&first) && raft.committed(&first) == 1)
+
+    // The restarted candidate gets the old majority, but only half the
+    // new voters. The next distinct vote elects it for the second term.
+    var image: [u8; >..<] = []
+    raft.save(&first, &mut image).unwrap()
+    var leader = raft.new()
+    raft.restore(&mut leader, 255, 255, 42, &image).unwrap()
+    assert(raft.equal(raft.config(&leader).voters, next) && raft.equal(raft.config(&leader).outgoing, old))
+    raft.campaign(&mut leader).unwrap()
+    raft_send_to(&mut leader, &mut replicas, 1, 63)
+    raft_send_to(&mut leader, &mut replicas, 127, 190)
+    assert(raft.role(&leader) == raft.Role.Candidate)
+    assert(raft_send(&mut leader, &mut replicas, 191).success)
+    assert(raft.role(&leader) == raft.Role.Leader && raft.term(&leader) == 2)
+    assert(raft.propose(&mut leader, "during joint") == Err(raft.Error.Busy))
+
+    // Server 63 never saw the joint entry. The leader must retry with
+    // that entry before it can commit the new term's no-op.
+    raft_send_to(&mut leader, &mut replicas, 1, 62)
+    raft_send_to(&mut leader, &mut replicas, 127, 191)
+    assert(!raft_send(&mut leader, &mut replicas, 63).success)
+    assert(raft.committed(&leader) == 1 && raft.last_index(&leader) == 3)
+    assert(raft_send(&mut leader, &mut replicas, 63).success)
+    assert(raft.committed(&leader) == 3 && raft.last_index(&leader) == 4)
+    raft.compact(&mut leader, 3, "joint image").unwrap()
+    let snap = raft.snapshot(&leader).unwrap()
+    assert(raft.equal(snap.config.voters, next) && raft.equal(snap.config.outgoing, old))
+    let final = raft.entry(&leader, 4).unwrap()
+    assert(raft.equal(final.config.voters, next) && !raft.any(final.config.outgoing))
+
+    // Checkpoint and application-owned journal must replay the same
+    // joint snapshot followed by the same, still uncommitted final entry.
+    raft.save(&leader, &mut image).unwrap()
+    var restored = raft.new()
+    raft.restore(&mut restored, 255, 255, 42, &image).unwrap()
+    let hard = raft.hard_state(&leader)
+    let rows = [final]
+    var journal = raft.new()
+    var invalid = hard
+    invalid.config.outgoing.words[3] |= (1 as u64) << 63
+    assert(raft.restore_entries(&mut journal, 255, 255, 42, invalid, snap.data, &rows) == Err(raft.Error.Corrupt))
+    var wrong = final
+    wrong.config.voters = old
+    let broken = [wrong]
+    assert(raft.restore_entries(&mut journal, 255, 255, 42, hard, snap.data, &broken) == Err(raft.Error.Corrupt))
+    assert(raft.id(&journal) == 0)
+    raft.restore_entries(&mut journal, 255, 255, 42, hard, snap.data, &rows).unwrap()
+    assert(raft.equal(raft.config(&journal).voters, next) && raft.equal(raft.config(&restored).voters, next))
+    assert(raft.equal(raft.snapshot(&journal).unwrap().config.outgoing, old))
+    assert(raft.equal(raft.snapshot(&restored).unwrap().config.outgoing, old))
+    assert(raft.changing(&restored) && raft.changing(&journal))
+
+    // Server 254 is behind the retained prefix. A snapshot alone does
+    // not acknowledge the final config or let the old leader step down.
+    let reply = raft_send(&mut leader, &mut replicas, 254)
+    assert(reply.kind == raft.Kind.Snapshot && reply.success && reply.index == 3)
+    assert(raft_send(&mut leader, &mut replicas, 254).success)
+    raft_send_to(&mut leader, &mut replicas, 127, 189)
+    assert(raft.committed(&leader) == 3 && raft.role(&leader) == raft.Role.Leader)
+    assert(raft_send(&mut leader, &mut replicas, 190).success)
+    assert(raft.committed(&leader) == 4 && raft.role(&leader) == raft.Role.Follower)
+    assert(!raft.changing(&leader) && !raft.is_voter(&leader, 255))
+    assert(raft.campaign(&mut leader) == Err(raft.Error.Learner))
+    raft.retry_peer(&mut leader, 254)
+    assert(raft.poll(&mut leader).is_none())
+}
+
+#[test]
+fn raft_corrupt_wide_checkpoint_fails_before_publication() {
+    var leader = raft.new()
+    raft.init_group(&mut leader, 255, 255, 0, raft.member(255)).unwrap()
+    raft.campaign(&mut leader).unwrap()
+    assert(raft.propose(&mut leader, "saved").unwrap() == 2)
+    var image: [u8; >..<] = []
+    raft.save(&leader, &mut image).unwrap()
+    assert(str.eq(&image[0..4], "GRS3") && image[4] == 255 && image[5] == 255 && image[6] == 255)
+    assert(image.len() == 120 + 2 * 81 + 5 + 4)
+    var recovered = raft.new()
+    for cut in 0..image.len() {
+        assert(raft.restore(&mut recovered, 255, 255, 99, &image[0..cut]) == Err(raft.Error.Corrupt))
+        image[cut] ^= 128
+        assert(raft.restore(&mut recovered, 255, 255, 99, &image) == Err(raft.Error.Corrupt))
+        image[cut] ^= 128
+    }
+    // Even a recomputed checksum must not hide an invalid format or
+    // member 256 in either mask in the base or record table.
+    let corrupt: [usize; 5] = [3, 80, 112, 161, 193]
+    let end = image.len() - 4
+    for pos in corrupt {
+        image[pos] ^= 128
+        let crc = crc32c.of(&image[0..end])
+        bytes.set_u32le(&mut image, end, crc)
+        assert(raft.restore(&mut recovered, 255, 255, 99, &image) == Err(raft.Error.Corrupt))
+        assert(raft.id(&recovered) == 0)
+        image[pos] ^= 128
+    }
+    raft.save(&leader, &mut image).unwrap()
+    assert(raft.restore(&mut recovered, 254, 255, 99, &image) == Err(raft.Error.InvalidConfig))
+    raft.restore(&mut recovered, 255, 255, 99, &image).unwrap()
+    assert(raft.is_voter(&recovered, 255) && !raft.is_voter(&recovered, 191))
+    assert(raft.committed(&recovered) == 2 && str.eq(raft.entry(&recovered, 2).unwrap().data, "saved"))
+}
+
+#[test]
+fn raft_disk_reopens_member_255_with_a_high_word_quorum() {
+    if !disk.SUPPORTED { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rift-raft-members-", &mut root).unwrap()
+    var store = disk.open(&root, 59, 255, 255).unwrap()
+    var leader = raft.new()
+    disk.start_group(&mut store, &mut leader, 1, raft.member(255)).unwrap()
+    raft.campaign(&mut leader).unwrap()
+    assert(raft.propose(&mut leader, "preserved").unwrap() == 2)
+    disk.flush(&mut store, &mut leader).unwrap()
+    disk.close(store).unwrap()
+    var reopened = disk.open(&root, 59, 255, 255).unwrap()
+    var after = raft.new()
+    disk.start(&mut reopened, &mut after, 2, false).unwrap()
+    assert(raft.id(&after) == 255 && raft.members(&after) == 255)
+    assert(raft.equal(raft.config(&after).voters, raft.member(255)))
+    assert(raft.committed(&after) == 2 && str.eq(raft.entry(&after, 2).unwrap().data, "preserved"))
+    disk.close(reopened).unwrap()
+    dir.remove_all(&root).unwrap()
+}
+
+// Model cumulative acks arriving in a different order each round. The
+// order statistic must agree with counting every member at each index,
+// including when previously committed peers are far behind the leader.
+#[test]
+fn raft_quorum_with_out_of_order_batch_replies() {
+    var leader = raft.new()
+    raft.init(&mut leader, 255, 255, 0).unwrap()
+    raft.campaign(&mut leader).unwrap()
+    var reply = raft.Reply { kind: raft.Kind.Vote, sender: 1, target: 255, term: 1, success: true, index: 0 }
+    for id in 1..128 {
+        reply.sender = id
+        raft.respond(&mut leader, reply).unwrap()
+    }
+    for _ in 0..32 { _ = raft.propose(&mut leader, "pipelined").unwrap() }
+    let last = raft.last_index(&leader)
+    assert(last == 33)
+    var matched: [u64; 254] = [0; 254]
+    var expected: u64 = 0
+    reply.kind = raft.Kind.Command
+    for round in 0..5 {
+        for j in 0..254 {
+            let i = (j * 101 + round * 19) % 254
+            reply.sender = i + 1
+            reply.index = if round == 4 { last } else { 2 + ((i * 43 + round * 13) % 32) as u64 }
+            matched[i] = matched[i].max(reply.index)
+            raft.respond(&mut leader, reply).unwrap()
+            while expected < last {
+                var votes: usize = 1
+                for index in matched {
+                    if index > expected { votes += 1 }
+                }
+                if votes < 128 { break }
+                expected += 1
+            }
+            assert(raft.committed(&leader) == expected)
+        }
+    }
+    assert(expected == last)
+}

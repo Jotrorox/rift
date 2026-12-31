@@ -35,16 +35,25 @@ import org.bukkit.plugin.Plugin;
 final class RiftPermissible extends PermissibleBase {
     private final Player player;
     private final RiftPermissions permissions;
+    private final PermissibleBase previous;
     private final List<PermissionAttachment> attachments = new CopyOnWriteArrayList<>();
     private volatile Map<String, AttachedValue> attached = Map.of();
 
     private record AttachedValue(boolean value, PermissionAttachment attachment) {}
 
     RiftPermissible(Player player, RiftPermissions permissions) {
+        this(player, permissions, null);
+    }
+
+    RiftPermissible(Player player, RiftPermissions permissions, PermissibleBase previous) {
         super(player);
         this.player = player;
         this.permissions = permissions;
+        this.previous = previous;
     }
+
+    boolean belongsTo(RiftPermissions client) { return permissions == client; }
+    PermissibleBase previous() { return previous; }
 
     private static String normalize(String name) {
         return name.toLowerCase(Locale.ROOT);
@@ -150,21 +159,25 @@ final class RiftPermissible extends PermissibleBase {
         }
         Map<String, AttachedValue> values = new HashMap<>();
         for (PermissionAttachment attachment : attachments) {
-            children(attachment.getPermissions(), false, attachment, values);
+            children(attachment.getPermissions(), false, attachment, values, new HashSet<>());
         }
         attached = Map.copyOf(values);
     }
 
     private static void children(Map<String, Boolean> permissions, boolean invert, PermissionAttachment attachment,
-            Map<String, AttachedValue> values) {
+            Map<String, AttachedValue> values, Set<String> ancestors) {
         for (Map.Entry<String, Boolean> entry : permissions.entrySet()) {
             String name = normalize(entry.getKey());
+            if (!ancestors.add(name)) {
+                continue;
+            }
             boolean value = entry.getValue() ^ invert;
             values.put(name, new AttachedValue(value, attachment));
             Permission permission = Bukkit.getPluginManager().getPermission(name);
             if (permission != null) {
-                children(permission.getChildren(), !value, attachment, values);
+                children(permission.getChildren(), !value, attachment, values, ancestors);
             }
+            ancestors.remove(name);
         }
     }
 

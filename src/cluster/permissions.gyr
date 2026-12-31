@@ -1,0 +1,329 @@
+// One bounded transfer per member. The authenticated origin evaluates the
+// request with its operator, player or backend credentials. The leader
+// serializes complete images by revision and checks each before appending.
+use bus
+use bytes
+use config
+use crypto.sha256
+use hal.timer
+use os.clock
+use os.sys
+use permissions
+use raft
+
+const PERMISSION_LIMIT: usize = permissions.IMAGE_LIMIT
+const ACCESS_CHUNK: usize = 512 * 1024
+const ACCESS_WINDOW: u64 = 12000000
+// A ticket contains a random nonce, term, base revision, length and offset.
+struct PermissionTransfer {
+    ticket: [u8; 40], owner: usize, leader: usize, base: u64, term: u64,
+    deadline: u64, total: usize, sent: usize, index: u64,
+}
+const NO_TRANSFER: PermissionTransfer = PermissionTransfer {
+    ticket: [0; 40], owner: 0, leader: 0, base: 0, term: 0,
+    deadline: 0, total: 0, sent: 0, index: 0,
+}
+static var TRANSFER: PermissionTransfer = NO_TRANSFER
+static var PERMISSION_PROPOSAL: [u8; ..PERMISSION_LIMIT] = []
+static var PERMISSION_DIGEST: [u8; 32] = [0; 32]
+static var PARTIAL_ACCESS: [u8; ..PERMISSION_LIMIT] = []
+static var PARTIAL_TOTAL: usize = 0
+// A fast leader can compact several revisions before a follower catches
+// up. Keep the recent committed digests so its waiter can distinguish an
+// applied request from a losing edit even after a snapshot jump.
+struct PermissionReceipt { revision: u64, digest: [u8; 32] }
+static var ACCESS_RECEIPTS: [PermissionReceipt; ..128] = []
+
+pub enum PermissionResult { Applied, Retry, Unavailable, Invalid, Waiting }
+static var WRITE_RESULT: PermissionResult = PermissionResult.Applied
+static var CONFIRMING: bool = false
+static var WAITING_ACCESS: bool = false
+static var WAIT_UNTIL: u64 = 0
+
+pub fn permissions_enabled() -> bool { LIVE.permissions }
+pub fn permission_deployments() -> bool { NEXT.configuration && NEXT.permissions }
+pub fn access_ready() -> bool { !LIVE.permissions || recent_quorum() }
+pub fn confirming_permissions() -> bool { CONFIRMING }
+pub fn permission_response_revision() -> u64 {
+    if CONFIRMING && TRANSFER.owner == LIVE.id { TRANSFER.base + 1 } else { permissions.revision() }
+}
+
+pub fn permission_available() -> bool {
+    LIVE.permissions && LEADER != 0 && recent_quorum() && TRANSFER.owner == 0 &&
+        !WAITING_ACCESS && !changing_membership() && !deploying_policy()
+}
+
+pub async fn permission_turn() -> bool {
+    if !LIVE.permissions { return true }
+    let start = clock.monotonic_us()
+    var last_ready = start
+    while !permission_available() {
+        // A leader heartbeat can announce a new commit before this
+        // follower has applied it. Wait for catch-up without evaluating
+        // credentials on a stale bank or accepting writes in a partition.
+        let now = clock.monotonic_us()
+        if recent_quorum() { last_ready = now }
+        if now - last_ready >= LEASE_US || now - start >= ACCESS_WINDOW { return false }
+        await timer.after(4.ms())
+    }
+    true
+}
+
+// Begin and finish surround one synchronous mutation. No credentials or
+// permission references are held by the writer while waiting for a turn.
+pub async fn permission_begin() -> bool {
+    if !LIVE.permissions { return true }
+    if !await permission_turn() { return false }
+    CONFIRMING = true
+    WRITE_RESULT = PermissionResult.Applied
+    true
+}
+
+pub fn cancel_permission() { CONFIRMING = false }
+
+pub async fn permission_finish() -> PermissionResult {
+    if !CONFIRMING { return PermissionResult.Applied }
+    CONFIRMING = false
+    if WRITE_RESULT != PermissionResult.Waiting { return WRITE_RESULT }
+    WAITING_ACCESS = true
+    WAIT_UNTIL = clock.monotonic_us() + ACCESS_WINDOW
+    while WRITE_RESULT == PermissionResult.Waiting && clock.monotonic_us() < WAIT_UNTIL {
+        await timer.after(3.ms())
+    }
+    WAITING_ACCESS = false
+    if WRITE_RESULT == PermissionResult.Waiting { return PermissionResult.Unavailable }
+    WRITE_RESULT
+}
+
+fn end_transfer(result: PermissionResult) {
+    if TRANSFER.owner == LIVE.id { WRITE_RESULT = result }
+    TRANSFER = NO_TRANSFER
+    PERMISSION_PROPOSAL.clear()
+}
+
+fn forward_permission() -> bool {
+    let t = &mut TRANSFER
+    let peer = route_index(t.leader)
+    bytes.set_u32be(&mut t.ticket, 36, t.sent as u32)
+    let end = (t.sent + ACCESS_CHUNK).min(t.total)
+    if !bus.send_action(peer, "permission.write", &t.ticket, &PERMISSION_PROPOSAL[t.sent..end]) { return false }
+    t.sent = end
+    notify_route(peer)
+    true
+}
+
+pub fn propose_permissions(base_revision: u64, image: &[u8]) -> bool {
+    // Both permission mutations and Lua reconciliation check quorum
+    // before encoding. A large synchronous encode can outlast a lease.
+    // Keep that work staged until submit_access sees a renewed quorum,
+    // with no intervening change of term, leader or base revision.
+    if TRANSFER.owner != 0 || WAITING_ACCESS || changing_membership() ||
+        !LIVE.permissions || LEADER == 0 || image.len() == 0 || image.len() > PERMISSION_LIMIT ||
+        base_revision != permissions.revision() { return false }
+    let t = &mut TRANSFER
+    sys.random(&mut t.ticket)
+    bytes.set_u64be(&mut t.ticket, 16, TERM)
+    bytes.set_u64be(&mut t.ticket, 24, base_revision)
+    bytes.set_u32be(&mut t.ticket, 32, image.len() as u32)
+    t.owner = LIVE.id
+    t.leader = LEADER
+    t.base = base_revision
+    t.term = TERM
+    t.deadline = clock.monotonic_us() + ACCESS_WINDOW
+    t.total = image.len()
+    PERMISSION_PROPOSAL.extend(image)
+    PERMISSION_DIGEST = sha256.digest_of(image)
+    WRITE_RESULT = PermissionResult.Waiting
+    if LEADER != LIVE.id && !forward_permission() {
+        end_transfer(PermissionResult.Unavailable)
+        return false
+    }
+    true
+}
+
+fn permission_action(peer: usize, verb: &[u8], key: &[u8], data: &[u8]) -> bool {
+    if !LIVE.permissions || key.len() != 40 || !allocated(LIVE.members[peer].id) { return false }
+    let sender = LIVE.members[peer].id
+    let term = bytes.get_u64be(key, 16)
+    let base = bytes.get_u64be(key, 24)
+    let total = bytes.get_u32be(key, 32) as usize
+    let offset = bytes.get_u32be(key, 36) as usize
+    let t = &mut TRANSFER
+    if !equal_bytes(verb, "permission.write") {
+        if data.len() > 0 || sender != LEADER || t.owner != LIVE.id || t.leader != sender ||
+            term != TERM || !equal_bytes(&key[0..36], &t.ticket[0..36]) { return false }
+        if equal_bytes(verb, "permission.retry") { end_transfer(PermissionResult.Retry); return true }
+        if equal_bytes(verb, "permission.invalid") { end_transfer(PermissionResult.Invalid); return true }
+        return false
+    }
+    if !active_leader() || term != TERM || witness(sender) || total == 0 || total > PERMISSION_LIMIT ||
+        offset >= total || data.len() != (total - offset).min(ACCESS_CHUNK) { return false }
+    if offset == 0 {
+        if t.owner != 0 && equal_bytes(&key[0..36], &t.ticket[0..36]) { return false }
+        if !permission_available() || base != permissions.revision() {
+            return bus.send_action(peer, "permission.retry", key, "")
+        }
+        for i in 0..40 { t.ticket[i] = key[i] }
+        t.owner = sender
+        t.leader = LEADER
+        t.term = TERM
+        t.base = base
+        t.total = total
+        t.deadline = clock.monotonic_us() + ACCESS_WINDOW
+    }
+    if sender != t.owner || offset != PERMISSION_PROPOSAL.len() ||
+        !equal_bytes(&key[0..36], &t.ticket[0..36]) { return false }
+    PERMISSION_PROPOSAL.extend(data)
+    if PERMISSION_PROPOSAL.len() == total && !permissions.valid_proposal(&PERMISSION_PROPOSAL) {
+        end_transfer(PermissionResult.Invalid)
+        return bus.send_action(peer, "permission.invalid", key, "")
+    }
+    true
+}
+
+fn next_access() {
+    if !LIVE.permissions { return }
+    let now = clock.monotonic_us()
+    // A disconnected HTTP caller can cancel its waiting task.
+    if WAITING_ACCESS && now > WAIT_UNTIL + 1000000 { WAITING_ACCESS = false }
+    let t = &TRANSFER
+    if t.owner != 0 {
+        if t.term != TERM || t.leader != LEADER {
+            end_transfer(PermissionResult.Unavailable)
+        } else if t.index != 0 && APPLIED >= t.index {
+            end_transfer(PermissionResult.Applied)
+        } else if now >= t.deadline && (t.sent == 0 || t.leader != LIVE.id) {
+            end_transfer(PermissionResult.Unavailable)
+        } else if t.leader != LIVE.id && t.sent < t.total {
+            // Reserve at most a chunk per consensus pass from the shared bus.
+            let _ = forward_permission()
+        }
+    }
+    permissions.reconcile()
+}
+
+fn submit_access(node: &mut raft.Node) {
+    let t = &mut TRANSFER
+    if t.owner == 0 || t.leader != LIVE.id || t.index != 0 || PERMISSION_PROPOSAL.len() != t.total ||
+        t.term != raft.term(node) || LIVE.id != raft.leader(node) || !recent_quorum() { return }
+    if t.base != permissions.revision() { end_transfer(PermissionResult.Retry); return }
+    if t.sent == 0 && t.owner == LIVE.id && !permissions.admits_local(&PERMISSION_PROPOSAL) {
+        end_transfer(PermissionResult.Invalid)
+        return
+    }
+    // A large incompressible image may require multiple log entries.
+    // Only the final chunk can publish the new bank to readers.
+    let end = (t.sent + BLOCK).min(t.total)
+    var entry: [u8; >..] = []
+    entry.push(ACCESS)
+    put_number(&mut entry, t.base)
+    put_number(&mut entry, t.total as u64)
+    put_number(&mut entry, t.sent as u64)
+    entry.extend(&PERMISSION_PROPOSAL[t.sent..end])
+    let index = match submit_log(node, &entry) { Ok(i) => i, Err(_) => return }
+    t.sent = end
+    if end == t.total { t.index = index }
+}
+
+fn restore_permissions(image: &[u8], appended: bool = false) -> bool {
+    let before = permissions.revision()
+    if !LIVE.permissions || image.len() == 0 || image.len() > PERMISSION_LIMIT ||
+        !permissions.install_replica(image) { return false }
+    IMAGE.permissions.clear()
+    IMAGE.permissions.extend(image)
+    if appended {
+        if ACCESS_RECEIPTS.len() == 128 {
+            for i in 1..128 { ACCESS_RECEIPTS[i - 1] = ACCESS_RECEIPTS[i] }
+            let _ = ACCESS_RECEIPTS.pop()
+        }
+        ACCESS_RECEIPTS.push(PermissionReceipt { revision: permissions.revision(), digest: sha256.digest_of(image) })
+    } else if ACCESS_RECEIPTS.len() > 0 {
+        let last = &ACCESS_RECEIPTS[ACCESS_RECEIPTS.len() - 1]
+        if last.revision != permissions.revision() || !equal_bytes(&last.digest, &sha256.digest_of(image)) { return false }
+    }
+    if TRANSFER.owner == LIVE.id && before < permissions.revision() && TRANSFER.base < permissions.revision() {
+        for i in (0..ACCESS_RECEIPTS.len()).rev() {
+            if ACCESS_RECEIPTS[i].revision != TRANSFER.base + 1 { continue }
+            let matched = equal_bytes(&PERMISSION_DIGEST, &ACCESS_RECEIPTS[i].digest)
+            end_transfer(if matched { PermissionResult.Applied } else { PermissionResult.Retry })
+            return true
+        }
+        // The relevant receipt has aged out. Retrying a promotion or
+        // relative expiry without proof could apply it twice.
+        end_transfer(PermissionResult.Unavailable)
+    }
+    true
+}
+
+fn apply_permission(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let base = r.read_u64be()?
+    let total = r.read_u64be()? as usize
+    let offset = r.read_u64be()? as usize
+    let data = r.rest()
+    if base != permissions.revision() || total == 0 || total > PERMISSION_LIMIT ||
+        offset >= total || data.len() != (total - offset).min(BLOCK) { return Err(bytes.Error.Tag) }
+    if offset == 0 {
+        // A new leader can replace a prefix left by an interrupted term.
+        PARTIAL_ACCESS.clear()
+        PARTIAL_TOTAL = total
+    }
+    if total != PARTIAL_TOTAL || PARTIAL_ACCESS.len() != offset { return Err(bytes.Error.Tag) }
+    PARTIAL_ACCESS.extend(data)
+    if PARTIAL_ACCESS.len() == total {
+        if !restore_permissions(&PARTIAL_ACCESS, true) || permissions.revision() != base + 1 { return Err(bytes.Error.Tag) }
+        PARTIAL_ACCESS.clear()
+        PARTIAL_TOTAL = 0
+        if total > 65536 { COMPACT_NOW = true }
+    }
+    Ok(())
+}
+
+// Even an unedited cluster needs a self-contained policy for restores.
+fn initial_permission_image() {
+    if !LIVE.permissions || IMAGE.permissions.len() > 0 { return }
+    var image: [u8; >..] = []
+    if !permissions.initial_image(&mut image) { fatal("cannot checkpoint configured permissions") }
+    IMAGE.permissions.extend(&image)
+}
+
+fn write_permission_prefix(out: &mut [u8; >..]) {
+    put_number(out, PARTIAL_TOTAL as u64)
+    put_number(out, PARTIAL_ACCESS.len() as u64)
+    out.extend(&PARTIAL_ACCESS)
+    out.push(ACCESS_RECEIPTS.len() as u8)
+    for i in 0..ACCESS_RECEIPTS.len() {
+        put_number(out, ACCESS_RECEIPTS[i].revision)
+        out.extend(&ACCESS_RECEIPTS[i].digest)
+    }
+}
+
+fn read_permission_prefix(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let total = r.read_u64be()? as usize
+    let size = r.read_u64be()? as usize
+    if total > PERMISSION_LIMIT || (total != 0 && (!LIVE.permissions || size == 0 || size >= total)) ||
+        size > total || size % BLOCK != 0 { return Err(bytes.Error.Tag) }
+    PARTIAL_TOTAL = total
+    PARTIAL_ACCESS.clear()
+    PARTIAL_ACCESS.extend(r.read_bytes(size)?)
+    let count = r.read_u8()? as usize
+    if count > 128 { return Err(bytes.Error.Tag) }
+    ACCESS_RECEIPTS.clear()
+    for i in 0..count {
+        let revision = r.read_u64be()?
+        if revision < 2 || (i != 0 && revision - 1 != ACCESS_RECEIPTS[i - 1].revision) { return Err(bytes.Error.Tag) }
+        let digest = r.read_bytes(32)?
+        var row = PermissionReceipt { revision: revision, digest: [0; 32] }
+        for j in 0..32 { row.digest[j] = digest[j] }
+        ACCESS_RECEIPTS.push(row)
+    }
+    Ok(())
+}
+
+pub fn permission_seed() -> bool {
+    if !LIVE.permissions { return config.SEED_PERMISSIONS.len() == 0 }
+    var image: [u8; >..] = []
+    if !permissions.seed_replica(&config.SEED_PERMISSIONS, &mut image) { return false }
+    IMAGE.permissions.clear()
+    IMAGE.permissions.extend(&image)
+    true
+}

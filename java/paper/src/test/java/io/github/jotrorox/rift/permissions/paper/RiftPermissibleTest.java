@@ -4,9 +4,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.jotrorox.rift.permissions.Node;
-import io.github.jotrorox.rift.permissions.test.InMemoryRiftPermissions;
-import io.github.jotrorox.rift.permissions.test.MockBukkitPermissions;
+import io.github.jotrorox.rift.permissions.CompiledSubject;
+import io.github.jotrorox.rift.permissions.CompiledSubject.Entry;
+import io.github.jotrorox.rift.permissions.CompiledSubject.EntryKind;
+import io.github.jotrorox.rift.permissions.ContextSet;
+import io.github.jotrorox.rift.permissions.Contexts;
+import io.github.jotrorox.rift.permissions.Resolver;
+import io.github.jotrorox.rift.permissions.RiftPermissions;
+import java.lang.reflect.Proxy;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.bukkit.Bukkit;
@@ -34,11 +42,28 @@ class RiftPermissibleTest {
         server = MockBukkit.mock();
         plugin = MockBukkit.createMockPlugin();
         player = server.addPlayer();
-        InMemoryRiftPermissions perms = MockBukkitPermissions.builder("survival")
-                .group("default", group -> group.permission("essentials.*", true)
-                        .permission("essentials.nuke", false)
-                        .node(Node.permission("worldedit.wand", true).context("gamemode", "creative")))
-                .build();
+        var empty = ContextSet.empty();
+        var creative = ContextSet.of("gamemode", "creative");
+        var subject = new CompiledSubject(1, player.getUniqueId(), "default", List.of(
+                new Entry(EntryKind.GROUP, "default", true, empty, 1, OptionalLong.empty()),
+                new Entry(EntryKind.PERMISSION, "essentials.*", true, empty, 1, OptionalLong.empty()),
+                new Entry(EntryKind.PERMISSION, "essentials.nuke", false, empty, 1, OptionalLong.empty()),
+                new Entry(EntryKind.PERMISSION, "worldedit.wand", true, creative, 1, OptionalLong.empty())
+        ), List.of(), List.of(), List.of());
+        // The real resolver runs in current Bukkit contexts, without a network dependency.
+        ClassLoader loader = getClass().getClassLoader();
+        Contexts contexts = (Contexts) Proxy.newProxyInstance(loader, new Class<?>[]{Contexts.class},
+                (self, method, args) -> switch (method.getName()) {
+                    case "of" -> ContextSet.of("gamemode", player.getGameMode().name());
+                    default -> throw new AssertionError(method);
+                });
+        RiftPermissions perms = (RiftPermissions) Proxy.newProxyInstance(loader, new Class<?>[]{RiftPermissions.class},
+                (self, method, args) -> switch (method.getName()) {
+                    case "contexts" -> contexts;
+                    case "compiled" -> Optional.of(subject);
+                    case "check" -> Resolver.check(subject, (String) args[1], (ContextSet) args[2], 100);
+                    default -> throw new AssertionError(method);
+                });
         permissible = new RiftPermissible(player, perms);
     }
 
@@ -83,6 +108,13 @@ class RiftPermissibleTest {
         attachment.remove();
         assertFalse(permissible.hasPermission("essentials.nuke"));
         assertFalse(permissible.hasPermission("kit.a"));
+    }
+
+    @Test
+    void cyclicChildrenCannotRecurseForever() {
+        Bukkit.getPluginManager().addPermission(new Permission("cyclic", PermissionDefault.FALSE, Map.of("cyclic", false)));
+        permissible.addAttachment(plugin, "cyclic", true);
+        assertTrue(permissible.hasPermission("cyclic"));
     }
 
     @Test

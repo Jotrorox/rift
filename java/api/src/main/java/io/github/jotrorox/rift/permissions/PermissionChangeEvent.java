@@ -16,6 +16,7 @@ import java.util.UUID;
  * @param opsTruncated whether {@code ops} was cut short; the audit log has the full list
  * @param changed players whose compiled subjects changed
  * @param groups groups whose own data changed
+ * @param subjectsTruncated the complete set of affected subjects exceeded the event limit
  */
 public record PermissionChangeEvent(
         long revision,
@@ -25,7 +26,13 @@ public record PermissionChangeEvent(
         List<Op> ops,
         boolean opsTruncated,
         List<UUID> changed,
-        List<String> groups) {
+        List<String> groups,
+        boolean subjectsTruncated) {
+    public PermissionChangeEvent(long revision, long at, Actor actor, String reason, List<Op> ops,
+                                 boolean opsTruncated, List<UUID> changed, List<String> groups) {
+        this(revision, at, actor, reason, ops, opsTruncated, changed, groups, false);
+    }
+
     public PermissionChangeEvent {
         Objects.requireNonNull(actor, "actor");
         ops = List.copyOf(ops);

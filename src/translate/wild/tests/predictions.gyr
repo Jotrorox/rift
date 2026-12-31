@@ -1,0 +1,122 @@
+use translate
+use wire
+
+fn wild_route_one(path: &mut translate.Route, down: bool, packet: &[u8], expected: &[u8]) {
+    var out: [u8; >..<] = []
+    translate.single(path, packet, down, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out, expected))
+}
+
+#[test]
+fn wild_dead_health_waits_for_backend_respawn() {
+    let before = translate.retained_bytes()
+    var path = translate.route(761)
+    assert(translate.append_stage(&mut path, 760))
+    wild_route_one(&mut path, true, &[85, 0, 0, 0, 0, 7, 0, 0, 0, 0], &[83, 0, 0, 0, 0, 7, 0, 0, 0, 0])
+    assert(translate.retained_bytes() == before)
+    let respawn: [u8; 19] = [62, 1, 97, 1, 98, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0]
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut path, &respawn, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 19)
+    assert(wire.equal(&out[19..out.len()], &[83, 65, 160, 0, 0, 7, 0, 0, 0, 0]))
+    path.close()
+}
+
+#[test]
+fn wild_dig_answers_release_the_correct_sequences() {
+    let before = translate.retained_bytes()
+    var newer = translate.route(759)
+    assert(translate.append_stage(&mut newer, 758))
+    wild_route_one(&mut newer, false, &[28, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 3], &[26, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1])
+    wild_route_one(&mut newer, false, &[28, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4], &[26, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1])
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut newer, &[8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 0], true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 10)
+    assert(wire.equal(&out, &[9, 0, 0, 0, 0, 0, 0, 0, 1, 1, 5, 4]))
+    // A stop answered before a start cumulatively acknowledged both.
+    wild_route_one(&mut newer, true, &[8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1], &[9, 0, 0, 0, 0, 0, 0, 0, 1, 1])
+    newer.close()
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn wild_neighbor_predictions_wait_for_matching_section_updates() {
+    var newer = translate.route(759)
+    assert(translate.append_stage(&mut newer, 758))
+    let use_block: [u8; 25] = [48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]
+    var old = use_block
+    old[0] = 46
+    wild_route_one(&mut newer, false, &use_block, &old[0..24])
+    wild_route_one(&mut newer, true, &[12, 0, 0, 0, 0, 0, 0, 0, 0, 1], &[9, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut newer, &[63, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 129, 32], true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 13)
+    assert(wire.equal(&out, &[61, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 129, 32, 5, 8]))
+    newer.close()
+}
+
+#[test]
+fn wild_classic_digging_deduplicates_and_maps_the_authoritative_state() {
+    var older = translate.route(758)
+    assert(translate.append_stage(&mut older, 759))
+    for _i in 0..2 {
+        wild_route_one(&mut older, false, &[26, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1], &[28, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0])
+    }
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut older, &[9, 0, 0, 0, 0, 0, 0, 0, 1, 154, 28], true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 11)
+    assert(wire.equal(&out[0..11], &[12, 0, 0, 0, 0, 0, 0, 0, 1, 212, 26]))
+    assert(wire.equal(&out[11..out.len()], &[8, 0, 0, 0, 0, 0, 0, 0, 1, 212, 26, 2, 1]))
+    older.close()
+}
+
+#[test]
+fn wild_prediction_limit_releases_oldest_then_preserves_the_latest() {
+    let before = translate.retained_bytes()
+    var path = translate.route(759)
+    assert(translate.append_stage(&mut path, 758))
+    var dig: [u8; 12] = [28, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    var expected = dig
+    expected[0] = 26
+    for i in 1..66 {
+        dig[9] = i as u8
+        dig[11] = i as u8
+        expected[9] = i as u8
+        wild_route_one(&mut path, false, &dig, &expected[0..11])
+    }
+    wild_route_one(&mut path, true, &[8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1], &[9, 0, 0, 0, 0, 0, 0, 0, 1, 1])
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut path, &[8, 0, 0, 0, 0, 0, 0, 0, 65, 1, 2, 1], true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 10 && wire.equal(&out[10..out.len()], &[5, 65]))
+    path.close()
+    assert(translate.retained_bytes() == before)
+}
+
+#[test]
+fn wild_named_argument_reaches_modern_resource_parser_and_back() {
+    var path = translate.route(761)
+    assert(translate.append_stage(&mut path, 760))
+    assert(translate.append_stage(&mut path, 759))
+    assert(translate.append_stage(&mut path, 758))
+    var reverse = translate.route(758)
+    assert(translate.append_stage(&mut reverse, 759))
+    assert(translate.append_stage(&mut reverse, 760))
+    assert(translate.append_stage(&mut reverse, 761))
+    var named: [u8; >..] = [18, 2, 0, 1, 1, 18, 0, 1, 97]
+    wire.put_string(&mut named, "minecraft:mob_effect")
+    wire.put_string(&mut named, "mod:complete")
+    named.push(0)
+    var resource: [u8; >..] = [14, 2, 0, 1, 1, 18, 0, 1, 97, 43]
+    wire.put_string(&mut resource, "minecraft:mob_effect")
+    wire.put_string(&mut resource, "mod:complete")
+    resource.push(0)
+    wild_route_one(&mut path, true, &named, &resource)
+    wild_route_one(&mut reverse, true, &resource, &named)
+    path.close()
+    reverse.close()
+}

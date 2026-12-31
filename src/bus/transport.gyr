@@ -1,0 +1,359 @@
+// rift-messaging/1 over QUIC. The connection task owns polling, including
+// while an operation is waiting on its subscription. The transport detaches
+// outstanding streams on close, so each worker can release its own handle.
+use bytes
+use config
+use fmt
+use exec.event
+use logger
+use hal.timer
+use mem
+use os.clock
+use bus.locks
+use os.socket
+use quic
+use str
+use time
+
+const ALPN: [u8] = "rift-messaging/1"
+const OK: [u8; 5] = [0, 0, 0, 1, 2]
+const RX_LIMIT: usize = 16777216
+const FRAME_LIMIT: usize = PAYLOAD + 65536
+static var RESERVED: usize = 0
+static var ACTIVE: usize = 0
+static var SUBSCRIBER_WAKERS: u32 = 0
+static var SUBSCRIBER_PROBE: u64 = 0
+static var READERS_WAITING: u32 = 0
+static var READ_ROUND: u64 = 0
+static var AUTH_FAILURES: u64 = 0
+static var PER_PRINCIPAL: [usize; TOTAL] = [0; TOTAL]
+struct Source { active: bool, key: [u8; 9] }
+static var SOURCES: [Source; CONNECTIONS] = [Source { active: false, key: [0; 9] }; CONNECTIONS]
+
+fn admit(addr: socket.SocketAddr) -> Option<usize> {
+    if ACTIVE >= LIVE.clients { return None }
+    var key: [u8; 9] = [0; 9]
+    match addr.ip {
+        socket.IpAddr.V4(b) => {
+            key[0] = 4
+            for i in 0..4 { key[i + 1] = b[i] }
+        }
+        socket.IpAddr.V6(b) => {
+            key[0] = 6
+            for i in 0..8 { key[i + 1] = b[i] }
+        }
+    }
+    var count: usize = 0
+    var slot = CONNECTIONS
+    for i in 0..LIVE.clients {
+        if !SOURCES[i].active { slot = i } else if str.eq(&key, &SOURCES[i].key) { count += 1 }
+    }
+    if count >= LIVE.per_addr || slot == CONNECTIONS { return None }
+    SOURCES[slot] = Source { active: true, key: key }
+    ACTIVE += 1
+    Some(slot)
+}
+
+fn departed(slot: usize) {
+    ACTIVE -= 1
+    SOURCES[slot].active = false
+}
+
+fn authorized_token(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 7 || frame[4] != 1 || bytes.get_u32be(frame, 0) as usize != frame.len() - 4 ||
+        bytes.get_u16be(frame, 5) as usize != frame.len() - 7 { return None }
+    authenticate(&frame[7..frame.len()])
+}
+
+struct Ticket { index: usize, generation: u64 }
+
+async fn ticket_current(t: Ticket) -> bool {
+    loop {
+        // Existing connections may wait out an election while fresh.
+        // Refuse new logins and pause delivery until quorum returns.
+        match session_access(t.index, t.generation) {
+            Access.Granted => return true,
+            Access.Withdrawn => return false,
+            Access.Paused => await timer.after(10.ms()),
+        }
+    }
+}
+
+async fn login(s: &mut quic.Stream, timeout: Duration) -> Option<Ticket> {
+    if quic.id(s) != 0 { return None }
+    var frame: [u8; 1031] = [0; 1031]
+    let n = match await quic.read_message(s, &mut frame, timeout) { Ok(k) => k, Err(_) => return None }
+    let principal = match authorized_token(&frame[0..n]) { Some(p) => p, None => return None }
+    if PER_PRINCIPAL[principal] >= LIVE.per_user { return None }
+    let t = Ticket { index: principal, generation: epoch(principal) }
+    PER_PRINCIPAL[principal] += 1
+    if (await quic.reply(s, &OK, timeout)).is_err() {
+        PER_PRINCIPAL[principal] -= 1
+        return None
+    }
+    Some(t)
+}
+
+async fn session(c: &quic.Connection, slot: usize) {
+    if (await quic.ready(c)).is_err() { return }
+    let timeout = time.from_millis(LIVE.handshake_ms as u64).unwrap()
+    let auth = match await quic.next(c, timeout) { Ok(v) => v, Err(_) => return }
+    var first = auth
+    let result = await login(&mut first, timeout)
+    quic.close_stream(first)
+    let t = match result {
+        Some(i) => i,
+        None => {
+            AUTH_FAILURES += 1
+            let _ = quic.disconnect(c, "authentication failed")
+            return
+        }
+    }
+    // All clients share the listener socket. Polling every idle connection
+    // every millisecond can keep the executor busy enough to starve TCP
+    // operators and subscriber timers. Keep active streams responsive and
+    // progressively space out idle polls as the listener fills.
+    var idle: u64 = 1
+    loop {
+        if !await ticket_current(t) {
+            let _ = quic.disconnect(c, "login withdrawn")
+            break
+        }
+        if quic.poll(c).is_err() { break }
+        match quic.accept_stream(c) {
+            Ok(s) => {
+                idle = 1
+                start_operation(s, t, slot)
+            }
+            Err(quic.Error.Again) => {
+                await timer.after(idle.ms())
+                idle = (idle * 2).min(1 + (ACTIVE / 64) as u64)
+            }
+            Err(_) => break,
+        }
+    }
+    PER_PRINCIPAL[t.index] -= 1
+}
+
+// A broker connection or a single outbound liveness check per kept login.
+// Outbound checks share the task pool but never consume client admission.
+#[pool(dynamic, stack = messaging)]
+async fn connection(incoming: Option<quic.Connection>, slot: usize) {
+    if let Some(conn) = incoming {
+        await session(&conn, slot)
+        quic.close(conn)
+        departed(slot)
+    } else { await check_keeper(slot) }
+}
+
+async fn serve(listener: &mut quic.Listener) {
+    // One periodic check per pool handles resets and disconnected clients.
+    // Independent deadlines would repeatedly wake every idle subscriber
+    // in the same pool. Published messages still wake their owner directly.
+    var probe = clock.monotonic_us() + 250000
+    loop {
+        let now = clock.monotonic_us()
+        if now >= probe {
+            checkpoint_keepers()
+            if SUBSCRIBER_WAKERS != 0 {
+                SUBSCRIBER_PROBE +%= 1
+                event.wake_set(SUBSCRIBER_WAKERS)
+            }
+            probe = now + 250000
+        }
+        // Incomplete frames share a poll round. Individual 1 ms alarms for
+        // thousands of blocked streams repeatedly wake the same tasks.
+        if READERS_WAITING != 0 {
+            READ_ROUND +%= 1
+            event.wake_set(READERS_WAITING)
+            READERS_WAITING = 0
+        }
+        match quic.accept(listener) {
+            Ok(c) => match admit(quic.remote(&c)) {
+                Some(slot) => if let Err(busy) = spawn connection(Some(c), slot) {
+                    if let Some(unused) = busy.incoming { quic.close(unused) }
+                    departed(slot)
+                },
+                None => quic.close(c),
+            },
+            Err(quic.Error.Again) => await timer.after(2.ms()),
+            Err(_) => await timer.after(100.ms()),
+        }
+    }
+}
+
+async fn listen(var listener: quic.Listener, guard: locks.Locks) {
+    await serve(&mut listener)
+    quic.close_listener(listener)
+    locks.close(guard)
+}
+
+pub fn start() -> bool {
+    if LIVE.listen.len() == 0 { return true }
+    let bound = match config.address(&LIVE.listen) { Some(a) => a, None => return bad("cannot resolve listen address") }
+    var options = quic.DEFAULT_OPTIONS
+    options.streams = LIVE.streams
+    options.backlog = LIVE.clients
+    options.handshake_ms = LIVE.handshake_ms as u32
+    options.idle_ms = 60000
+    options.keepalive_ms = 15000
+    options.retry = quic.Retry.Above(8)
+    let port = private_port()
+    var addr = bound
+    if port != 0 { addr.port = port }
+    let l = match quic.listen(addr, &LIVE.certificate, &LIVE.key, "", &ALPN, options) {
+        Ok(v) => v,
+        Err(_) => {
+            if port == 0 { return bad("cannot open QUIC listener") }
+            match quic.listen(bound, &LIVE.certificate, &LIVE.key, "", &ALPN, options) {
+                Ok(v) => v,
+                Err(_) => return bad("cannot open QUIC listener"),
+            }
+        }
+    }
+    var guard = locks.empty()
+    for target in 0..FILE_LANE + LIVE.retained.len() {
+        if !acquire_storage(&mut guard, target) {
+            locks.close(guard)
+            quic.close_listener(l)
+            if target == CHANGE_LANE { return bad("cannot lock, restore or write permission changes journal") }
+            return bad("cannot lock, restore or write messaging storage_path")
+        }
+    }
+    remember_bound(quic.local_addr(&l))
+    logger.info(fmt.text(n = 1024, "messaging on {} (QUIC)", quic.local_addr(&l)).bytes())
+    if let Err(busy) = spawn listen(l, guard) {
+        quic.close_listener(busy.listener)
+        locks.close(busy.guard)
+        return bad("cannot start QUIC listener")
+    }
+    true
+}
+
+fn deadline() -> u64 { clock.monotonic_us() + LIVE.io_ms as u64 * 1000 }
+
+async fn send(s: &mut quic.Stream, data: &[u8], end: u64) -> bool {
+    var at: usize = 0
+    while at < data.len() {
+        if clock.monotonic_us() >= end { return false }
+        match quic.write(s, &data[at..data.len()]) {
+            Ok(n) => { at += n }
+            Err(quic.Error.Again) => await timer.after(1.ms()),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+async fn read_exact(s: &mut quic.Stream, dst: &mut [u8], end: u64) -> bool {
+    var at: usize = 0
+    while at < dst.len() {
+        if clock.monotonic_us() >= end { return false }
+        match quic.read(s, &mut dst[at..dst.len()]) {
+            Ok(0) => return false,
+            Ok(n) => { at += n }
+            Err(quic.Error.Again) => {
+                let seen = READ_ROUND
+                READERS_WAITING |= event.me()
+                while seen == READ_ROUND { await event.pending() }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+async fn error_frame(s: &mut quic.Stream, code: u16, message: &[u8]) {
+    var frame: [u8; 256] = [0; 256]
+    let n = message.len().min(frame.len() - 9)
+    bytes.set_u32be(&mut frame, 0, (n + 5) as u32)
+    frame[4] = 3
+    bytes.set_u16be(&mut frame, 5, code)
+    bytes.set_u16be(&mut frame, 7, n as u16)
+    for i in 0..n { frame[i + 9] = message[i] }
+    let _ = await send(s, &frame[0..9 + n], deadline())
+}
+
+async fn execute_frame(s: &mut quic.Stream, t: Ticket, n: usize, end: u64) -> ResultCode {
+    // Keep short requests in the stream task. Mapping a separate OS page
+    // for every unfinished ping or subscription can dwarf the byte budget.
+    if n <= 256 {
+        var short: [u8; 256] = [0; 256]
+        if !await read_exact(s, &mut short[0..n], end) || !await ticket_current(t) { return ResultCode.Done }
+        return await execute(s, t, &short[0..n])
+    }
+    var body = mem.empty<u8>()
+    if mem.try_extend_zeroed(&mut body, n).is_err() { let _ = mem.release(body); return ResultCode.Full }
+    let result = if await read_exact(s, mem.values_mut(&mut body), end) && await ticket_current(t) {
+        await execute(s, t, mem.values(&body))
+    } else { ResultCode.Done }
+    let _ = mem.release(body)
+    result
+}
+
+async fn dispatch(s: &mut quic.Stream, t: Ticket) -> ResultCode {
+    var size: [u8; 4] = [0; 4]
+    loop {
+        let until = deadline()
+        if !await read_exact(s, &mut size, until) { return ResultCode.Done }
+        let n = bytes.get_u32be(&size, 0) as usize
+        if n == 0 || n > FRAME_LIMIT { return ResultCode.Invalid }
+        if n > RX_LIMIT - RESERVED { return ResultCode.Full }
+        RESERVED += n
+        let result = await execute_frame(s, t, n, until)
+        RESERVED -= n
+        match result {
+            ResultCode.More => {}
+            _ => return result,
+        }
+    }
+}
+
+// Each live connection owns one of the fixed admission slots. Spread the
+// slots over four dynamic pools so even 1,024 * 128 unfinished streams fit
+// below Gyr's 65,535 handles per pool. A subscription stays in the same
+// task after dispatch releases its incoming frame and byte reservation.
+#[pool(dynamic, stack = streams_a)]
+async fn stream_a(stream: quic.Stream, t: Ticket) { await operation(stream, t) }
+
+#[pool(dynamic, stack = streams_b)]
+async fn stream_b(stream: quic.Stream, t: Ticket) { await operation(stream, t) }
+
+#[pool(dynamic, stack = streams_c)]
+async fn stream_c(stream: quic.Stream, t: Ticket) { await operation(stream, t) }
+
+#[pool(dynamic, stack = streams_d)]
+async fn stream_d(stream: quic.Stream, t: Ticket) { await operation(stream, t) }
+
+fn start_operation(stream: quic.Stream, t: Ticket, slot: usize) {
+    match slot % 4 {
+        0 => if let Err(busy) = spawn stream_a(stream, t) { quic.close_stream(busy.stream) },
+        1 => if let Err(busy) = spawn stream_b(stream, t) { quic.close_stream(busy.stream) },
+        2 => if let Err(busy) = spawn stream_c(stream, t) { quic.close_stream(busy.stream) },
+        _ => if let Err(busy) = spawn stream_d(stream, t) { quic.close_stream(busy.stream) },
+    }
+}
+
+async fn operation(var stream: quic.Stream, t: Ticket) {
+    match await dispatch(&mut stream, t) {
+        ResultCode.More | ResultCode.Done => {}
+        ResultCode.Subscribed(i) => {
+            SUBSCRIBER_WAKERS |= event.me()
+            if await send(&mut stream, &OK, deadline()) {
+                if let ResultCode.Slow = await deliveries(&mut stream, i, 0, t) {
+                    await error_frame(&mut stream, 2, "slow consumer")
+                }
+            }
+            unsubscribe(i)
+        }
+        ResultCode.Denied => await error_frame(&mut stream, 1, "permission denied"),
+        ResultCode.Invalid => await error_frame(&mut stream, 2, "invalid message or operation"),
+        ResultCode.Full => await error_frame(&mut stream, 2, "broker capacity reached"),
+        ResultCode.Empty => await error_frame(&mut stream, 2, "no responders available"),
+        ResultCode.Timeout => await error_frame(&mut stream, 2, "request timed out"),
+        ResultCode.Slow => await error_frame(&mut stream, 2, "slow consumer"),
+        ResultCode.Unavailable => await error_frame(&mut stream, 2, "stream leader unavailable"),
+    }
+    let _ = quic.finish(&mut stream)
+    quic.close_stream(stream)
+}

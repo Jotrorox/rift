@@ -1,0 +1,147 @@
+// Components on these protocols are plain JSON. Keep the original escaped
+// strings and unrelated fields. Walk child components with a fixed stack,
+// so hostile nesting cannot grow the proxy's call stack.
+use encoding.json
+use presentation
+use str
+use wire
+
+static var CAVES_JSON_NODES: [json.Node; 4096] = [json.NODE; 4096]
+static var CAVES_JSON_ESCAPES: [u8; 65535] = [0; 65535]
+
+struct CavesComponent {
+    fields: json.Iter,
+    array: bool,
+    first: bool,
+    hover: u8,
+}
+
+fn caves_hover_kind(v: json.Value) -> u8 {
+    let action = v.get("action")
+    if action.eq("show_text") { return 1 }
+    if action.eq("show_item") { return 2 }
+    if action.eq("show_entity") { return 3 }
+    0
+}
+
+fn caves_hover_key(out: &mut [u8; >..], id: json.Value, entity: bool) {
+    let key = id.text(&mut CAVES_JSON_ESCAPES).unwrap_or("")
+    let replacement = if entity { caves_mob_alias(735, key) } else { caves_item_alias(735, key) }
+    if replacement.len() > 0 {
+        out.extend("\\\"")
+        out.extend(replacement)
+        out.extend("\\\"")
+    } else { wire.put_escaped(out, id.raw()) }
+}
+
+// Before 1.16, item and entity hover data was a stringified NBT (SNBT)
+// compound inside the text of a component. An entity's name is itself
+// a quoted JSON component inside that compound.
+fn caves_hover_legacy(out: &mut [u8; >..], v: json.Value, kind: u8) {
+    let entity = kind == 3
+    let id = if v.is_string() && !entity { v } else { v.get("id") }
+    if !id.is_string() { out.extend("{\"text\":\"\"}"); return }
+    out.extend("{\"text\":\"{id:")
+    if entity {
+        wire.put_escaped(out, id.raw())
+        let mob = v.get("type")
+        if mob.is_string() {
+            out.extend(",type:")
+            caves_hover_key(out, mob, true)
+        }
+        if v.has("name") {
+            out.extend(",name:\\\"")
+            let name = v.get("name").raw()
+            var start: usize = 0
+            for i in 0..name.len() {
+                let b = name[i]
+                if b == b'"' || b == b'\\' {
+                    wire.put_escaped(out, &name[start..i])
+                    out.extend("\\\\")
+                    start = i
+                }
+            }
+            wire.put_escaped(out, &name[start..name.len()])
+            out.extend("\\\"")
+        }
+    } else {
+        caves_hover_key(out, id, false)
+        out.extend(",Count:")
+        let amount = v.get("count").as_i32().unwrap_or(1)
+        str.push_i32(out, amount.max(1).min(127))
+        out.push(b'b')
+        if let Some(tag) = v.get("tag").text(&mut CAVES_JSON_ESCAPES) {
+            if tag.len() > 1 && tag[0] == b'{' && tag[tag.len() - 1] == b'}' {
+                out.extend(",tag:")
+                wire.put_escaped(out, tag)
+            }
+        }
+    }
+    out.extend("}\"}")
+}
+
+fn caves_component(out: &mut [u8; >..], v: json.Value, hover: u8) -> CavesComponent {
+    let array = v.is_array()
+    out.push(if array { b'[' } else { b'{' })
+    CavesComponent { fields: v.iter(), array: array, first: true, hover: hover }
+}
+
+fn caves_json(text: &[u8], target: i32, out: &mut [u8; >..]) -> bool {
+    // Advancement titles still need the colour and hover pass after the
+    // enclosing 1.16 translation has been expanded for the older client.
+    var localized: [u8; >..] = []
+    let changed = target == 578 && str.contains(text, "chat.square_brackets") &&
+        localize(&mut localized, text, LanguageChange.BeforeNether)
+    let input: &[u8] = if changed { &localized } else { text }
+    let value = match json.parse(input, &mut CAVES_JSON_NODES) { Ok(v) => v, Err(_) => return false }
+    if !value.is_object() && !value.is_array() { return false }
+    var frames: [CavesComponent; ..65] = []
+    frames.push(caves_component(out, value, 0))
+    while frames.len() > 0 {
+        let i = frames.len() - 1
+        let array = frames[i].array
+        let hover = frames[i].hover
+        let entry = match frames[i].fields.next() {
+            Some(part) => part,
+            None => {
+                let _ = frames.pop()
+                out.push(if array { b']' } else { b'}' })
+                continue
+            }
+        }
+        let key = entry.key()
+        if !array && target == 578 && key.eq("font") { continue }
+        if !frames[i].first { out.push(b',') }
+        frames[i].first = false
+        var visit = array
+        var nested: u8 = 0
+        if !array {
+            let legacy = target == 578 && hover != 0 && key.eq("contents")
+            if legacy { out.extend("\"value\"") } else if target == 735 && hover == 1 && key.eq("value") { out.extend("\"contents\"") } else { out.extend(key.raw()) }
+            out.push(b':')
+            if legacy && hover > 1 {
+                caves_hover_legacy(out, entry, hover)
+                continue
+            }
+            if target == 578 && key.eq("color") {
+                if let Some(s) = entry.text(&mut CAVES_JSON_ESCAPES) {
+                    if s.len() == 7 && s[0] == b'#' {
+                        if let Some(color) = presentation.vanilla_color(s) {
+                            out.push(b'"')
+                            out.extend(color)
+                            out.push(b'"')
+                            continue
+                        }
+                    }
+                }
+            }
+            if key.eq("hoverEvent") { nested = caves_hover_kind(entry) }
+            visit = nested != 0 || key.eq("extra") || key.eq("with") || key.eq("separator") ||
+                hover == 1 && (key.eq("contents") || key.eq("value"))
+        }
+        if visit && frames.len() < 65 && (entry.is_object() || entry.is_array()) {
+            frames.push(caves_component(out, entry, nested))
+        } else { out.extend(entry.raw()) }
+    }
+    true
+}

@@ -1,0 +1,69 @@
+// Consume a sealed record on restart, then reconstruct each authorization
+// only after a fresh proof from its own still-running keeper. Retain the
+// verifier, never the game's token or its controller's session secret.
+use bytes
+use cluster
+use config
+use crypto.hkdf
+use managed
+
+const KEEPER_ROW: usize = 2 + 2 + 32 + 32 + 32 + 2
+static var SAVED_KEEPERS: bool = false
+static var KEEPERS_DIRTY: bool = false
+
+fn changed_keepers(withdraw: bool) {
+    // A revocation must not wait for the next checkpoint. Removing a
+    // record before rewriting it can only lose optional availability.
+    if withdraw && SAVED_KEEPERS && cluster.forget_keepers() { SAVED_KEEPERS = false }
+    KEEPERS_DIRTY = true
+}
+
+fn checkpoint_keepers() {
+    if !KEEPERS_DIRTY || !cluster.login_quorum() { return }
+    KEEPERS_DIRTY = false
+    var cache: [u8; >..] = []
+    for i in 0..config.NBACKENDS {
+        let k = &KEEPERS[i]
+        if k.port == 0 || k.restoring || ROUTES[i] == 0 { continue }
+        if !live_keeper(i) {
+            // An owner can announce a launch before its registry image
+            // commits. Retry while the original approval remains fresh.
+            if direct_login(i) { KEEPERS_DIRTY = true }
+            continue
+        }
+        let peer = ROUTES[i] - 1
+        var header: [u8; 4] = [0; 4]
+        bytes.set_u16be(&mut header, 0, i as u16)
+        bytes.set_u16be(&mut header, 2, peer as u16)
+        cache.extend(&header)
+        cache.extend(&cluster.keeper_binding(i, peer, &grant_profile(i)))
+        cache.extend(&VERIFIERS[i])
+        cache.extend(&k.key)
+        var port: [u8; 2] = [0; 2]
+        bytes.set_u16be(&mut port, 0, k.port)
+        cache.extend(&port)
+    }
+    if cluster.save_keepers(&cache) { SAVED_KEEPERS = cache.len() != 0 }
+}
+
+pub fn resume_keepers() {
+    var data: [u8; >..] = []
+    let size = cluster.take_keepers(&mut data, config.MAX_BACKENDS * KEEPER_ROW)
+    if size == 0 || size % KEEPER_ROW != 0 || LIVE.listen.len() == 0 { return }
+    for row in 0..size / KEEPER_ROW {
+        let at = row * KEEPER_ROW
+        let i = bytes.get_u16be(&data, at) as usize
+        let peer = bytes.get_u16be(&data, at + 2) as usize
+        let port = bytes.get_u16be(&data, at + 100)
+        if i >= config.NBACKENDS || ROUTES[i] != 0 || ISSUED[i] || !instance_enabled(i) ||
+            port == 0 || !managed.on_peer(i, peer) || !cluster.login_member(peer) ||
+            !cluster.registered_login(peer, i) ||
+            !hkdf.ct_eq(&cluster.keeper_binding(i, peer, &grant_profile(i)), &data[at + 4..at + 36]) { continue }
+        import_login(i, peer, &data[at + 36..at + 68])
+        if ROUTES[i] == 0 { continue }
+        var k = Keeper { port: port, detached: true, restoring: true, ..NO_KEEPER }
+        for j in 0..32 { k.key[j] = data[at + 68 + j] }
+        KEEPERS[i] = k
+        if !start_probe(i) { drop_remote_login(i) }
+    }
+}

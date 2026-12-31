@@ -1,0 +1,130 @@
+use bytes
+use component_io as ipc
+use config
+use exec.event
+use mem
+use permissions
+use players
+use presentation
+use str
+use str.utf8
+
+pub struct Ping { pub maintenance: bool, pub online: usize, pub maximum: usize }
+
+fn read_patch(i: usize, f: &ipc.Frame, patch: &mut presentation.Override) -> bool {
+    var r = ipc.Reader { at: 8, bad: false }
+    let motd = ipc.read(f, &mut r)
+    let version = ipc.read(f, &mut r)
+    if motd.len() > 4096 || version.len() > 512 || !utf8.valid(motd) || !utf8.valid(version) { return false }
+    var text: [u8; >..<] = []
+    if !presentation.scope_text(&LIVE[i].name, motd, &mut text) || text.len() > 4096 { return false }
+    patch.motd.extend(&text)
+    text.clear()
+    if !presentation.scope_text(&LIVE[i].name, version, &mut text) || text.len() > 512 { return false }
+    patch.version.extend(&text)
+    if ipc.byte(f, &mut r) == 1 { patch.protocol = Some(ipc.read_number(f, &mut r) as i32) }
+    if ipc.byte(f, &mut r) == 1 { patch.online = Some(ipc.read_number(f, &mut r)) }
+    if ipc.byte(f, &mut r) == 1 { patch.maximum = Some(ipc.read_number(f, &mut r)) }
+    patch.has_sample = ipc.byte(f, &mut r) == 1
+    if patch.has_sample {
+        let count = ipc.byte(f, &mut r) as usize
+        if count > 32 { return false }
+        for _n in 0..count {
+            let item = ipc.read(f, &mut r)
+            if item.len() == 0 || item.len() > 512 || !utf8.valid(item) { return false }
+            var line: [u8; ..512] = []
+            text.clear()
+            if !presentation.scope_text(&LIVE[i].name, item, &mut text) || text.len() > 512 { return false }
+            line.extend(&text)
+            patch.sample.push(line)
+        }
+    }
+    let icon = ipc.read(f, &mut r)
+    if icon.len() > 49152 { return false }
+    patch.favicon.extend(icon)
+    ipc.done(f, &r)
+}
+
+pub async fn status(ctx: &Context, ping: &Ping, patch: &mut presentation.Override) -> bool {
+    for i in &ORDER {
+        let deadline = queue_deadline(i, ipc.STATUS)
+        if !requested(i, ipc.STATUS) { continue }
+        let k = match await reserve(i, deadline, ipc.STATUS) { Some(k) => k, None => continue }
+        let guard = Reservation { slot: k }
+        let f = &mut QUEUE[LOCAL_SLOTS]
+        ipc.start(f, ipc.CALL)
+        ipc.put(f, ipc.STATUS as u8)
+        ipc.bytes(f, &config.LISTENERS[ctx.listener].name)
+        ipc.number(f, ctx.protocol as u32)
+        ipc.bytes(f, config.trim_host(ctx.host))
+        ipc.bytes(f, ctx.ip)
+        ipc.bytes(f, server(ctx.target))
+        ipc.put(f, if ping.maintenance { 1 } else { 0 })
+        ipc.wide(f, presentation.visible_count(ping.online) as u64)
+        ipc.wide(f, ping.maximum as u64)
+        if !await answered(k, deadline) { close(guard); return false }
+        if REQUESTS[k].action == ipc.OVERRIDE {
+            let ok = read_patch(i, &QUEUE[response_frame(k)], patch)
+            close(guard)
+            return ok
+        }
+        close(guard)
+    }
+    false
+}
+
+fn read_choices(i: usize, body: &[u8], prefix: &[u8], result: &mut config.Suggestions, tips: &mut mem.Buffer<u8>) -> Result<(), bytes.Error> {
+    var r = bytes.reader(body)
+    let n = r.read_u8()? as usize
+    if n > ipc.MATCHES { return Err(bytes.Error.Length) }
+    for _i in 0..n {
+        let size = r.read_u16be()? as usize
+        let text = r.read_bytes(size)?
+        if !ipc.valid_word(text) { return Err(bytes.Error.Tag) }
+        let length = r.read_u16be()? as usize
+        let tip = r.read_bytes(length)?
+        if tip.len() > ipc.TIP_BYTES || !utf8.valid(tip) { return Err(bytes.Error.Tag) }
+        var scoped: [u8; >..] = []
+        if !presentation.scope_text(&LIVE[i].name, tip, &mut scoped) { return Err(bytes.Error.Tag) }
+        if !ipc.matches_word(&result.values, text, prefix) { continue }
+        if !config.push_suggestion(result, tips, text, &scoped) { return Err(bytes.Error.Length) }
+    }
+    if r.remaining() != 0 { return Err(bytes.Error.Length) }
+    Ok(())
+}
+
+pub async fn suggest(ctx: &Context, result: &mut config.Suggestions, tips: &mut mem.Buffer<u8>) {
+    let name = &ctx.line[0..str.find(ctx.line, b' ').unwrap_or(ctx.line.len())]
+    let registration = match command(name) { Some(j) => j, None => return }
+    let revision = config.REVISION
+    let cmd = COMMANDS[registration]
+    if cmd.info.suggest != config.Suggest.Dynamic { return }
+    if cmd.info.permission.len() > 0 && !permissions.has(ctx.name, &cmd.info.permission, server(players.SLOTS[ctx.slot].backend)) { return }
+    let deadline = queue_deadline(cmd.owner, ipc.SUGGEST)
+    let k = match await reserve(cmd.owner, deadline, ipc.SUGGEST) { Some(k) => k, None => return }
+    let guard = Reservation { slot: k }
+    if config.REVISION != revision { close(guard); return }
+    header(&mut QUEUE[LOCAL_SLOTS], ctx, &cmd.canonical)
+    if !await answered(k, deadline) { close(guard); return }
+    let (_, start, _) = config.argument(ctx.line)
+    let prefix = &ctx.line[start..ctx.line.len()]
+    var valid = false
+    if REQUESTS[k].action == ipc.CHOICES {
+        let f = &QUEUE[response_frame(k)]
+        valid = f.end >= 8 && read_choices(cmd.owner, &f.data[8..f.end], prefix, result, tips).is_ok()
+    } else if REQUESTS[k].action == ipc.STREAMED_CHOICES {
+        var payload = mem.empty<u8>()
+        if swap_mail(k, &mut payload) {
+            REQUESTS[k].overflow = false
+            var body: [u8; >..] = []
+            body.extend(mem.values(&payload))
+            valid = read_choices(cmd.owner, &body, prefix, result, tips).is_ok()
+        }
+        let _ = mem.release(payload)
+    }
+    if !valid {
+        result.values.clear()
+        mem.clear(tips)
+    }
+    close(guard)
+}

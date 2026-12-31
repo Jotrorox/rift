@@ -1,0 +1,126 @@
+use hal.host.Errno
+use hal.timer
+use os.cgroup
+use os.file
+use os.path
+use os.process
+use os.sys
+use str
+
+// Linux fcntl.h. Refuse to follow a replacement symlink at open time.
+const NOFOLLOW: i32 = 0x20000
+const WORLD_APPEND: i32 = sys.O_APPEND
+const SUPPORTS_KEEP: bool = true
+const CGROUPS: bool = true
+
+// futimens takes two LP64 timespecs. Leave the local access time alone.
+const UTIME_OMIT: i64 = 1073741822
+extern "C" {
+    fn futimens(fd: i32, times: &[i64; 4]) -> i32
+    fn fchmod(fd: i32, mode: u32) -> i32
+}
+
+pub fn world_mode(mode: u32) -> u32 { mode & 0x1ff }
+
+fn restore_file_metadata(f: &file.File, mode: u32, mtime: u64) -> Result<(), Errno> {
+    let times = [0, UTIME_OMIT, (mtime / 1000000000) as i64, (mtime % 1000000000) as i64]
+    if futimens(file.raw(f), &times) != 0 || fchmod(file.raw(f), world_mode(mode)) != 0 { return Err(Errno { code: sys.EIO }) }
+    Ok(())
+}
+
+// In addition to the world, grant just the system locations needed by
+// standard launchers, dynamic loaders, time zones, DNS and the JVM.
+fn confine(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
+    var real: [u8; >..<] = []
+    let _ = path.canonicalize(&mut real, &SERVERS[i].workdir)?
+    process.allow_path(cmd, &real, process.Access.All)
+    process.env(cmd, "TMPDIR", &real)
+    let exec: [&[u8]; 5] = ["/bin", "/lib", "/lib64", "/usr", "/sbin"]
+    for folder in exec {
+        if file.stat(folder).is_ok() { process.allow_path(cmd, folder, process.Access.ReadExecute) }
+    }
+    let read: [&[u8]; 21] = [
+        "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/hosts", "/etc/host.conf",
+        "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/localtime", "/etc/passwd", "/etc/group",
+        "/etc/ssl", "/dev/random", "/dev/urandom", "/proc/self", "/proc/cpuinfo", "/proc/meminfo",
+        "/proc/stat", "/proc/version", "/proc/sys/kernel", "/sys/devices/system/cpu", "/sys/fs/cgroup", "/etc/os-release",
+    ]
+    for p in read {
+        if file.stat(p).is_ok() { process.allow_path(cmd, p, process.Access.Read) }
+    }
+    process.allow_path(cmd, "/dev/null", process.Access.ReadWrite)
+    var grants = str.split(&LIVE[i].limits.grants, 0)
+    while let Some(grant) = grants.next() {
+        if grant.len() < 2 { continue }
+        real.clear()
+        let _ = path.canonicalize(&mut real, &grant[1..grant.len()])?
+        process.allow_path(cmd, &real, if grant[0] == b'w' { process.Access.All } else { process.Access.ReadExecute })
+    }
+    Ok(())
+}
+
+fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> {
+    process.parent_death(cmd, 9)
+    let limits = &LIVE[i].limits
+    if limits.isolate { confine(i, cmd)? }
+    if limits.cgroup.len() > 0 {
+        cgroup.create(&limits.cgroup, limits.memory_mb as u64 * 1048576, limits.pids as u64)?
+        SERVERS[i].limited = true
+        cgroup.attach(cmd, &limits.cgroup)
+    }
+    Ok(())
+}
+
+async fn finish_limits(i: usize) {
+    if !SERVERS[i].limited { return }
+    let leaf = &LIVE[i].limits.cgroup
+    let _ = cgroup.kill_all(leaf)
+    for _ in 0..50 {
+        match cgroup.remove(leaf) {
+            Ok(_) => { SERVERS[i].limited = false; return }
+            Err(e) => if e.code == sys.ENOENT { SERVERS[i].limited = false; return },
+        }
+        await timer.after(10.ms())
+    }
+    record(i, "cannot remove managed cgroup")
+}
+
+// The LP64 statvfs prefix contains the fragment size followed by
+// block counts. Linux counts are 64-bit on both supported targets.
+extern "C" {
+    fn statvfs(folder: &u8, data: &mut [u64; 32]) -> i32
+}
+
+fn disk_space(folder: &[u8]) -> (u64, u64) {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return (0, 0) }
+    var data: [u64; 32] = [0; 32]
+    if statvfs(sys.first(&cpath), &mut data) != 0 { return (0, 0) }
+    (space_bytes(data[1], data[2]), space_bytes(data[1], data[4]))
+}
+
+// procfs snapshots report a size of zero. Read a bounded prefix directly.
+fn proc_snapshot(name: &[u8], data: &mut [u8]) -> usize {
+    var f = match file.open(name) { Ok(f) => f, Err(_) => return 0 }
+    let n = file.read(&mut f, data).unwrap_or(0)
+    let _ = file.close(f)
+    n
+}
+
+fn read_machine(r: &mut Resources) {
+    var data: [u8; 4096] = [0; 4096]
+    let n = proc_snapshot("/proc/meminfo", &mut data)
+    var lines = str.split(&data[0..n], 10)
+    while let Some(line) = lines.next() {
+        var fields_ = str.fields(line)
+        let field = fields_.next().unwrap_or("")
+        let kb = match str.parse_u64(fields_.next().unwrap_or("")) { Some(k) => k, None => continue }
+        if !str.eq(fields_.next().unwrap_or(""), "kB") { continue }
+        if str.eq(field, "MemTotal:") { r.memory_total_mb = (kb / 1024) as usize }
+        if str.eq(field, "MemAvailable:") { r.memory_available_mb = (kb / 1024) as usize }
+    }
+    let k = proc_snapshot("/proc/loadavg", &mut data)
+    var avg = str.fields(&data[0..k])
+    if let Some(load) = str.parse_f64(avg.next().unwrap_or("")) {
+        if load >= 0.0 && load < 1000000000.0 { r.load_milli = (load * 1000.0 + 0.5) as usize }
+    }
+}

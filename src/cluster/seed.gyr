@@ -1,0 +1,193 @@
+// Offline conversion reads a stopped standalone installation. Build the
+// complete application image in memory, then use the same staged directory,
+// read-back and atomic publication as disaster recovery.
+use admin
+use bus
+use collections.vec
+use config
+use crypto.sha256
+use encoding.hex
+use fmt
+use kv
+use managed
+use mem
+use os.dir
+use os.file
+use os.path
+use permissions
+use raft
+use script
+use str
+use str.utf8
+
+fn seed_audit(name: &[u8]) -> bool {
+    if missing(name) { return true }
+    var data: [u8; >..] = []
+    if !read_local(name, 1048576 + AUDIT_BYTES, &mut data) { return false }
+    var start: usize = 0
+    for i, b in data {
+        if b != b'\n' { continue }
+        if i > start && retain_audit(&data[start..i]).is_err() { return false }
+        start = i + 1
+    }
+    start == data.len() || retain_audit(&data[start..data.len()]).is_ok()
+}
+
+struct OldSource { filename: [u8; ..68], time: u64 }
+
+fn old_sources(root: &[u8], list: &mut [OldSource; ..HISTORY]) -> bool {
+    var folder = match dir.open(root) { Ok(d) => d, Err(_) => return false }
+    var name: [u8; 256] = [0; 256]
+    let ok = loop {
+        let item = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false,
+        }
+        if item.len != 68 || !str.ends_with(&name[0..68], ".lua") || !hex.is_valid(&name[0..64]) { continue }
+        if item.kind != dir.Kind.File || list.len() == HISTORY { break false }
+        var full: [u8; >..] = []
+        path.join(&mut full, root, &name[0..68])
+        let st = match file.lstat(&full) { Ok(s) => s, Err(_) => break false }
+        var rev = OldSource { filename: [], time: st.mtime }
+        rev.filename.extend(&name[0..68])
+        list.push(rev)
+    }
+    let _ = dir.close(folder)
+    ok
+}
+
+fn seed_records() -> bool {
+    if admin.memory_records() { return true }
+    let root = admin.record_path("")
+    if missing(&root) { return true }
+    if file.is_link(&root) || !seed_audit(&admin.record_path("audit.previous.jsonl")) ||
+        !seed_audit(&admin.record_path("audit.jsonl")) { return false }
+    var list: [OldSource; ..HISTORY] = []
+    if !old_sources(&root, &mut list) { return false }
+    vec.sort(&mut list, fn(a: OldSource, b: OldSource) -> bool { a.time < b.time })
+    for i in 0..list.len() {
+        var full: [u8; >..] = []
+        path.join(&mut full, &root, &list[i].filename)
+        var data: [u8; >..] = []
+        if !read_local(&full, config.MAX_SOURCE, &mut data) || data.len() == 0 || !utf8.valid(&data) { return false }
+        let digest = sha256.digest_of(&data)
+        if !equal_bytes(&hex_hash(&digest), &list[i].filename[0..64]) { return false }
+        SOURCES.previous.push(digest)
+        ARCHIVED_AT[i] = list[i].time / 1000000000
+        ARCHIVES[i].extend(&data)
+    }
+    true
+}
+
+fn seed_private() -> bool {
+    var folder = match dir.open(&config.BASE_DIR) { Ok(d) => d, Err(_) => return false }
+    var name: [u8; 256] = [0; 256]
+    let ok = loop {
+        let item = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false,
+        }
+        let file_name = &name[0..item.len]
+        if item.len <= 12 || !str.starts_with(file_name, ".rift-") || !str.ends_with(file_name, ".store") { continue }
+        let plugin = &file_name[6..item.len - 6]
+        var full: [u8; >..] = []
+        path.join(&mut full, &config.BASE_DIR, file_name)
+        // The instance database takes precedence over a retained file
+        // from before that owner's first successful SQL activation.
+        if kv.find(plugin) != 0 { continue }
+        var raw = mem.empty<u8>()
+        let loaded = item.kind == dir.Kind.File && kv.read_file(&full, &mut raw) &&
+            private_set(plugin, mem.values(&raw)).unwrap_or(REFUSED_WRITE).status == ACCEPTED_WRITE
+        let _ = mem.release(raw)
+        if !loaded { break false }
+    }
+    let _ = dir.close(folder)
+    ok
+}
+
+static var SEED_TREES: [[u8; ..255]; ..TREE_COUNT] = []
+
+fn seed_tree_names(root: &[u8]) -> bool {
+    if missing(root) { return true }
+    if file.is_link(root) { return false }
+    var folder = match dir.open(root) { Ok(d) => d, Err(_) => return false }
+    var name: [u8; 256] = [0; 256]
+    let ok = loop {
+        let item = match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => e, Ok(None) => break true, Err(_) => break false,
+        }
+        if item.len == 0 || name[0] == b'.' { continue }
+        if item.len > 255 || SEED_TREES.len() == TREE_COUNT || !managed.valid_template_name(&name[0..item.len]) ||
+            (item.kind != dir.Kind.File && item.kind != dir.Kind.Dir) { break false }
+        var copy: [u8; ..255] = []
+        copy.extend(&name[0..item.len])
+        SEED_TREES.push(copy)
+    }
+    let _ = dir.close(folder)
+    ok
+}
+
+fn retain_tree(i: usize, image: &[u8], refs: usize) -> bool {
+    if image.len() > TREE_BYTES - TREE_USED { return false }
+    var data: [u8; >..] = []
+    data.extend(image)
+    if managed.check_template(&data, refs).is_err() { return false }
+    publish_folder(i, &SEED_TREES[i], &data, refs, 1, true)
+    true
+}
+
+async fn seed_templates() -> bool {
+    let root = managed.file_template_root()
+    if root.len() == 0 || !seed_tree_names(&root) { return false }
+    for i in 0..SEED_TREES.len() {
+        var full: [u8; ..1280] = []
+        full.extend(&root)
+        full.push(b'/')
+        full.extend(&SEED_TREES[i])
+        var image = mem.empty<u8>()
+        let ok = match await managed.capture_template(&full, &mut image) {
+            Ok(refs) => retain_tree(i, mem.values(&image), refs),
+            Err(_) => false,
+        }
+        let _ = mem.release(image)
+        if !ok { return false }
+    }
+    true
+}
+
+fn seed_application() -> bool {
+    if !config.SEEDING || !NEXT.configuration || NEXT.store.len() == 0 || NEXT.bootstrap ||
+        NEXT.id != 1 || NEXT.members.len() != 0 || !raft.equal(NEXT.voters, raft.member(1)) {
+        return bad("cluster init requires one voter, configuration = true, peers = {}, bootstrap = false and a new storage_path")
+    }
+    if !missing(&NEXT.store) { return bad("cluster init destination must not exist") }
+    if !missing(&companion(&config.PATH, ".deployed")) { return bad("a deployment already exists for this working file") }
+    LIVE = NEXT
+    initial_membership()
+    managed.commit()
+    permissions.commit()
+    bus.commit()
+    if !script.seed_store() { return false }
+    // Offline init creates a fresh singleton capable of reading large
+    // extension and template snapshots before negotiating with other peers.
+    if enable_features(PAYLOAD_FEATURE).is_err() { return false }
+    if !permission_seed() { return bad("cannot import standalone permissions, check cluster.permissions and the source store") }
+    if !seed_registry() { return bad("cannot import managed registrations") }
+    if !seed_private() { return bad("cannot import private component stores") }
+    if !seed_records() { return bad("cannot import operator audit or archived configurations") }
+    REVISION = 1
+    SOURCES.deployed.extend(&config.SOURCE)
+    DEPLOYED_HASH = sha256.digest_of(&SOURCES.deployed)
+    HASHES.committed = HASHES.candidate
+    true
+}
+
+pub async fn seed_instance() -> bool {
+    if !seed_application() { return false }
+    if !prepare_recovery(&NEXT.store, true) { return false }
+    if !await seed_templates() { discard_prepared(); return bad("cannot import the local template tree") }
+    let dest = NEXT.store
+    let group = NEXT.group
+    if !publish_survivor(&dest, &group, true) { return false }
+    if !cache_deployment() { return bad("cluster created, but the launch copy could not be saved") }
+    fmt.println("Initialized cluster {} at {} from {}. Start this peer with bootstrap = false.", &group, &dest, &config.PATH)
+    true
+}

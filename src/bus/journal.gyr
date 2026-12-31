@@ -1,0 +1,78 @@
+// Charged sizes include the fixed record header as well as subject, reply
+// and payload bytes. Empty streams allocate no message pages.
+use cluster
+
+const OVERHEAD: usize = 32
+const AGGREGATE: usize = 512 * 1024 * 1024
+
+struct Record {
+    subject: [u8; ..SUBJECT], reply: [u8; ..SUBJECT],
+    time: u64, offset: usize, size: usize,
+}
+
+struct Journal {
+    first: u64, next: u64, written: usize, size: usize, occupied: usize,
+    slots: usize, capacity: usize, bank: usize, consumers: usize, pending: usize, anchor: usize,
+}
+const BLANK: Journal = Journal { first: 0, next: 0, written: 0, size: 0, occupied: 0, slots: 0, capacity: 0, bank: 0, consumers: 0, pending: 0, anchor: 0 }
+static var LOG: [Journal; STORES + 1] = [BLANK; STORES + 1]
+
+fn reset_journal(index: usize) {
+    let s = &mut LOG[index]
+    if s.first != 0 { clear_ring(s.bank); clear_blocks(s.bank) }
+    clear_consumers(s)
+    let bank = if s.first == 0 { index } else { s.bank }
+    s = BLANK
+    s.bank = bank
+    s.first = 1
+    s.next = 1
+}
+
+// Only durable Raft state participates in the Raft image budget. Charge
+// the widest possible serialized headers as well as payloads and cursors.
+fn replica_room(index: usize, extra: usize, metadata: bool = false) -> bool {
+    if !INITIALIZED || index >= LIVE.retained.len() || !replicated(index) { return true }
+    if RESTORING_STREAMS || cluster.external_payloads() { return true }
+    let advanced = cluster.advanced_streams()
+    if !advanced && metadata { return true }
+    var total = extra
+    for j in 0..LIVE.retained.len() {
+        if !replicated(j) { continue }
+        let s = &LOG[j]
+        total += s.occupied
+        if advanced { total += 128 + s.consumers * CONSUMER_SIZE + s.pending * 20 }
+    }
+    if advanced { total <= AGGREGATE } else { total <= 256 * 1024 * 1024 }
+}
+
+// Never evict another stream to satisfy a publication. Decide the full set
+// of evictions first so refusal leaves cursors and deliveries unchanged.
+fn make_room(index: usize, rule: &Retention, needed: usize) -> bool {
+    let s = &mut LOG[index]
+    if needed > rule.size || s.next >= MAX_SEQUENCE { return false }
+    var used = s.occupied + needed
+    var payload = s.size
+    var first = s.first
+    while s.next - first >= rule.records as u64 || used > rule.size {
+        let item = record_at(index, first)
+        used -= item.size + item.subject.len() + item.reply.len() + OVERHEAD
+        payload -= item.size
+        first += 1
+    }
+    if used > s.occupied && !replica_room(index, used - s.occupied) { return false }
+    s.slots = rule.records
+    s.capacity = rule.size
+    if !materialize(s, needed, first) { return false }
+    if first != s.first {
+        // Absolute chunk alignment makes every complete group left in
+        // the middle of a stream reusable after an eviction.
+        if rule.lane == REPLICA_LANE && cluster.external_payloads() {
+            s.anchor = (s.anchor + s.occupied + needed - used) % CHUNK
+        }
+        advance_consumers(s, first, false)
+        s.first = first
+        s.size = payload
+        s.occupied = used - needed
+    }
+    true
+}

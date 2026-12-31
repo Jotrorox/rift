@@ -8,7 +8,7 @@ import java.util.UUID;
 
 /**
  * The flattened, ranked view of one player that the proxy compiles and every backend evaluates:
- * the payload of {@code rift.perms.update.<uuid>} and the reply to {@code rift.perms.subject.get}.
+ * the reply to {@code rift.perms.subject.get}.
  * Rank 0 is the player's own nodes, then 1, 2, ... per group in precedence order.
  *
  * @param revision the store revision it was built from
@@ -26,7 +26,7 @@ public record CompiledSubject(
         List<Entry> entries,
         List<Decoration> prefix,
         List<Decoration> suffix,
-        List<MetaEntry> meta) {
+        List<MetaEntry> meta) implements RuleSet {
     public CompiledSubject {
         Objects.requireNonNull(uuid, "uuid");
         Objects.requireNonNull(primaryGroup, "primaryGroup");
@@ -110,7 +110,7 @@ public record CompiledSubject(
         }
     }
 
-    /** @return the number of items in all four lists, which the proxy caps at 4096 */
+    /** @return the number of items in all four lists, including inherited entries */
     public int size() {
         return entries.size() + prefix.size() + suffix.size() + meta.size();
     }

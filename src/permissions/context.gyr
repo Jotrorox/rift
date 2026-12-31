@@ -1,0 +1,237 @@
+// Canonical pairs use a separator that cannot occur inside a value.
+// Spaces are data. Only the command parser interprets argument quoting.
+use mem
+use str
+use str.utf8
+
+struct Context { data: Blob, count: usize }
+const GLOBAL: Context = Context { data: EMPTY_BLOB, count: 0 }
+
+fn builder(pool: usize) -> Context {
+    Context { data: Blob { pool: pool as u32, ..EMPTY_BLOB }, count: 0 }
+}
+
+fn reserved(key: &[u8]) -> bool {
+    equal(key, "server") || equal(key, "group") || equal(key, "world") ||
+        equal(key, "gamemode") || equal(key, "dimension")
+}
+
+fn context_key(key: &[u8]) -> bool {
+    if key.len() == 0 || key.len() > MAX_NAME { return false }
+    for c in key {
+        if !(str.is_alnum(c) || c == b'.' || c == b'_' || c == b'-' || c == b':') { return false }
+    }
+    true
+}
+
+fn valid_context_value(value: &[u8]) -> bool {
+    if value.len() == 0 || value.len() > MAX_TEXT || !utf8.valid(value) { return false }
+    var chars = utf8.chars(value)
+    while let Some(c) = chars.next() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 61 || c == 59 { return false }
+    }
+    true
+}
+
+fn context_limit(ctx: &Context) -> usize {
+    let pool = ctx.data.pool as usize
+    if pool == ACTIVE_POOL || pool == ACTOR_POOL { ACTIVE_PAIRS } else if pool == TARGET_POOL { ACTIVE_PAIRS + MAX_PAIRS } else { MAX_PAIRS }
+}
+
+fn pair_end(data: &[u8], start: usize) -> usize {
+    var end = start
+    while end < data.len() && data[end] != 10 { end += 1 }
+    end
+}
+
+// Return the insertion point before changing the mapping. A duplicate
+// has no effect, a conflicting reserved key makes this path unusable.
+fn pair_position(old: &[u8], pair: &[u8], key_len: usize, single: bool) -> Option<usize> {
+    var at: usize = 0
+    while at < old.len() {
+        let end = pair_end(old, at)
+        let p = &old[at..end]
+        if equal(p, pair) { return Some(NO) }
+        if single && str.starts_with(p, &pair[0..key_len + 1]) { return None }
+        if !str.less(p, pair) { break }
+        at = end + 1
+    }
+    Some(at)
+}
+
+// Only the transient row of the corresponding parser can be overwritten.
+// Store images, actor proofs and compiled paths never share this row.
+fn add_context(ctx: &mut Context, key: &[u8], value: &[u8]) -> bool {
+    if !context_key(key) || !valid_context_value(value) { return false }
+    var pair: [u8; ..321] = []
+    for c in key { pair.push(str.lower(c)) }
+    pair.push(b'=')
+    for c in value { pair.push(str.lower(c)) }
+    let k = &pair[0..key.len()]
+    if (equal(k, "server") || equal(k, "world")) && str.eq_ignore_case(value, "global") { return true }
+    let pool = ctx.data.pool as usize
+    if ctx.count == 0 {
+        ctx.data = match save_bytes(pool, &pair) { Some(b) => b, None => { ctx.count = NO; return false } }
+        ctx.count = 1
+        return true
+    }
+    var rows = take_payloads()
+    let position = pair_position(payload_data(&rows, ctx.data), &pair, key.len(), reserved(k))
+    let at = match position { Some(i) => i, None => { PAYLOADS = Some(rows); return false } }
+    if at == NO { PAYLOADS = Some(rows); return true }
+    if ctx.count >= context_limit(ctx) { ctx.count = NO; PAYLOADS = Some(rows); return false }
+    var buf = mem.empty<u8>()
+    mem.swap_row(&mut rows, pool, &mut buf)
+    let size = mem.len(&buf)
+    let extra = pair.len() + 1
+    let ok = mem.try_extend_zeroed(&mut buf, extra).is_ok()
+    if ok {
+        let bytes = mem.values_mut(&mut buf)
+        if at > size { bytes[size] = 10 } else {
+            for i in (at..size).rev() { bytes[i + extra] = bytes[i] }
+            bytes[at + pair.len()] = 10
+        }
+        for i in 0..pair.len() { bytes[at + i] = pair[i] }
+        ctx.data.size = (size + extra) as u32
+    }
+    mem.swap_row(&mut rows, pool, &mut buf)
+    PAYLOADS = Some(rows)
+    let _ = mem.release(buf)
+    if !ok { ctx.count = NO; return false }
+    ctx.count += 1
+    true
+}
+
+fn add_pair(ctx: &mut Context, pair: &[u8]) -> bool {
+    if equal(pair, "global") { return true }
+    if let Some((key, value)) = str.split_once(pair, b'=') { return add_context(ctx, key, value) }
+    false
+}
+
+// Both inputs are already canonical. Merge them in one pass so a backend
+// report or inheritance edge does not reinsert every pair individually.
+// The grant check gives keys in the requested destination precedence over
+// every live value of that key. Other callers require a satisfiable union.
+fn combine_pairs(a: &[u8], b: &[u8], var count: usize, requested: bool, out: &mut [u8; >..]) -> Option<usize> {
+    var i: usize = 0
+    var j: usize = 0
+    while i < a.len() && j < b.len() {
+        let end = pair_end(a, i)
+        let tail = pair_end(b, j)
+        let x = &a[i..end]
+        let y = &b[j..tail]
+        let key = str.find(x, b'=').unwrap()
+        if str.starts_with(y, &x[0..key + 1]) {
+            if requested || equal(x, y) {
+                j = tail + 1
+                count -= 1
+                continue
+            }
+            if reserved(&x[0..key]) { return None }
+        }
+        if str.less(x, y) {
+            out.extend(x)
+            i = end + 1
+        } else {
+            out.extend(y)
+            j = tail + 1
+        }
+        out.push(10)
+    }
+    if i < a.len() { out.extend(&a[i..a.len()]) }
+    if j < b.len() { out.extend(&b[j..b.len()]) }
+    Some(count)
+}
+
+fn merge(ctx: &mut Context, other: &Context, compiled: bool = false) -> bool {
+    if other.count == 0 { return true }
+    let pool = if compiled { COMBINED_POOL } else { ctx.data.pool as usize }
+    var bytes: [u8; >..] = []
+    var count = other.count
+    if ctx.count == 0 {
+        load_bytes(other.data, &mut bytes)
+    } else {
+        let rows = take_payloads()
+        let combined_pairs = combine_pairs(payload_data(&rows, ctx.data), payload_data(&rows, other.data),
+            ctx.count + other.count, pool == TARGET_POOL, &mut bytes)
+        PAYLOADS = Some(rows)
+        count = match combined_pairs { Some(n) => n, None => return false }
+    }
+    // The pair quota belongs to a single direct node. The effective
+    // requirements of several valid edges may exceed that quota.
+    if !compiled && count > context_limit(ctx) { ctx.count = NO; return false }
+    ctx.data = match save_bytes(pool, &bytes) { Some(b) => b, None => { ctx.count = NO; return false } }
+    ctx.count = count
+    true
+}
+
+fn merge_path(ctx: &mut Context, other: &Context) -> bool {
+    if other.count == 0 || subset(other, ctx) { return true }
+    if ctx.count == 0 || subset(ctx, other) {
+        ctx.data = other.data
+        ctx.count = other.count
+        return true
+    }
+    if !merge(ctx, other, true) { return false }
+    if !retain_blob(COMPILED_POOL, &mut ctx.data) { ctx.count = NO; return false }
+    true
+}
+
+fn contains_pairs(required: &[u8], active: &[u8]) -> bool {
+    var a: usize = 0
+    var b: usize = 0
+    while a < required.len() {
+        let end = pair_end(required, a)
+        let p = &required[a..end]
+        loop {
+            if b >= active.len() { return false }
+            let tail = pair_end(active, b)
+            let item = &active[b..tail]
+            b = tail + 1
+            if equal(item, p) { break }
+            if !str.less(item, p) { return false }
+        }
+        a = end + 1
+    }
+    true
+}
+
+fn subset(a: &Context, b: &Context) -> bool {
+    if a.count == 0 { return true }
+    if a.count > b.count { return false }
+    let rows = take_payloads()
+    let found = contains_pairs(payload_data(&rows, a.data), payload_data(&rows, b.data))
+    PAYLOADS = Some(rows)
+    found
+}
+
+fn context_less(a: &Context, b: &Context) -> bool {
+    if a.count == 0 || b.count == 0 { return a.count == 0 && b.count > 0 }
+    let rows = take_payloads()
+    let less = str.less(payload_data(&rows, a.data), payload_data(&rows, b.data))
+    PAYLOADS = Some(rows)
+    less
+}
+
+fn context_world(ctx: &Context) -> bool {
+    if ctx.count == 0 { return false }
+    let rows = take_payloads()
+    let text = payload_data(&rows, ctx.data)
+    let scoped = str.contains(text, "dimension=") || str.contains(text, "gamemode=")
+    PAYLOADS = Some(rows)
+    scoped
+}
+
+fn describe_context(ctx: &Context, out: &mut [u8; >..]) {
+    var text: [u8; >..] = []
+    load_bytes(ctx.data, &mut text)
+    var it = str.lines(&text)
+    var first_pair = true
+    while let Some(pair) = it.next() {
+        if !first_pair { out.push(32) }
+        first_pair = false
+        if str.find(pair, 32).is_some() || str.find(pair, b'"').is_some() || str.find(pair, b'\\').is_some() {
+            quote(out, pair)
+        } else { out.extend(pair) }
+    }
+}

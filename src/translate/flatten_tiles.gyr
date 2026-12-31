@@ -1,0 +1,201 @@
+// The block state owns the colour, rotation, note or flower in 1.13.
+// 1.12 stores those values in a named compound at the same position.
+use str
+
+const FLATTEN_SKULL: u8 = 4
+const FLATTEN_POT: u8 = 5
+const FLATTEN_BANNER: u8 = 6
+const FLATTEN_BED: u8 = 11
+const FLATTEN_NOTE: u8 = 25
+
+struct FlattenTile {
+    tag: Field,
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: u8,
+}
+
+fn flatten_special(state: u16) -> u8 {
+    if state >= 748 && state < 1004 { return FLATTEN_BED }
+    if state >= 6854 && state < 7174 { return FLATTEN_BANNER }
+    if state >= 5447 && state < 5567 { return FLATTEN_SKULL }
+    if state >= 5265 && state < 5287 { return FLATTEN_POT }
+    if state >= 248 && state < 748 { return FLATTEN_NOTE }
+    0
+}
+
+fn flatten_tag_number(r: &mut Reader, f: Field, key: &[u8], fallback: i32 = 0) -> i32 {
+    let child = flatten_child(r, f, key)
+    flatten_numeric(r, child, fallback)
+}
+
+fn flatten_tile_id(name: &[u8], fallback: u8) -> u8 {
+    if flatten_equal(name, "bed") { return FLATTEN_BED }
+    if flatten_equal(name, "banner") { return FLATTEN_BANNER }
+    if flatten_equal(name, "skull") { return FLATTEN_SKULL }
+    if flatten_equal(name, "flower_pot") { return FLATTEN_POT }
+    if flatten_equal(name, "noteblock") { return FLATTEN_NOTE }
+    fallback
+}
+
+fn flatten_read_tile(r: &mut Reader) -> FlattenTile {
+    let f = flatten_tag(r)
+    if f.kind != 10 { r.bad = true }
+    let x = flatten_tag_number(r, f, "x")
+    let y = flatten_tag_number(r, f, "y", -1)
+    let z = flatten_tag_number(r, f, "z")
+    let name = flatten_child(r, f, "id")
+    let kind = flatten_tile_id(flatten_bare(field_text(r, name)), 0)
+    FlattenTile { tag: f, x: x, y: y, z: z, kind: kind }
+}
+
+// Flower-pot contents are in protocol 393 state order from empty to cactus.
+static FLATTEN_CONTENTS: [&flash [u8]; 22] = [
+    "air", "sapling", "sapling", "sapling", "sapling", "sapling", "sapling",
+    "tallgrass", "yellow_flower", "red_flower", "red_flower", "red_flower", "red_flower",
+    "red_flower", "red_flower", "red_flower", "red_flower", "red_flower", "red_mushroom",
+    "brown_mushroom", "deadbush", "cactus",
+]
+const FLATTEN_POT_DATA: [u8; 22] = [0, 0, 1, 2, 3, 4, 5, 2, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
+
+fn flatten_apply_tile(r: &mut Reader, tag: Field, state: u16, kind: u8) -> u16 {
+    if kind == 0 || flatten_special(state) != kind { return state }
+    match kind {
+        FLATTEN_BED => {
+            let color = flatten_tag_number(r, tag, "color", 14)
+            748 + ((color as u16 & 15) * 16) + (state - 748) % 16
+        }
+        FLATTEN_BANNER => {
+            let color = 15 - (flatten_tag_number(r, tag, "Base") as u16 & 15)
+            if state < 7110 { 6854 + color * 16 + (state - 6854) % 16 } else { 7110 + color * 4 + (state - 7110) % 4 }
+        }
+        FLATTEN_SKULL => {
+            let skull = flatten_tag_number(r, tag, "SkullType")
+            let base: u16 = if skull >= 0 && skull < 6 { 5447 + skull as u16 * 20 } else { 5447 }
+            let side = (state - 5447) % 20
+            if side < 4 { base + side } else { base + 4 + (flatten_tag_number(r, tag, "Rot") as u16 & 15) }
+        }
+        FLATTEN_POT => {
+            let item = flatten_child(r, tag, "Item")
+            let name = if item.kind == 8 { flatten_bare(field_text(r, item)) } else {
+                flatten_name(FLATTEN_LEGACY_ITEM, flatten_numeric(r, item))
+            }
+            let data = flatten_tag_number(r, tag, "Data")
+            for i in 0..22 {
+                if flatten_equal(name, FLATTEN_CONTENTS[i]) && data == FLATTEN_POT_DATA[i] as i32 { return 5265 + i as u16 }
+            }
+            5265
+        }
+        FLATTEN_NOTE => {
+            let note = flatten_tag_number(r, tag, "note").max(0).min(24) as u16
+            let active = flatten_tag_number(r, tag, "powered") != 0
+            248 + (state - 248) / 50 * 50 + note * 2 + (if active { 0 } else { 1 })
+        }
+        _ => state,
+    }
+}
+
+fn flatten_tag_int(out: &mut [u8; >..], key: &[u8], n: i32) {
+    tag_name(out, 3, key)
+    put_bits(out, n as u32)
+}
+
+fn flatten_tile_fields(out: &mut [u8; >..], state: u16, kind: u8) {
+    if kind != flatten_special(state) { return }
+    match kind {
+        FLATTEN_BED => flatten_tag_int(out, "color", ((state - 748) / 16) as i32),
+        FLATTEN_BANNER => {
+            let color = if state < 7110 { (state - 6854) / 16 } else { (state - 7110) / 4 }
+            flatten_tag_int(out, "Base", 15 - color as i32)
+        }
+        FLATTEN_SKULL => {
+            let side = (state - 5447) % 20
+            tag_name(out, 1, "SkullType")
+            out.push(((state - 5447) / 20) as u8)
+            tag_name(out, 1, "Rot")
+            out.push(if side < 4 { 0 } else { (side - 4) as u8 })
+        }
+        FLATTEN_POT => {
+            let i = (state - 5265) as usize
+            tag_name(out, 8, "Item")
+            flatten_name_tag(out, FLATTEN_CONTENTS[i])
+            flatten_tag_int(out, "Data", FLATTEN_POT_DATA[i] as i32)
+        }
+        FLATTEN_NOTE => {
+            tag_name(out, 1, "note")
+            out.push(((state - 248) % 50 / 2) as u8)
+            put_flag(out, "powered", state % 2 == 0)
+        }
+        _ => {}
+    }
+}
+
+fn flatten_tile_name(kind: u8) -> &[u8] {
+    match kind {
+        FLATTEN_BED => "minecraft:bed",
+        FLATTEN_BANNER => "minecraft:banner",
+        FLATTEN_SKULL => "minecraft:skull",
+        FLATTEN_POT => "minecraft:flower_pot",
+        _ => "minecraft:noteblock",
+    }
+}
+
+fn flatten_new_tile(out: &mut [u8; >..], x: i32, y: i32, z: i32, state: u16) {
+    let kind = flatten_special(state)
+    out.extend(&[10, 0, 0])
+    name_field(out, "id", flatten_tile_name(kind))
+    flatten_tag_int(out, "x", x)
+    flatten_tag_int(out, "y", y)
+    flatten_tag_int(out, "z", z)
+    flatten_tile_fields(out, state, kind)
+    out.push(0)
+}
+
+fn flatten_tile_key(kind: u8, name: &[u8]) -> bool {
+    match kind {
+        FLATTEN_BED => flatten_equal(name, "color"),
+        FLATTEN_BANNER => flatten_equal(name, "Base"),
+        FLATTEN_SKULL => flatten_equal(name, "SkullType") || flatten_equal(name, "Rot"),
+        FLATTEN_POT => flatten_equal(name, "Item") || flatten_equal(name, "Data"),
+        FLATTEN_NOTE => flatten_equal(name, "note") || flatten_equal(name, "powered"),
+        _ => false,
+    }
+}
+
+fn flatten_write_tile(r: &mut Reader, tag: Field, kind: u8, state: u16) {
+    if tag.kind != 10 { r.out.push(0); return }
+    let old = r.source == 340
+    r.out.extend(&r.bytes[tag.start..tag.value])
+    r.at = tag.value
+    while !r.bad && r.at < tag.stop {
+        let f = flatten_tag(r)
+        if f.kind == 0 { break }
+        let name = field_key(r, f)
+        if (old || flatten_special(state) == kind) && flatten_tile_key(kind, name) { continue }
+        if f.kind == 9 && r.bytes[f.value] == 10 &&
+            (kind == FLATTEN_BANNER && flatten_equal(name, "Patterns") || flatten_equal(name, "Items")) {
+            let nested = flatten_equal(name, "Items")
+            r.at = f.value + 1
+            let n = int32(r)
+            if n < 0 { r.bad = true; return }
+            r.out.extend(&r.bytes[f.start..r.at])
+            for _i in 0..n {
+                let entry = flatten_list_entry(r)
+                if r.bad { return }
+                if nested { flatten_inner_item(r, entry) } else { flatten_pattern(r, entry) }
+                r.at = entry.stop
+            }
+        } else if f.kind == 8 && name.len() == 5 && str.starts_with(name, "Text") && name[4] >= b'1' && name[4] <= b'4' {
+            tag_name(r.out, 8, name)
+            flatten_locale_text(r, field_text(r, f), true)
+        } else if f.kind == 8 && flatten_equal(name, "CustomName") {
+            tag_name(r.out, 8, "CustomName")
+            flatten_text(r, field_text(r, f), old, true)
+        } else { flatten_copy(r, f) }
+        r.at = f.stop
+    }
+    if !old { flatten_tile_fields(r.out, state, kind) }
+    r.out.push(0)
+    r.at = tag.stop
+}

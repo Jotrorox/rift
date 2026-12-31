@@ -1,0 +1,8 @@
+# The Compose configuration directory can contain credentials and private keys.
+# BuildKit only needs the release executables from the distribution root.
+**
+!rift
+!rift-component
+!rift-database
+!rift-luajit
+!RiftPerms-*.jar

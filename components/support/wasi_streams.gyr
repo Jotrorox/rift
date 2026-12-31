@@ -1,0 +1,207 @@
+// WASI I/O resources share their native descriptor until the last stream
+// or descriptor is dropped. A guest receives only opaque resource IDs.
+use hal.host
+use os.clock
+use os.sys
+use str
+use wasm
+
+fn host_stream_read(c: &mut Context, p: &mut Preview, slot: usize, buf: &mut [u8], blocking: bool) -> Result<usize, i32> {
+    let h = p.handles[slot]
+    let handle = HOST_FDS[h.fd]
+    if buf.len() == 0 { return Ok(0) }
+    if handle.kind == FILE {
+        let n = host_file_read(h.fd, buf, h.pos)?
+        p.handles[slot].pos += n as u64
+        if n == 0 { return Err(BADF) }
+        return Ok(n)
+    }
+    if handle.kind == SOCKET {
+        if c.nodes[c.fds[h.fd].ino].shutdown & 1 != 0 { return Err(BADF) }
+        loop {
+            let fd = host.fd_from_raw(handle.raw)
+            let result = sys.read(&fd, buf)
+            let _ = host.fd_into_raw(fd)
+            match result {
+                Ok(0) => return Err(BADF),
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    if e.code == sys.EINTR { continue }
+                    if e.code != sys.EAGAIN { return Err(IO) }
+                    if !blocking { return Ok(0) }
+                    clock.sleep(1.ms())
+                }
+            }
+        }
+    }
+    let node = c.nodes[c.fds[h.fd].ino]
+    let at = stream_offset(c, &h)
+    if at >= node.len { return Err(BADF) }
+    let n = buf.len().min(node.len - at)
+    copy(buf, 0, &c.data[node.base + at..node.base + at + n])
+    stream_consume(c, p, slot, n)
+    Ok(n)
+}
+
+fn host_stream_write(c: &mut Context, p: &mut Preview, slot: usize, bytes: &[u8]) -> bool {
+    let h = p.handles[slot]
+    let handle = HOST_FDS[h.fd]
+    if handle.kind == 0 {
+        let ino = c.fds[h.fd].ino
+        let dest = if h.flags == 3 { c.nodes[ino].peer } else { ino }
+        if dest >= c.nodes.len() { return false }
+        let size = c.nodes[dest].len
+        let off = if h.flags == 1 { h.pos as usize } else { size }
+        if off > c.storage || bytes.len() > c.storage - off { return false }
+        if off + bytes.len() > size && resize(c, dest, off + bytes.len()).is_err() { return false }
+        let base = c.nodes[dest].base + off
+        copy(mutable_bytes(c), base, bytes)
+        if h.flags == 1 { p.handles[slot].pos += bytes.len() as u64 }
+        c.nodes[dest].modified = c.now
+        return true
+    }
+    var at: usize = 0
+    while at < bytes.len() {
+        let tail = &bytes[at..bytes.len()]
+        if handle.kind == FILE {
+            let n = host_file_write(h.fd, tail, h.pos + at as u64, h.flags == 2).unwrap_or(0)
+            if n == 0 { return false }
+            at += n
+        } else {
+            let fd = host.fd_from_raw(handle.raw)
+            let result = sys.send(&fd, tail)
+            let _ = host.fd_into_raw(fd)
+            match result {
+                Ok(0) => return false,
+                Ok(n) => { at += n }
+                Err(e) => {
+                    if e.code == sys.EINTR { continue }
+                    if e.code != sys.EAGAIN { return false }
+                    clock.sleep(1.ms())
+                }
+            }
+        }
+    }
+    if h.flags == 1 { p.handles[slot].pos += at as u64 }
+    true
+}
+
+fn host_stream(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, slot: usize, name: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    let h = p.handles[slot]
+    let m = p2_mem(p, vm)
+    let blocking = str.contains(name, ".blocking-")
+    let skip = str.ends_with(name, "skip")
+    let splice = str.ends_with(name, "splice")
+    var buf: [u8; 65536] = [0; 65536]
+    if h.kind == P2_INPUT || splice {
+        let source = if splice { p2_handle(p, a[1], P2_INPUT)? } else { slot }
+        let dst = if splice { a[3] } else { a[2] }
+        let n = (if splice { a[2] } else { a[1] }).min(buf.len())
+        if !valid(c, p.handles[source].fd) { return stream_failure(p, m, dst, true, true) }
+        let size = match host_stream_read(c, p, source, &mut buf[0..n], blocking) {
+            Ok(size) => size,
+            Err(e) => return stream_failure(p, m, dst, skip || splice, e == BADF),
+        }
+        p2_spend(c, size)?
+        if splice && !host_stream_write(c, p, slot, &buf[0..size]) { return stream_failure(p, m, dst, true, false) }
+        if skip || splice {
+            m[dst] = 0
+            put(m, dst + 8, 8, size)
+        } else {
+            let ptr = p2_alloc(p, vm, 1, size)?
+            let mem = p2_mem(p, vm)
+            copy(mem, ptr, &buf[0..size])
+            mem[dst] = 0
+            put(mem, dst + 4, 4, ptr)
+            put(mem, dst + 8, 4, size)
+        }
+        return Ok(wasm.UNIT)
+    }
+    if str.ends_with(name, ".check-write") {
+        let handle = HOST_FDS[h.fd]
+        let ready = handle.kind != SOCKET || host_ready(handle.raw, true)
+        let permit: usize = if ready { 16384 } else { 0 }
+        p.handles[slot].extra = permit
+        m[a[1]] = 0
+        put(m, a[1] + 8, 8, permit)
+        return Ok(wasm.UNIT)
+    }
+    if str.ends_with(name, ".flush") || str.ends_with(name, ".blocking-flush") { m[a[1]] = 0; return Ok(wasm.UNIT) }
+    let zeroes = str.ends_with(name, "zeroes") || str.ends_with(name, "zeroes-and-flush")
+    let dst = if zeroes { a[2] } else { a[3] }
+    let n = if zeroes { a[1] } else { a[2] }
+    if !blocking && n > h.extra { return Err(wasm.Error.Host) }
+    p.handles[slot].extra = 0
+    p2_spend(c, n)?
+    if zeroes {
+        var left = n
+        while left > 0 {
+            let part = left.min(buf.len())
+            if !host_stream_write(c, p, slot, &buf[0..part]) { return stream_failure(p, m, dst, false, false) }
+            left -= part
+        }
+    } else {
+        p2_check(m, a[1], n)?
+        if !host_stream_write(c, p, slot, &m[a[1]..a[1] + n]) { return stream_failure(p, m, dst, false, false) }
+    }
+    m[dst] = 0
+    Ok(wasm.UNIT)
+}
+
+fn host_poll_ready(c: &Context, p: &Preview, poll: P2Handle) -> bool {
+    if poll.fd == NONE || poll.fd == 0 || poll.fd > p.handles.len() { return poll.pos <= c.now }
+    let h = p.handles[poll.fd - 1]
+    if (h.kind == P2_INPUT || h.kind == P2_OUTPUT) && h.fd < MAX_FDS && HOST_FDS[h.fd].kind == SOCKET {
+        return host_ready(HOST_FDS[h.fd].raw, h.kind == P2_OUTPUT)
+    }
+    if h.kind == P2_TCP || h.kind == P2_DGRAM_IN || h.kind == P2_DGRAM_OUT {
+        let raw = HOST_SOCKETS[h.extra]
+        if raw == -1 { return true }
+        let state = c.sockets[h.extra].state
+        if h.kind == P2_TCP && state != ACCEPTING && state != CONNECTING { return true }
+        return host_ready(raw, h.kind == P2_DGRAM_OUT || state == CONNECTING)
+    }
+    true
+}
+
+// Honor guest clock subscriptions alongside real socket readiness. The
+// runner has no asynchronous executor. The parent stays independently
+// responsive and can cancel the entire exchange at its deadline.
+fn host_poll(c: &mut Context, p: &mut Preview, vm: &mut wasm.VM, name: &[u8], a: &[usize; 16]) -> Result<wasm.Value, wasm.Error> {
+    if !str.eq(name, "poll") {
+        let slot = p2_handle(p, a[0], P2_POLL)?
+        let h = p.handles[slot]
+        if str.eq(name, "[method]pollable.ready") { return Ok(wasm.i32_value(if host_poll_ready(c, p, h) { 1 } else { 0 })) }
+        if str.eq(name, "[method]pollable.block") {
+            while !host_poll_ready(c, p, h) {
+                let start = clock.monotonic_ns()
+                clock.sleep(1.ms())
+                c.now = advance(c.now, clock.monotonic_ns() - start)
+            }
+        } else { p.handles[slot].kind = 0 }
+        return Ok(wasm.UNIT)
+    }
+    let count = a[1]
+    if count == 0 || count > 65536 { return Err(wasm.Error.Limit) }
+    p2_spend(c, count * 8)?
+    let m = p2_mem(p, vm)
+    p2_check(m, a[0], count * 4)?
+    p2_check(m, a[2], 8)?
+    var ready: [usize; >..] = []
+    loop {
+        for j in 0..count {
+            let i = p2_handle(p, get(m, a[0] + j * 4, 4), P2_POLL)?
+            if host_poll_ready(c, p, p.handles[i]) { ready.push(j) }
+        }
+        if ready.len() != 0 { break }
+        let start = clock.monotonic_ns()
+        clock.sleep(1.ms())
+        c.now = advance(c.now, clock.monotonic_ns() - start)
+    }
+    let ptr = p2_alloc(p, vm, 4, ready.len() * 4)?
+    let mem = p2_mem(p, vm)
+    for j, index in ready { put(mem, ptr + 4 * j, 4, index) }
+    put(mem, a[2], 4, ptr)
+    put(mem, a[2] + 4, 4, ready.len())
+    Ok(wasm.UNIT)
+}

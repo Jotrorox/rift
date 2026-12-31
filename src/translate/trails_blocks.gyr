@@ -1,0 +1,192 @@
+// The 763 and 764 reports differ in just two stretches. Seven pairs of
+// skulls acquired a powered bit. Barrier acquired waterlogged. Choose the
+// unpowered, dry variants for states from the older world.
+fn trails_state(source: i32, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    if id < 8827 { return id }
+    if source == 763 {
+        if id < 8967 {
+            let group = (id - 8827) / 20
+            let local = (id - 8827) % 20
+            let base = 8827 + group * 40
+            return if local < 16 { base + 16 + local } else { base + local * 2 + 1 }
+        }
+        if id < 10225 { return id + 140 }
+        if id < 24135 { return id + 141 }
+    } else {
+        if id < 9107 {
+            let group = (id - 8827) / 40
+            let local = (id - 8827) % 40
+            let base = 8827 + group * 20
+            return if local < 32 { base + local % 16 } else { base + local / 2 }
+        }
+        if id < 10366 { return id - 140 }
+        if id < 24276 { return id - 141 }
+    }
+    -1
+}
+
+fn trails_block(r: &mut Reader) {
+    let pos = r.at
+    let id = vint(r)
+    let mapped = trails_state(r.source, id)
+    if mapped < 0 { r.bad = true } else if mapped != id { replace_id(r, pos, mapped) }
+}
+
+// Network roots lose their name. Nested tags are still named. TAG_End
+// encodes an absent root and never carries a length.
+fn trails_nbt(r: &mut Reader) {
+    let start = r.at
+    nbt(r, r.source == 763)
+    if r.bad || r.bytes[start] == 0 { return }
+    flush_to(r, start + 1)
+    if r.source == 763 {
+        let n = (r.bytes[start + 1] as usize) * 256 + r.bytes[start + 2] as usize
+        r.mark = start + 3 + n
+    } else { r.out.extend(&[0, 0]) }
+}
+
+fn trails_block_entity(r: &mut Reader) {
+    let id = vint(r)
+    if id < 0 || id >= 41 { r.bad = true; return }
+    trails_nbt(r)
+}
+
+// Single-value containers have a zero long count. Local palettes can
+// change encoded length when a translated state crosses a VarInt boundary.
+// Direct palettes pack four 15-bit blocks into each big-endian long.
+fn trails_palette(r: &mut Reader, blocks: bool) -> usize {
+    let sent = byte(r) as usize
+    if sent == 0 {
+        if blocks { trails_block(r) } else if vint(r) < 0 { r.bad = true }
+        if vint(r) != 0 { r.bad = true }
+        return if blocks { 1 } else { 0 }
+    }
+    let direct = sent > (if blocks { 8 } else { 3 })
+    if sent > 32 || direct && blocks && sent != 15 { r.bad = true; return 0 }
+    let width: usize = if blocks && sent < 4 { 4 } else { sent }
+    if !direct {
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true }
+        for _i in 0..n {
+            if blocks { trails_block(r) } else if vint(r) < 0 { r.bad = true }
+            if r.bad { return 0 }
+        }
+    }
+    let size: usize = if blocks { 4096 } else { 64 }
+    let step = 64 / width
+    let words = count(r)
+    if words != (size + step - 1) / step || words > (r.end - r.at) / 8 {
+        r.bad = true
+        return 0
+    }
+    if !blocks || !direct { skip(r, words * 8); return 0 }
+    for _i in 0..words {
+        let pos = r.at
+        let bits = block_position(r)
+        var mapped: u64 = 0
+        for j in 0..4 {
+            let shift = (j * 15) as u64
+            let id = trails_state(r.source, ((bits >> shift) & 32767) as i32)
+            if id < 0 { r.bad = true; return 0 }
+            mapped |= (id as u64) << shift
+        }
+        if mapped != bits {
+            for j in 0..8 { r.bytes[pos + j] = (mapped >> ((7 - j) * 8) as u64) as u8 }
+        }
+    }
+    0
+}
+
+fn trails_light(r: &mut Reader) {
+    var counts: [usize; 2] = [0; 2]
+    var occupied: [u64; 128] = [0; 128]
+    for i in 0..4 {
+        for j in 0..count(r, 64) {
+            var word = block_position(r)
+            if r.bad { return }
+            if i < 2 {
+                occupied[i * 64 + j] = word
+                while word != 0 { counts[i] += 1; word &= word - 1 }
+            } else if word & occupied[(i - 2) * 64 + j] != 0 { r.bad = true; return }
+        }
+    }
+    for i in 0..2 {
+        if count(r, 4096) != counts[i] { r.bad = true; return }
+        for _j in 0..counts[i] {
+            if count(r, 2048) != 2048 { r.bad = true; return }
+            skip(r, 2048)
+        }
+    }
+}
+
+fn trails_chunk(r: &mut Reader) {
+    skip(r, 8)
+    if r.at >= r.end || r.bytes[r.at] != 10 { r.bad = true; return }
+    trails_nbt(r)
+    let start = r.at
+    let size = count(r)
+    let pos = reserve(r, start)
+    let end = r.end
+    r.end = r.at + size
+    var padding: usize = 0
+    var sections: usize = 0
+    while !r.bad && r.at < r.end {
+        // Vanilla 763 sizes a palette's length prefix by the number of
+        // entries instead of the number of packed longs, leaving zeroes
+        // at the end of the chunk data buffer.
+        if r.source == 763 && r.end - r.at == padding && all_zero(&r.bytes[r.at..r.end]) {
+            flush_to(r, r.at)
+            r.mark = r.end
+            r.at = r.end
+            break
+        }
+        sections += 1
+        if sections > 4096 || int16(r) > 4096 { r.bad = true; return }
+        padding += trails_palette(r, true)
+        let _ = trails_palette(r, false)
+    }
+    if r.bad { return }
+    flush_to(r, r.at)
+    if r.target == 763 { for _i in 0..padding { r.out.push(0) } }
+    finish_size(r, pos)
+    r.end = end
+    for _i in 0..count(r) {
+        skip(r, 3)
+        trails_block_entity(r)
+        if r.bad { return }
+    }
+    trails_light(r)
+}
+
+fn trails_blocks(r: &mut Reader, id: i32) {
+    match id {
+        0x08 => { skip(r, 8); trails_block_entity(r) }
+        0x0a => { skip(r, 8); trails_block(r) }
+        0x24 => trails_chunk(r),
+        0x25 => {
+            let event = int32(r)
+            skip(r, 8)
+            let pos = r.at
+            let data = int32(r)
+            if event == 2001 && !r.bad {
+                let state = trails_state(r.source, data)
+                if state < 0 { r.bad = true; return }
+                for i in 0..4 { r.bytes[pos + i] = (state >> ((3 - i) * 8) as i32) as u8 }
+            }
+            let _ = flag(r)
+        }
+        0x43 => {
+            skip(r, 8)
+            for _i in 0..count(r, 4096) {
+                let pos = r.at
+                let packed = vint(r)
+                let state = trails_state(r.source, packed >> 12)
+                if state < 0 || r.bad { r.bad = true; return }
+                replace_id(r, pos, (state << 12) | (packed & 4095))
+            }
+        }
+        0x66 => { let _ = vint(r); trails_nbt(r) }
+        _ => { r.bad = true }
+    }
+}

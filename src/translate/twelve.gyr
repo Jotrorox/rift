@@ -1,0 +1,61 @@
+// 1.12.1 moved recipe placement to the server. 1.12.2 changed keep-alive
+// IDs from signed VarInts to longs. Neither change alters login packets.
+use link.Fault
+use wire
+
+fn twelve(t: &mut State, source: i32, to: i32, clientbound: bool, id: i32, body: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    var target = id
+    if clientbound {
+        if source == 335 && id >= 43 && id < 79 { target += 1 }
+        if to == 335 && id == 43 { return Ok(()) }
+        if to == 335 && id > 43 && id < 80 { target -= 1 }
+    } else {
+        // The 1.12 client supplies moves for the crafting grid, later
+        // clients name a recipe. Crossing that boundary, craft by hand.
+        if source == 335 && id == 1 || to == 335 && id == 18 { return Ok(()) }
+        if source == 335 && id >= 2 && id <= 18 { target -= 1 }
+        if to == 335 && id >= 1 && id <= 17 { target += 1 }
+    }
+    let keep_alive: i32 = if clientbound { 31 } else if source == 335 { 12 } else { 11 }
+    if id == keep_alive && (source == 340 || to == 340) {
+        return keep(t, target, source, clientbound, body, out)
+    }
+    wire.put_varint(out, target)
+    out.extend(body)
+    Ok(())
+}
+
+fn keep(t: &mut State, target: i32, source: i32, clientbound: bool, body: &[u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    if source == 340 {
+        if body.len() != 8 { return Err(Fault.Invalid) }
+        var bits: u64 = 0
+        for i in 0..8 { bits = (bits << 8) | body[i] as u64 }
+        let value = bits as i64
+        var token = value as i32
+        if clientbound && (value < 0 || value > 2147483647) {
+            // Reserve negative IDs for stand-ins and remember the most
+            // recent sixteen, including overlapping requests.
+            t.serial = if t.serial == -2147483648 { -1 } else { t.serial - 1 }
+            token = t.serial
+            let i = (token as u32 & 15) as usize
+            t.slots[i] = token
+            t.pending[i] = value
+        } else if !clientbound && token as i64 != value { return Ok(()) }
+        wire.put_varint(out, target)
+        wire.put_varint(out, token)
+    } else {
+        var r = wire.reader()
+        let token = wire.varint(body, &mut r)
+        if r.bad || r.at != body.len() { return Err(Fault.Invalid) }
+        var value = token as i64
+        if !clientbound && token < 0 {
+            let i = (token as u32 & 15) as usize
+            if t.slots[i] != token { return Ok(()) }
+            value = t.pending[i]
+            t.slots[i] = 0
+        }
+        wire.put_varint(out, target)
+        for i in (0..8).rev() { out.push(((value as u64) >> ((i * 8) as u64)) as u8) }
+    }
+    Ok(())
+}

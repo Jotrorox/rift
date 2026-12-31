@@ -1,0 +1,162 @@
+use wire
+
+fn wild_blob(r: &mut Reader, limit: usize = 1048576) {
+    let n = count(r, limit)
+    skip(r, n)
+}
+
+fn wild_profile(r: &mut Reader) {
+    let _ = string(r, 16)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        if r.bad { return }
+    }
+}
+
+fn wild_profile_key(r: &mut Reader, session: bool) {
+    if !flag(r) { return }
+    if session { skip(r, 16) }
+    skip(r, 8)
+    wild_blob(r)
+    wild_blob(r)
+}
+
+// Profile keys and signed chat sessions bind different fields in each
+// generation. Retain the profile properties and their genuine signatures
+// while declining to advertise an incompatible chat identity.
+fn wild_legacy_players(r: &mut Reader) {
+    let action = vint(r)
+    let n = count(r)
+    let mask: u8 = match action {
+        0 => 61,
+        1 => 4,
+        2 => 16,
+        3 => 32,
+        4 => 0,
+        _ => {
+            r.bad = true
+            return
+        }
+    }
+    if r.target >= 761 {
+        wire.put_varint(r.out, wild_packet(r.target, true, if action == 4 { 57 } else { 58 }))
+        if action != 4 { r.out.push(mask) }
+    } else {
+        wire.put_varint(r.out, wild_packet(r.target, true, 119))
+        wire.put_varint(r.out, action)
+    }
+    wire.put_varint(r.out, n as i32)
+    for _i in 0..n {
+        let start = r.at
+        skip(r, 16)
+        if action == 0 { wild_profile(r) }
+        if action == 0 || action == 1 { let _ = vint(r) }
+        let mode = r.at
+        if action == 0 || action == 2 { let _ = vint(r) }
+        if (action == 0 || action == 3) && flag(r) { let _ = string(r, 262144) }
+        let end = r.at
+        if action == 0 && r.source >= 759 { wild_profile_key(r, false) }
+        if r.bad { return }
+        r.out.extend(&r.bytes[start..mode])
+        if action == 0 && r.target >= 761 { r.out.push(1) }
+        r.out.extend(&r.bytes[mode..end])
+        if action == 0 && r.target >= 759 && r.target < 761 { r.out.push(0) }
+    }
+    r.mark = r.at
+}
+
+// Re-read a combined update once for each applicable legacy action.
+// This batches all players in one packet per action without allocating
+// a second player list or multiplying the frame count by player count.
+fn wild_player_action(r: &mut Reader, mask: u8, action: i32, n: usize) {
+    if action >= 0 {
+        wire.put_varint(r.out, wild_packet(r.target, true, 119))
+        wire.put_varint(r.out, action)
+        wire.put_varint(r.out, n as i32)
+    }
+    for _i in 0..n {
+        let profile = r.at
+        skip(r, 16)
+        if mask & 1 != 0 { wild_profile(r) }
+        if action >= 0 { r.out.extend(&r.bytes[profile..r.at]) }
+        if mask & 2 != 0 { wild_profile_key(r, true) }
+        let mode = if mask & 4 != 0 { vint(r) } else { 0 }
+        // Legacy clients require a profile even for unlisted entities.
+        if mask & 8 != 0 { let _ = flag(r) }
+        let latency = if mask & 16 != 0 { vint(r) } else { 0 }
+        let display = r.at
+        if mask & 32 != 0 && flag(r) { let _ = string(r, 262144) }
+        if r.bad { return }
+        if action == 0 || action == 1 { wire.put_varint(r.out, mode) }
+        if action == 0 || action == 2 { wire.put_varint(r.out, latency) }
+        if action == 0 || action == 3 {
+            if mask & 32 != 0 { r.out.extend(&r.bytes[display..r.at]) } else { r.out.push(0) }
+        }
+        if action == 0 { r.out.push(0) }
+    }
+}
+
+fn wild_players(r: &mut Reader, kind: i32, cuts: &mut [usize; >..]) {
+    if kind == 119 {
+        wild_legacy_players(r)
+        return
+    }
+    let mask = if kind == 58 { byte(r) } else { 0 }
+    let n = count(r)
+    if mask > 63 || n > (r.end - r.at) / 16 {
+        r.bad = true
+        return
+    }
+    if kind == 57 {
+        wild_player_action(r, 0, 4, n)
+    } else if mask & 1 != 0 {
+        wild_player_action(r, mask, 0, n)
+    } else {
+        let flags: [u8; 3] = [4, 16, 32]
+        let start = r.at
+        var sent = false
+        for i in 0..3 {
+            if mask & flags[i] == 0 { continue }
+            if sent { cuts.push(r.out.len()) }
+            r.at = start
+            wild_player_action(r, mask, i as i32 + 1, n)
+            if r.bad { return }
+            sent = true
+        }
+        if !sent { wild_player_action(r, mask, -1, n) }
+    }
+    r.mark = r.at
+}
+
+fn wild_health(t: &mut State, r: &mut Reader) {
+    let bits = int32(r) as u32
+    let food = vint(r)
+    let saturation = int32(r)
+    if !done(r) { return }
+    let absolute = bits & 0x7fffffff
+    t.slots[4] = if absolute == 0 || bits > 0x7fffffff && absolute <= 0x7f800000 { 1 } else { 0 }
+    t.slots[0] = food
+    t.slots[1] = saturation
+}
+
+fn wild_world_tail(t: &mut State, r: &mut Reader, join: bool, cuts: &mut [usize; >..]) {
+    if !done(r) || r.source != 760 || r.target != 761 { return }
+    if !join && t.slots[4] == 0 { return }
+    flush_to(r, r.at)
+    cuts.push(r.out.len())
+    if join {
+        wire.put_varint(r.out, wild_packet(761, true, 107))
+        r.out.push(1)
+        wire.put_string(r.out, "minecraft:vanilla")
+    } else {
+        // 1.19.3 keeps metadata when requested by the respawn mask.
+        // Keeping a dead player's old health reopens the death screen.
+        wire.put_varint(r.out, wild_packet(761, true, 87))
+        put_bits(r.out, 0x41a00000)
+        wire.put_varint(r.out, t.slots[0])
+        put_bits(r.out, t.slots[1] as u32)
+    }
+    t.slots[4] = 0
+}

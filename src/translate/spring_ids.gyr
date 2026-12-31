@@ -1,0 +1,85 @@
+// Consecutive registry ID offsets for 1.21.4 and 1.21.5.
+static SPRING_ITEM_UP: [i32; 14] = [
+    0, 0, 204, 1, 207, 4, 255, 6, 323, 7, 825, 9, 961, 11,
+]
+static SPRING_ITEM_DOWN: [i32; 32] = [
+    0, 0, 204, -2, 205, -1, 208, -5, 209, -3, 210, -4, 259, -5, 260, 221,
+    261, -6, 329, -94, 330, -7, 832, -9, 833, -10, 834, -9, 970, -10, 971, -11,
+]
+static SPRING_SOUND_EVENT_UP: [i32; 26] = [
+    0, 0, 227, 2, 406, 3, 531, 4, 770, 9, 802, 14, 1216, 16, 1592, 18,
+    1595, 15, 1596, 17, 1598, 10, 1600, 15, 1601, 51,
+]
+static SPRING_SOUND_EVENT_DOWN: [i32; 90] = [
+    0, 0, 227, 425, 228, 427, 229, -2, 408, 556, 409, -3, 534, 430, 535, -4,
+    774, 66, 775, 71, 776, 67, 777, 65, 778, 63, 779, -9, 811, -711, 812, -708,
+    813, -710, 814, -712, 815, -714, 816, -14, 1230, -266, 1231, -267, 1232, -16, 1608, -10,
+    1610, -18, 1613, -17, 1615, -15, 1616, -24, 1619, -23, 1621, -21, 1622, -30, 1625, -29,
+    1627, -27, 1628, -36, 1631, -35, 1633, -33, 1634, -42, 1637, -41, 1639, -39, 1640, -48,
+    1643, -47, 1645, -45, 1646, -54, 1649, -53, 1651, -51,
+]
+static SPRING_ENTITY_TYPE_UP: [i32; 4] = [
+    0, 0, 100, 1,
+]
+static SPRING_ENTITY_TYPE_DOWN: [i32; 4] = [
+    0, 0, 100, -1,
+]
+static SPRING_BLOCK_UP: [i32; 10] = [
+    0, 0, 133, 3, 264, 4, 862, 6, 1044, 8,
+]
+static SPRING_BLOCK_DOWN: [i32; 26] = [
+    0, 0, 133, -3, 134, -2, 135, -3, 267, -104, 268, -4, 866, -6, 867, -7,
+    868, -6, 1050, -7, 1051, -537, 1052, -8, 1103, -972,
+]
+static SPRING_BLOCK_STATE_UP: [i32; 24] = [
+    0, 0, 2051, 3, 2917, 7, 2919, 11, 2921, 15, 2923, -1, 2925, 3, 2927, 7,
+    2929, 9, 5967, 10, 20385, 15, 25856, 47,
+]
+static SPRING_BLOCK_STATE_DOWN: [i32; 82] = [
+    0, 0, 2051, -3, 2052, -2, 2053, -3, 2920, 3, 2922, 1, 2924, -7, 2926, -1,
+    2928, -3, 2930, -11, 2932, -5, 2934, -7, 2936, -15, 2938, -9, 5976, -3849, 5977, -10,
+    20395, -25, 20396, -26, 20397, -27, 20398, -28, 20399, -29, 20400, -15, 25871, -31, 25887, -14268,
+    25888, -14269, 25889, -14270, 25890, -14271, 25891, -14272, 25892, -14273, 25893, -14274, 25894, -14275, 25895, -14276,
+    25896, -14277, 25897, -14278, 25898, -14279, 25899, -14280, 25900, -14281, 25901, -14282, 25902, -14283, 25903, -47,
+    27913, -25864,
+]
+static SPRING_PARTICLE_TYPE_UP: [i32; 4] = [
+    0, 0, 35, 1,
+]
+static SPRING_PARTICLE_TYPE_DOWN: [i32; 6] = [
+    0, 0, 35, -1, 113, -17,
+]
+static SPRING_BLOCK_ENTITY_TYPE_UP: [i32; 2] = [
+    0, 0,
+]
+static SPRING_BLOCK_ENTITY_TYPE_DOWN: [i32; 6] = [
+    0, 0, 45, -24, 46, -25,
+]
+
+fn spring_id(source: i32, kind: Registry, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    let up = source == 769
+    match kind {
+        Registry.Item => {
+            if id >= (if up { 1385 } else { 1396 }) { return -1 }
+            if up { shift(&SPRING_ITEM_UP, id) } else { shift(&SPRING_ITEM_DOWN, id) }
+        }
+        Registry.Sound => {
+            if id >= (if up { 1651 } else { 1702 }) { return -1 }
+            if up { shift(&SPRING_SOUND_EVENT_UP, id) } else { shift(&SPRING_SOUND_EVENT_DOWN, id) }
+        }
+        Registry.Entity => {
+            if id >= (if up { 149 } else { 150 }) { return -1 }
+            if up { shift(&SPRING_ENTITY_TYPE_UP, id) } else { shift(&SPRING_ENTITY_TYPE_DOWN, id) }
+        }
+        Registry.Block => {
+            if id >= (if up { 1095 } else { 1104 }) { return -1 }
+            if up { shift(&SPRING_BLOCK_UP, id) } else { shift(&SPRING_BLOCK_DOWN, id) }
+        }
+        Registry.BlockState => {
+            if id >= (if up { 27866 } else { 27914 }) { return -1 }
+            if up { shift(&SPRING_BLOCK_STATE_UP, id) } else { shift(&SPRING_BLOCK_STATE_DOWN, id) }
+        }
+        _ => id,
+    }
+}

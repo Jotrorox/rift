@@ -1,0 +1,54 @@
+// SQL and the original file backend share the same validated registration
+// image. Check all paths before opening anything, including a standby wait.
+use database
+use history
+use lua
+use str
+
+static var NEXT_DATABASE: database.Settings = database.DEFAULT
+
+fn read_database(m: &mut lua.VM, root: lua.HostValue) -> Result<(), lua.Error> {
+    NEXT_DATABASE = database.DEFAULT
+    let d = &mut NEXT_DATABASE
+    let t = lua.get_field(m, root, "database")?
+    if missing(t) { return Ok(()) }
+    if NEXT_STATE.len() > 0 { return Err(invalid("database and managed_state cannot both own service registrations", "")) }
+    let kind = value(m, t, "backend", "")?
+    if str.eq(&kind, "sqlite") {
+        fields(m, t, "backend file standby permissions players")?
+        d.backend = database.Backend.SQLite
+        let name = value(m, t, "file", "rift.sqlite3")?
+        d.path = resolved(&name)?
+        NEXT_STATE = d.path
+    } else {
+        fields(m, t, "backend url_env schema ca timeout_ms standby permissions players")?
+        if str.eq(&kind, "postgres") { d.backend = database.Backend.Postgres } else if str.eq(&kind, "mariadb") { d.backend = database.Backend.MariaDB } else { return Err(invalid("database.backend must be sqlite, postgres or mariadb", "")) }
+        d.url_env = value(m, t, "url_env", "RIFT_DATABASE_URL")?
+        if !database.identifier(&d.url_env) { return Err(invalid("invalid database.url_env variable name", "")) }
+        d.schema = value(m, t, "schema", if d.backend == database.Backend.Postgres { "public" } else { "" })?
+        if (d.schema.len() > 0 || d.backend == database.Backend.Postgres) && !database.identifier(&d.schema) {
+            return Err(invalid("expected a database.schema identifier", ""))
+        }
+        let ca = value(m, t, "ca", "")?
+        if ca.len() > 0 { d.ca = resolved(&ca)? }
+        d.timeout_ms = count(m, t, "timeout_ms", 5000, 100, 30000)?
+    }
+    d.permissions = flag(m, t, "permissions", true)?
+    d.players = flag(m, t, "players", true)?
+    d.standby = flag(m, t, "standby", false)?
+    if d.standby && !missing(lua.get_field(m, root, "cluster")?) {
+        return Err(invalid("database.standby requires a standalone controller", ""))
+    }
+    Ok(())
+}
+
+fn open_state() -> Result<(), lua.Error> {
+    if !database.open(NEXT_DATABASE) { return Err(invalid("cannot open instance database", "")) }
+    if !CONFIGURED && !history.restore() {
+        return Err(invalid("unreadable or corrupt player directory", ""))
+    }
+    if !CONFIGURED && (NEXT_STATE.len() > 0 || database.enabled()) && !load_state(&NEXT_STATE) {
+        return Err(invalid("unreadable, corrupt or incompatible managed_state", ""))
+    }
+    Ok(())
+}

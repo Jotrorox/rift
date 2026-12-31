@@ -1,0 +1,136 @@
+// Names are already restricted to Minecraft's ASCII alphabet. Six bits per
+// character store the exact case-folded name with zero padding. Keeping all
+// 128 UUID bits and every name character avoids approximate identity matches.
+use auth
+use hal.timer
+use os.clock
+use permissions
+use players
+use str
+use wire
+
+struct Identity { name: [u8; 12], uuid: [u8; 16] }
+const UNCLAIMED: Identity = Identity { name: [0; 12], uuid: [0; 16] }
+
+fn coordinated() -> bool { LIVE.queues || LIVE.claims }
+
+// Protocol 6 checks the local player slot in every committed seat batch.
+// Stay inside its directory until the expanded layout is active on every
+// replica. Both local admission and advertised capacity use this limit.
+pub fn player_limit(configured: usize) -> usize {
+    if coordinated() && !feature(QUEUE_FEATURE) { configured.min(32768) } else { configured }
+}
+
+fn packed_name(name: &[u8]) -> [u8; 12] {
+    var out: [u8; 12] = [0; 12]
+    for i in 0..4 {
+        var word: u32 = 0
+        for j in 0..4 {
+            word <<= 6
+            let pos = 4 * i + j
+            if pos >= name.len() { continue }
+            let ch = str.lower(name[pos])
+            if ch >= b'a' && ch <= b'z' {
+                word |= (ch - b'a') as u32 + 1
+            } else if ch >= b'0' && ch <= b'9' {
+                word |= (ch - b'0') as u32 + 27
+            } else {
+                word |= 37
+            }
+        }
+        out[i * 3] = (word >> 16) as u8
+        out[i * 3 + 1] = (word >> 8) as u8
+        out[i * 3 + 2] = word as u8
+    }
+    out
+}
+
+fn valid_packed(name: &[u8]) -> bool {
+    var end = false
+    for i in 0..4 {
+        var word = (name[i * 3] as u32) << 16 | (name[i * 3 + 1] as u32) << 8 | name[i * 3 + 2] as u32
+        for _ in 0..4 {
+            let code = (word >> 18) & 63
+            if code > 37 || (end && code != 0) { return false }
+            if code == 0 { end = true }
+            word <<= 6
+        }
+    }
+    true
+}
+
+fn identical(a: &Identity, b: &Identity) -> bool {
+    wire.equal(&a.name, &b.name) && wire.equal(&a.uuid, &b.uuid)
+}
+
+// Execute after authentication and local slot reservation. A conflict is
+// distinct from the inability to obtain a committed decision in time.
+pub enum Claim { Accepted, Duplicate, Full, Unavailable }
+
+// Transfer intent can arrive before the proxy that sent the packet has
+// committed its release. Wait for that session's normal departure. Never
+// take over an extant claim based on the client-provided intent.
+pub async fn await_release(name: &[u8], uuid: [u8; 16], dashed: &[u8]) {
+    if LIVE.name.len() == 0 { return }
+    let identity = Identity { name: packed_name(name), uuid: uuid }
+    let end = clock.monotonic_us() + TIMEOUT_US
+    while (LIVE.store.len() != 0 && !recent_quorum()) || (coordinated() && !owner_ready()) ||
+        admission_conflict(name, dashed) || (LIVE.claims && duplicate(&identity)) {
+        if clock.monotonic_us() >= end { return }
+        await timer.after(10.ms())
+    }
+}
+
+pub fn admission_conflict(name: &[u8], uuid: &[u8]) -> bool {
+    // When claims are enabled the log is authoritative. A best-effort
+    // directory can still contain the last roster of an expired process.
+    !LIVE.claims && (has(name) || has(uuid))
+}
+
+fn claim_ready() -> bool {
+    (LIVE.store.len() == 0 || (recent_quorum() && configuration_ready())) && (!coordinated() || owner_ready())
+}
+
+// Readiness describes an ordinary login. A bypass grant is checked after
+// authentication, and the log still decides concurrent claims in order.
+pub fn admission_pause() -> &[u8] {
+    if !claim_ready() { return "cluster_sync" }
+    if LIVE.max_players != 0 && seat_count() >= LIVE.max_players { return "cluster_player_limit" }
+    ""
+}
+
+pub async fn claim(slot: usize) -> Claim {
+    if !claim_ready() { return Claim.Unavailable }
+    if !LIVE.claims { return Claim.Accepted }
+    if slot >= players.MAX || !players.SLOTS[slot].active { return Claim.Unavailable }
+    let id = players.SLOTS[slot].id
+    let identity = Identity { name: packed_name(&players.SLOTS[slot].name), uuid: players.SLOTS[slot].uuid }
+    if identity.name[0] == 0 { return Claim.Unavailable }
+    prepare(slot)
+    let until = clock.monotonic_us() + TIMEOUT_US
+    let uuid = auth.dashed(&players.SLOTS[slot].uuid)
+    // Login aliases are bound after the claim succeeds. Only the
+    // authenticated UUID can authorize bypass at this point.
+    let bypass = LIVE.max_players != 0 && permissions.has(&uuid, "rift.max-players.bypass", "")
+    DESIRED[slot].cap_bypass = bypass
+    DESIRED[slot].identity = identity
+    DESIRED[slot].claim_until = until
+    mark(slot)
+    let request = DESIRED[slot].version
+    while (DESIRED[slot].ack < request || !owner_ready()) && DESIRED[slot].claim_until == until && clock.monotonic_us() < until {
+        await timer.after(5.ms())
+    }
+    if DESIRED[slot].id != id || DESIRED[slot].claim_until != until { return Claim.Unavailable }
+    DESIRED[slot].claim_until = 0
+    var denied = Claim.Unavailable
+    if owner_ready() && DESIRED[slot].ack >= request && players.SLOTS[slot].active && players.SLOTS[slot].id == id {
+        if let Some(i) = assigned(slot) {
+            if identical(&seat_at(i).identity, &identity) { return Claim.Accepted }
+        }
+        if duplicate(&identity) { denied = Claim.Duplicate } else if LIVE.max_players != 0 && !bypass {
+            denied = Claim.Full
+        }
+    }
+    depart(slot)
+    denied
+}

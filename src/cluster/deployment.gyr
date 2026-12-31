@@ -1,0 +1,651 @@
+// Configuration is an opt-in value in the replicated state machine. A
+// proposal is validated by the submitting proxy and every connected peer.
+// The consensus owner never evaluates Lua or touches the working file.
+use bus
+use bytes
+use config
+use control
+use crypto.sha256
+use encoding.hex
+use fmt
+use logger
+use managed
+use hal.timer
+use os.clock
+use permissions
+use raft
+use str.utf8
+
+const DEPLOY: u8 = 6
+const HISTORY: usize = 64
+// The high bit of the restart flags distinguishes the new header from
+// legacy deployments, which used the fixed policy bound to their disk.
+const HAS_LIMITS: u8 = 128
+const PROPOSAL_BYTES: usize = config.MAX_SOURCE + 50 + LIMIT_BYTES + 3 + LAYOUT_BYTES
+const PROBE_WINDOW: u64 = 4000000
+// Every probe owns a complete source in the bus queue until the route
+// sends it. Keep room for votes and other traffic even at MAX_SOURCE.
+const PARALLEL_PROBES: usize = 16
+const COMMIT_WINDOW: u64 = 8000000
+// Only the consensus task advances deployed. The configuration worker
+// supplies the validated startup and candidate sources.
+struct Sources {
+    deployed: [u8; ..config.MAX_SOURCE],
+    previous: [[u8; 32]; ..HISTORY],
+    initial: [u8; ..config.MAX_SOURCE],
+    candidate: [u8; ..PROPOSAL_BYTES],
+}
+static var SOURCES: Sources = Sources { deployed: [], previous: [], initial: [], candidate: [] }
+// Source bytes live alongside their hashes, so a learner joining after
+// compaction can inspect and roll back every retained deployment.
+static var ARCHIVES: [[u8; ..config.MAX_SOURCE]; HISTORY] = [[]; HISTORY]
+static var ARCHIVED_AT: [u64; HISTORY] = [0; HISTORY]
+static var OLDEST: usize = 0
+static var REVISION: u64 = 0
+static var FILE_HASH: [u8; 32] = [0; 32]
+static var DEPLOYED_HASH: [u8; 32] = [0; 32]
+static var ATTEMPTED: u64 = 0
+static var INSTALLED: u64 = 0
+static var STAGED_AT: u64 = 0
+static var DEPLOYED_RESTART: u8 = 0
+static var STAGED_REASON: u8 = 0
+static var RELOAD_ERROR: [u8; ..512] = []
+static var WILL_RESTART: u8 = 0
+static var ADOPTING: bool = false
+static var CONFLICT: bool = false
+static var CANDIDATE_TERM: u64 = 0
+static var CANDIDATE_BASE: u64 = 0
+static var CANDIDATE_APPROVALS: raft.Members = raft.EMPTY_MEMBERS
+static var CANDIDATE_KEY: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
+static var SUBMITTED: u64 = 0
+
+pub fn distributed() -> bool { LIVE.configuration }
+
+pub fn pending_restart() -> bool { REVISION != 0 && STAGED_AT == REVISION }
+
+pub fn restart_required() -> bool {
+    // At first catch-up no game sockets exist to keep alive. Other static
+    // resources, such as the database and cluster transport, are open.
+    if config.REQUEST == config.Request.Install && !STARTUP.binding && !is_witness() &&
+        INSTALLED == 0 && STAGED_REASON == 0 && (config.NEEDS_RESTART | DEPLOYED_RESTART) == config.RESTART_LISTENERS {
+        return false
+    }
+    config.NEEDS_RESTART != 0 || (config.REQUEST == config.Request.Install &&
+        (STAGED_REASON != 0 || (INSTALLED != REVISION && DEPLOYED_RESTART != 0)))
+}
+
+pub fn restart_message() -> [u8; ..160] {
+    var msg: [u8; ..160] = []
+    msg.extend("Configuration deployed. Restart required for")
+    if STAGED_REASON & config.RESTART_LISTENERS != 0 { msg.extend(" listeners") }
+    if STAGED_REASON & config.RESTART_BACKENDS != 0 { msg.extend(" backends") }
+    if STAGED_REASON & config.RESTART_MESSAGING != 0 { msg.extend(" messaging") }
+    if STAGED_REASON & config.RESTART_STORAGE != 0 { msg.extend(" storage") }
+    if STAGED_REASON & config.RESTART_CLUSTER != 0 { msg.extend(" cluster") }
+    if STAGED_REASON & config.RESTART_MANAGED != 0 { msg.extend(" managed servers") }
+    if STAGED_REASON & config.RESTART_AUTH != 0 { msg.extend(" authentication") }
+    msg.push(b'.')
+    msg
+}
+
+pub fn shared_valid() -> bool {
+    equal_bytes(&HASHES.candidate, &HASHES.committed) && matches_deployment(network_limits(&NEXT)) &&
+        (QUEUE_INDEX == 0 || equal_bytes(&NEXT_LAYOUT_HASH, &QUEUE_HASH))
+}
+
+pub fn staged() {
+    managed.deployed_capacity(true)
+    permissions.stage_rules()
+    STAGED_AT = REVISION
+    STAGED_REASON |= DEPLOYED_RESTART | config.NEEDS_RESTART
+    ATTEMPTED = REVISION
+    CONFLICT = false
+    config.STAGED = true
+}
+
+fn hex_hash(hash: &[u8]) -> [u8; 64] {
+    var text: [u8; 64] = [0; 64]
+    let _ = hex.encode(hash, &mut text)
+    text
+}
+
+pub fn configuration_json(out: &mut [u8; >..]) {
+    fmt.push(out, "{{\"enabled\":{},\"index\":{},\"installed\":{},\"ready\":{},\"conflict\":{}",
+        LIVE.configuration, REVISION, INSTALLED, configuration_ready(), CONFLICT)
+    if LIVE.configuration {
+        out.extend(",\"local\":")
+        quoted(out, &hex_hash(&FILE_HASH))
+        out.extend(",\"revision\":")
+        if REVISION == 0 { out.extend("null") } else { quoted(out, &hex_hash(&DEPLOYED_HASH)) }
+        out.extend(",\"shared\":")
+        quoted(out, &hex_hash(&HASHES.active))
+        let failed_policy = policy_installed() && LIVE.permissions && permissions.rules_conflict()
+        let pending_policy = LIVE.permissions && (policy_installed() || pending_restart()) && permissions.pending_rules()
+        fmt.push(out, ",\"pending_restart\":{},\"pending_permissions\":{}", pending_restart(), pending_policy)
+        out.extend(",\"reload_error\":")
+        if pending_restart() { quoted(out, &restart_message()) } else if failed_policy {
+            quoted(out, "Configured permissions conflict with stored grants or limits. Resolve the conflict to retry activation.")
+        } else if RELOAD_ERROR.len() != 0 { quoted(out, &RELOAD_ERROR) } else { out.extend("null") }
+        out.extend(",\"failed\":")
+        out.extend(if reload_failed() { "true" } else { "false" })
+    }
+    out.push(b'}')
+}
+
+pub fn policy_installed() -> bool { REVISION != 0 && INSTALLED == REVISION && !pending_restart() }
+
+pub fn configuration_ready() -> bool {
+    !LIVE.configuration || (policy_installed() && (!LIVE.permissions || !permissions.pending_rules())) ||
+        (pending_restart() && INSTALLED != 0)
+}
+
+// Hold writes from the leader's final validation until it has installed
+// or reserved the committed policy. A new leader must do the same after
+// replay, regardless of which peer originally submitted the deployment.
+fn deploying_policy() -> bool {
+    LIVE.configuration && (SOURCES.candidate.len() != 0 || SUBMITTED != 0 || (!policy_installed() && !pending_restart()))
+}
+
+// The first leader seeds the log from its validated startup source. All
+// peers keep the original fingerprint, including a peer that missed more
+// than one deployment while it was offline.
+pub fn loaded_source(source: &[u8]) {
+    if !LIVE.configuration { return }
+    managed.deployed_capacity(false)
+    STAGED_AT = 0
+    STAGED_REASON = 0
+    RELOAD_ERROR.clear()
+    HASHES.active = HASHES.candidate
+    FILE_HASH = sha256.digest_of(source)
+    if config.REVISION == 0 {
+        SOURCES.initial.clear()
+        SOURCES.initial.extend(source)
+    }
+    if REVISION != 0 && equal_bytes(&FILE_HASH, &DEPLOYED_HASH) && shared_valid() {
+        INSTALLED = REVISION
+        ATTEMPTED = REVISION
+        CONFLICT = false
+    }
+}
+
+fn known_hash(hash: &[u8]) -> bool {
+    if equal_bytes(hash, &DEPLOYED_HASH) { return true }
+    for i in 0..SOURCES.previous.len() {
+        if equal_bytes(hash, &SOURCES.previous[i]) { return true }
+    }
+    false
+}
+
+pub fn recognized(source: &[u8]) -> bool {
+    REVISION != 0 && known_hash(&sha256.digest_of(source))
+}
+
+// Recheck the revision and the on-disk bytes immediately before replacing
+// them. An unrelated hand edit requires an explicit, revision-pinned adopt.
+pub fn may_install(old: &[u8], source: &[u8]) -> bool {
+    if !LIVE.configuration || REVISION == 0 || !equal_bytes(source, &SOURCES.deployed) { return false }
+    if ADOPTING || recognized(old) { return true }
+    CONFLICT = true
+    false
+}
+
+pub fn adopt(id: &[u8]) -> bool {
+    if !LIVE.configuration || REVISION == 0 || !recent_quorum() || control.DRAINING ||
+        !equal_bytes(id, &hex_hash(&DEPLOYED_HASH)) || !config.install(&SOURCES.deployed) { return false }
+    ATTEMPTED = REVISION
+    ADOPTING = true
+    true
+}
+
+pub fn installed(ok: bool) {
+    ADOPTING = false
+    RELOAD_ERROR.clear()
+    if !ok { RELOAD_ERROR.extend(&config.LAST_ERROR) }
+}
+
+pub fn archived_source(id: &[u8]) -> Option<&[u8]> {
+    for k in 0..SOURCES.previous.len() {
+        let i = SOURCES.previous.len() - k - 1
+        if equal_bytes(id, &hex_hash(&SOURCES.previous[i])) { return Some(&ARCHIVES[(OLDEST + i) % HISTORY]) }
+    }
+    None
+}
+
+pub fn archived_json(out: &mut [u8; >..], var comma: bool) {
+    for k in 0..SOURCES.previous.len() {
+        let i = SOURCES.previous.len() - k - 1
+        let pos = (OLDEST + i) % HISTORY
+        if comma { out.push(b',') }
+        comma = true
+        fmt.push(out, "{{\"revision\":\"{}\",\"time\":{},\"bytes\":{}}}",
+            &hex_hash(&SOURCES.previous[i]), ARCHIVED_AT[pos], ARCHIVES[pos].len())
+    }
+}
+
+fn put_deployment(buf: &mut [u8; >..]) {
+    put_number(buf, REVISION)
+    buf.extend(&HASHES.committed)
+    buf.push(DEPLOYED_RESTART)
+    buf.push(SOURCES.previous.len() as u8)
+    for i in 0..SOURCES.previous.len() {
+        let pos = (OLDEST + i) % HISTORY
+        put_number(buf, ARCHIVED_AT[pos])
+        put_number(buf, ARCHIVES[pos].len() as u64)
+        buf.extend(&ARCHIVES[pos])
+    }
+    put_number(buf, SOURCES.deployed.len() as u64)
+    buf.extend(&SOURCES.deployed)
+}
+
+fn restore_deployment(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let index = r.read_u64be()?
+    let fingerprint = r.read_bytes(32)?
+    let restart = r.read_u8()?
+    if restart > 127 { return Err(bytes.Error.Tag) }
+    for i in 0..32 { HASHES.committed[i] = fingerprint[i] }
+    DEPLOYED_RESTART = restart
+    let count = r.read_u8()? as usize
+    if count > HISTORY { return Err(bytes.Error.Length) }
+    SOURCES.previous.clear()
+    OLDEST = 0
+    for i in 0..count {
+        ARCHIVED_AT[i] = r.read_u64be()?
+        let n = r.read_u64be()?
+        if n == 0 || n > config.MAX_SOURCE as u64 { return Err(bytes.Error.Length) }
+        let source = r.read_bytes(n as usize)?
+        if !utf8.valid(source) { return Err(bytes.Error.Tag) }
+        ARCHIVES[i].clear()
+        ARCHIVES[i].extend(source)
+        SOURCES.previous.push(sha256.digest_of(source))
+    }
+    let size = r.read_u64be()?
+    if size > config.MAX_SOURCE as u64 || (size == 0) != (index == 0) { return Err(bytes.Error.Length) }
+    let data = r.read_bytes(size as usize)?
+    if !utf8.valid(data) { return Err(bytes.Error.Tag) }
+    SOURCES.deployed.clear()
+    SOURCES.deployed.extend(data)
+    DEPLOYED_HASH = sha256.digest_of(data)
+    REVISION = index
+    Ok(())
+}
+
+fn apply_deployment(data: &[u8], index: u64) -> Result<(), bytes.Error> {
+    if !LIVE.configuration || data.len() < 50 || data.len() >= PROPOSAL_BYTES { return Err(bytes.Error.Length) }
+    let base = bytes.get_u64be(data, 0)
+    // Two validated changes may race. Only the first command for this
+    // base revision can win, even across a change of leader.
+    if base != REVISION { return Ok(()) }
+    let updated = data[48] & HAS_LIMITS != 0
+    let offset: usize = if updated { 49 + LIMIT_BYTES } else { 49 }
+    if data.len() <= offset || data.len() - offset > config.MAX_SOURCE { return Err(bytes.Error.Length) }
+    let source = &data[offset..data.len()]
+    if !utf8.valid(source) { return Err(bytes.Error.Tag) }
+    if updated {
+        install_limits(decode_limits(&data[49..offset], LIVE.claims)?, index)
+    } else if LIMITS_INDEX != 0 { return Err(bytes.Error.Tag) }
+    if REVISION != 0 {
+        if SOURCES.previous.len() == HISTORY {
+            for j in 1..HISTORY { SOURCES.previous[j - 1] = SOURCES.previous[j] }
+            let _ = SOURCES.previous.pop()
+            OLDEST = (OLDEST + 1) % HISTORY
+        }
+        let pos = (OLDEST + SOURCES.previous.len()) % HISTORY
+        ARCHIVED_AT[pos] = bytes.get_u64be(data, 8)
+        ARCHIVES[pos].clear()
+        ARCHIVES[pos].extend(&SOURCES.deployed)
+        SOURCES.previous.push(DEPLOYED_HASH)
+    }
+    SOURCES.deployed.clear()
+    SOURCES.deployed.extend(source)
+    for i in 0..32 { HASHES.committed[i] = data[16 + i] }
+    DEPLOYED_RESTART = data[48] & 127
+    DEPLOYED_HASH = sha256.digest_of(source)
+    REVISION = index
+    Ok(())
+}
+
+fn stage_deployment(base: u64, source: &[u8], ticket: &[u8], approvals: raft.Members, fingerprint: &[u8], restart: u8,
+    limits: NetworkLimits, layout: &[u8]) -> bool {
+    if !LIVE.configuration || REVISION != base || LEADER != LIVE.id || !recent_quorum() ||
+        SUBMITTED != 0 || SOURCES.candidate.len() != 0 || source.len() == 0 ||
+        source.len() > config.MAX_SOURCE || !utf8.valid(source) { return false }
+    let named = LIVE.queues && feature(QUEUE_FEATURE)
+    if named && (parse_layout(layout).is_err() || !assign_codes()) { return false }
+    let digest = sha256.digest_of(layout)
+    let changes_layout = named && !equal_bytes(&digest, &QUEUE_HASH)
+    if changes_layout && !tracked() { return false }
+    if base != 0 {
+        if ticket.len() != TICKET_SIZE || !covers_validators(approvals) { return false }
+        if ticket[24] as usize != LIVE.id && !is_witness() && (!equal_bytes(ticket, &POLICY_VOTE) ||
+            !same_limits(limits, VALIDATED_LIMITS) || !equal_bytes(fingerprint, &VALIDATED_HASH) ||
+            named && !equal_bytes(&digest, &VALIDATED_LAYOUT)) { return false }
+        if LIVE.permissions {
+            // A transfer can already have entries in Raft without its
+            // final image being visible. Give it precedence. Otherwise
+            // require the exact runtime revision the leader validated.
+            if TRANSFER.owner != 0 { return false }
+            if ticket[24] as usize == LIVE.id {
+                if permissions.validated_revision() != permissions.revision() { return false }
+            } else if !equal_bytes(ticket, &POLICY_VOTE) || POLICY_REVISION != permissions.revision() { return false }
+        }
+        for i in 0..TICKET_SIZE { CANDIDATE_KEY[i] = ticket[i] }
+        CANDIDATE_APPROVALS = approvals
+    }
+    CANDIDATE_TERM = TERM
+    CANDIDATE_BASE = base
+    // Queue the complete Raft entry so submission never needs a second
+    // full-sized copy of the proposed file.
+    var header: [u8; 17] = [0; 17]
+    header[0] = DEPLOY
+    bytes.set_u64be(&mut header, 1, base)
+    bytes.set_u64be(&mut header, 9, clock.realtime_ns() / 1000000000)
+    if changes_layout {
+        // The committed source, its network limits and the queue policy
+        // take effect in one log entry, including on an offline learner.
+        SOURCES.candidate.push(QUEUE_LAYOUT)
+        SOURCES.candidate.push(LAYOUT_DEPLOY)
+        SOURCES.candidate.push((layout.len() >> 8) as u8)
+        SOURCES.candidate.push(layout.len() as u8)
+        SOURCES.candidate.extend(layout)
+        SOURCES.candidate.extend(&header[1..17])
+    } else { SOURCES.candidate.extend(&header) }
+    SOURCES.candidate.extend(fingerprint)
+    SOURCES.candidate.push(restart | HAS_LIMITS)
+    SOURCES.candidate.extend(&encode_limits(limits))
+    SOURCES.candidate.extend(source)
+    true
+}
+
+fn submit_deployment(node: &mut raft.Node) {
+    if !LIVE.configuration { return }
+    if SUBMITTED != 0 && (SUBMITTED <= APPLIED || CANDIDATE_TERM != raft.term(node) || LIVE.id != raft.leader(node)) {
+        SUBMITTED = 0
+    }
+    if REVISION == 0 && SOURCES.initial.len() > 0 && LEADER == LIVE.id && SUBMITTED == 0 {
+        let _ = stage_deployment(0, &SOURCES.initial, "", raft.EMPTY_MEMBERS, &HASHES.active, 0, offered_limits(REQUESTED_LIMITS), &REQUESTED_LAYOUT)
+    }
+    if SOURCES.candidate.len() == 0 { return }
+    if LIVE.id == raft.leader(node) && CANDIDATE_TERM == raft.term(node) &&
+        CANDIDATE_BASE == REVISION && recent_quorum() {
+        // A serving peer may have connected after the final vote. Never
+        // commit a changed source without its validation.
+        if CANDIDATE_BASE != 0 && !covers_validators(CANDIDATE_APPROVALS) {
+            let _ = decline(&CANDIDATE_KEY)
+        } else {
+            SUBMITTED = submit_log(node, &SOURCES.candidate).unwrap_or(0)
+        }
+    }
+    SOURCES.candidate.clear()
+}
+
+fn next_deployment() {
+    send_config_report()
+    if !LIVE.configuration || REVISION == 0 || !recent_quorum() || control.DRAINING { return }
+    SOURCES.initial.clear()
+    if ATTEMPTED == REVISION || config.PENDING { return }
+    if STAGED_AT == 0 && equal_bytes(&FILE_HASH, &DEPLOYED_HASH) {
+        ATTEMPTED = REVISION
+        if !equal_bytes(&HASHES.active, &HASHES.committed) || !matches_deployment(REQUESTED_LIMITS) ||
+            QUEUE_INDEX != 0 && !equal_bytes(&REQUESTED_HASH, &QUEUE_HASH) {
+            let _ = reject_deployment("Startup shared configuration differs from the committed deployment on peer ", &LIVE.name)
+            RELOAD_ERROR.clear()
+            RELOAD_ERROR.extend(&config.LAST_ERROR)
+            return
+        }
+        if !cache_deployment() {
+            RELOAD_ERROR.clear()
+            RELOAD_ERROR.extend("Cannot save the private .deployed file. Check its location and permissions.")
+            return
+        }
+        INSTALLED = REVISION
+        CONFLICT = false
+    } else if config.install(&SOURCES.deployed) {
+        ATTEMPTED = REVISION
+        CONFLICT = false
+    }
+}
+
+// These are trusted peer actions. They cannot be produced by publishers.
+// A peer evaluates a probe in the standby interpreter and returns no Lua
+// source or error text over the acknowledgement channel.
+// A ticket identifies the base revision, submitting process's request,
+// leadership term and originating slot. Slot numbers are never reused.
+const TICKET_SIZE: usize = 25
+static var PROBE: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
+static var PROBE_OWNER: usize = 0
+static var POLICY_VOTE: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
+static var POLICY_REVISION: u64 = 0
+static var VALIDATED_LIMITS: NetworkLimits = DEFAULT_LIMITS
+static var VALIDATED_HASH: [u8; 32] = [0; 32]
+static var VALIDATED_LAYOUT: [u8; 32] = [0; 32]
+static var TICKET: [u8; TICKET_SIZE] = [0; TICKET_SIZE]
+static var RESPONSES: [u8; bus.PEERS] = [0; bus.PEERS]
+static var REQUIRED: raft.Members = raft.EMPTY_MEMBERS
+static var DECLINED: bool = false
+
+// Two followers can both be serving through the leader while their own
+// link is still starting. Include the serving peers visible to each
+// validator, independently of the submitter's local connections.
+fn validators() -> raft.Members {
+    var mask = if is_witness() { raft.EMPTY_MEMBERS } else { raft.member(LIVE.id) }
+    for i in 0..LIVE.members.len() {
+        let id = LIVE.members[i].id
+        if allocated(id) && !witness(id) && LINKS[i].inbound && LINKS[i].outbound { mask = raft.add(mask, id) }
+    }
+    mask
+}
+
+fn covers_validators(approvals: raft.Members) -> bool {
+    raft.subset(validators(), approvals)
+}
+
+fn decline(ticket: &[u8]) -> bool {
+    let origin = ticket[24] as usize
+    if origin != LIVE.id { return bus.send_action(route_index(origin), "config.declined", ticket, "") }
+    if !equal_bytes(ticket, &TICKET) { return false }
+    DECLINED = true
+    true
+}
+
+fn send_vote(peer: usize, ticket: &[u8], accept: bool) -> bool {
+    var result: [u8; ..2 + raft.MEMBERS_BYTES + SECTION_BYTES] = []
+    result.push(if accept { 1 + (config.NEEDS_RESTART | STAGED_REASON) } else { 0 })
+    result.push(LIVE.id as u8)
+    result.extend(&raft.encode_members(validators()))
+    if accept { result.extend(&HASHES.sections) }
+    bus.send_action(peer, "config.vote", ticket, &result)
+}
+
+pub fn validated_probe(ok: bool) {
+    let accept = ok && bytes.get_u64be(&PROBE, 0) == REVISION && bytes.get_u64be(&PROBE, 16) == TERM && recent_quorum()
+    if accept && LEADER == LIVE.id {
+        POLICY_VOTE = PROBE
+        VALIDATED_LIMITS = offered_limits(network_limits(&NEXT))
+        VALIDATED_HASH = HASHES.candidate
+        VALIDATED_LAYOUT = NEXT_LAYOUT_HASH
+        if LIVE.permissions { POLICY_REVISION = permissions.validated_revision() }
+    }
+    let _ = send_vote(PROBE_OWNER, &PROBE, accept)
+}
+
+fn receive_vote(sender: usize, ticket: &[u8], data: &[u8]) -> bool {
+    let offset = 2 + raft.MEMBERS_BYTES
+    if data.len() < offset || data.len() > offset + SECTION_BYTES || data[0] > 128 { return false }
+    let votes = match raft.decode_members(&data[2..offset]) { Some(v) => v, None => return false }
+    let origin = ticket[24] as usize
+    let id = data[1] as usize
+    if !allocated(id) || witness(id) || id == origin { return false }
+    if origin != LIVE.id {
+        // Only the leader relays, and only on behalf of the actual voter.
+        return active_leader() && sender == id &&
+            bus.send_action(route_index(origin), "config.vote", ticket, data)
+    }
+    if sender != id && sender != LEADER { return false }
+    let peer = route_index(id)
+    if !equal_bytes(ticket, &TICKET) || RESPONSES[peer] != 1 { return false }
+    RESPONSES[peer] = if data[0] != 0 { 2 } else { 3 }
+    if data[0] != 0 && !equal_bytes(&HASHES.sections, &data[offset..data.len()]) {
+        let _ = shared_mismatch(&LIVE.members[peer].name, &data[offset..data.len()])
+        RESPONSES[peer] = 4
+    }
+    if data[0] != 0 { WILL_RESTART |= data[0] - 1 }
+    REQUIRED = raft.combine(REQUIRED, votes)
+    true
+}
+
+fn request_probe(peer: usize) -> bool {
+    if serving_peer(peer) { return bus.send_action(peer, "config.probe", &TICKET, &config.SOURCE) }
+    let id = LIVE.members[peer].id
+    if LEADER == LIVE.id || LEADER == id { return false }
+    var relay: [u8; ..TICKET_SIZE + 1] = []
+    relay.extend(&TICKET)
+    relay.push(id as u8)
+    bus.send_action(route_index(LEADER), "config.relay", &relay, &config.SOURCE)
+}
+
+fn deployment_action(peer: usize, verb: &[u8], key: &[u8], data: &[u8]) -> bool {
+    if equal_bytes(verb, "config.report") { return key.len() == 0 && accept_config_report(peer, data) }
+    if !LIVE.configuration || key.len() < TICKET_SIZE || control.DRAINING { return false }
+    let ticket = &key[0..TICKET_SIZE]
+    let base = bytes.get_u64be(key, 0)
+    let origin = key[24] as usize
+    let sender = LIVE.members[peer].id
+    if !allocated(origin) || witness(origin) || !allocated(sender) || bytes.get_u64be(key, 16) != TERM { return false }
+    if equal_bytes(verb, "config.vote") { return receive_vote(sender, ticket, data) }
+    if equal_bytes(verb, "config.declined") { return sender == LEADER && origin == LIVE.id && decline(ticket) }
+    if equal_bytes(verb, "config.commit") {
+        let offset = TICKET_SIZE + raft.MEMBERS_BYTES
+        if key.len() != offset + 33 + LIMIT_BYTES || sender != origin || !active_leader() { return false }
+        let named = key[offset] & 128 != 0
+        if named != (LIVE.queues && feature(QUEUE_FEATURE)) { return decline(ticket) }
+        let approvals = match raft.decode_members(&key[TICKET_SIZE..offset]) { Some(v) => v, None => return false }
+        let limits = match decode_limits(&key[offset + 33..key.len()], LIVE.claims) {
+            Ok(v) => v, Err(_) => return decline(ticket),
+        }
+        if named {
+            var r = bytes.reader(data)
+            let layout = match bus.read_string(&mut r) { Ok(b) => b, Err(_) => return decline(ticket) }
+            return stage_deployment(base, r.rest(), ticket, approvals, &key[offset + 1..offset + 33],
+                key[offset] & 127, limits, layout) || decline(ticket)
+        }
+        return stage_deployment(base, data, ticket, approvals, &key[offset + 1..offset + 33], key[offset], limits, "") || decline(ticket)
+    }
+    if equal_bytes(verb, "config.relay") {
+        if key.len() != TICKET_SIZE + 1 || sender != origin || !active_leader() { return false }
+        let id = key[TICKET_SIZE] as usize
+        if !allocated(id) || witness(id) || id == LIVE.id || id == origin { return false }
+        return bus.send_action(route_index(id), "config.probe", ticket, data)
+    }
+    if !equal_bytes(verb, "config.probe") || is_witness() || (sender != origin && sender != LEADER) { return false }
+    if base == 0 || base != REVISION || !recent_quorum() || !config.probe(data) {
+        return send_vote(peer, ticket, false)
+    }
+    for i in 0..TICKET_SIZE { PROBE[i] = ticket[i] }
+    PROBE_OWNER = peer
+    true
+}
+
+fn reject_deployment(reason: &[u8], peer: &[u8]) -> bool {
+    config.LAST_ERROR.clear()
+    config.LAST_ERROR.extend(reason)
+    config.LAST_ERROR.extend(peer)
+    logger.warn(fmt.text(n = 1024, "deployment: {}", &config.LAST_ERROR).bytes())
+    false
+}
+
+// Never hold staged Lua settings across this await. The worker first rolls
+// back the scratch configuration, and re-evaluates the committed source in
+// a fresh VM before publishing it locally.
+pub async fn deploy() -> bool {
+    let ok = await validate_deployment()
+    // One refusal ends the attempt while other peers can still be voting.
+    // Their late votes must not be compared with the restored settings,
+    // which would replace the reported reason and name a healthy peer.
+    RESPONSES = [0; bus.PEERS]
+    ok
+}
+
+async fn validate_deployment() -> bool {
+    if REVISION == 0 || !recent_quorum() || control.DRAINING {
+        return reject_deployment("The configuration log needs an elected leader and a quorum.", "")
+    }
+    if equal_bytes(&config.SOURCE, &SOURCES.deployed) {
+        return shared_valid() || reject_deployment("Shared configuration differs from the committed deployment on peer ", &LIVE.name)
+    }
+    if is_witness() { return reject_deployment("Submit configuration changes on a serving peer.", "") }
+    let base = REVISION
+    let term = TERM
+    bytes.set_u64be(&mut TICKET, 0, base)
+    bytes.set_u64be(&mut TICKET, 8, clock.monotonic_us())
+    bytes.set_u64be(&mut TICKET, 16, term)
+    TICKET[24] = LIVE.id as u8
+    RESPONSES = [0; bus.PEERS]
+    REQUIRED = raft.EMPTY_MEMBERS
+    DECLINED = false
+    WILL_RESTART = config.NEEDS_RESTART | STAGED_REASON
+    var approvals = raft.member(LIVE.id)
+    // Allow one additional heartbeat interval per extra validation wave.
+    let waves = raft.count(validators()) / PARALLEL_PROBES
+    let until = clock.monotonic_us() + PROBE_WINDOW + waves as u64 * 150000
+    loop {
+        if base != REVISION || term != TERM || !recent_quorum() || control.DRAINING {
+            return reject_deployment("The configuration or leader changed during validation.", "")
+        }
+        REQUIRED = raft.combine(REQUIRED, validators())
+        var outstanding: usize = 0
+        for i in 0..LIVE.members.len() { if RESPONSES[i] == 1 { outstanding += 1 } }
+        for i in 0..LIVE.members.len() {
+            let id = LIVE.members[i].id
+            if !raft.has(REQUIRED, id) { continue }
+            if RESPONSES[i] == 0 {
+                if outstanding >= PARALLEL_PROBES { continue }
+                if !request_probe(i) {
+                    if clock.monotonic_us() >= until { return reject_deployment("Cannot validate on peer ", &LIVE.members[i].name) }
+                    continue
+                }
+                RESPONSES[i] = 1
+                outstanding += 1
+            }
+            if RESPONSES[i] == 4 { return false }
+            if RESPONSES[i] == 3 { return reject_deployment("Configuration rejected or busy on peer ", &LIVE.members[i].name) }
+            if RESPONSES[i] == 2 { approvals = raft.add(approvals, id) }
+            if RESPONSES[i] == 1 && clock.monotonic_us() >= until {
+                return reject_deployment("Configuration validation timed out on peer ", &LIVE.members[i].name)
+            }
+        }
+        if raft.subset(REQUIRED, approvals) { break }
+        if clock.monotonic_us() >= until { return reject_deployment("Membership changed during configuration validation.", "") }
+        await timer.after(10.ms())
+    }
+    if !config.unchanged() { return reject_deployment("The local configuration file changed during validation.", "") }
+    let limits = offered_limits(network_limits(&NEXT))
+    let sent = if LEADER == LIVE.id {
+        stage_deployment(base, &config.SOURCE, &TICKET, approvals, &HASHES.candidate, WILL_RESTART, limits, &NEXT_LAYOUT)
+    } else {
+        var key: [u8; ..TICKET_SIZE + raft.MEMBERS_BYTES + 33 + LIMIT_BYTES] = []
+        key.extend(&TICKET)
+        key.extend(&raft.encode_members(approvals))
+        let named = LIVE.queues && feature(QUEUE_FEATURE)
+        key.push(if named { WILL_RESTART | 128 } else { WILL_RESTART })
+        key.extend(&HASHES.candidate)
+        key.extend(&encode_limits(limits))
+        if named {
+            var payload: [u8; >..] = []
+            bus.put_string(&mut payload, &NEXT_LAYOUT)
+            payload.extend(&config.SOURCE)
+            bus.send_action(route_index(LEADER), "config.commit", &key, &payload)
+        } else { bus.send_action(route_index(LEADER), "config.commit", &key, &config.SOURCE) }
+    }
+    if !sent { return reject_deployment("Cannot queue the configuration change.", "") }
+    let deadline = clock.monotonic_us() + COMMIT_WINDOW
+    while REVISION == base {
+        if DECLINED { return reject_deployment("The leader could not accept this validated revision. Retry the deployment.", "") }
+        if control.DRAINING || TERM != term || clock.monotonic_us() >= deadline {
+            return reject_deployment("Commit outcome unknown. Check cluster configuration before retrying.", "")
+        }
+        await timer.after(10.ms())
+    }
+    if !equal_bytes(&config.SOURCE, &SOURCES.deployed) { return reject_deployment("A concurrent configuration change won.", "") }
+    ATTEMPTED = REVISION
+    true
+}

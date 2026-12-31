@@ -1,0 +1,316 @@
+// Configuration registry packets are name-based. Keep the indices assigned
+// by the server, including custom data packs, even when a value has to use
+// an older sound or item. A 1.21.5 receiver has no dialog registry.
+use link.Fault
+use str
+use wire
+
+fn configuration(t: &mut State, source: i32, to: i32, down: bool, id: i32, packet: &[u8], body: &mut [u8], out: &mut [u8; >..], cuts: &mut [usize; >..]) -> Result<(), Fault> {
+    if !down {
+        if id == 9 && to < 773 { return Ok(()) }
+        if id == 8 && to == 770 { return Ok(()) }
+        out.extend(packet)
+        return Ok(())
+    }
+    // 1.21.8 and earlier cannot display or accept a code of conduct.
+    // The proxy must never manufacture acceptance on the player's behalf.
+    if id == 19 && to < 773 { return Err(Fault.Invalid) }
+    if to == 770 && (id == 17 || id == 18) { return Ok(()) }
+    // Send missing registries before their tags. A server may finish
+    // without tags, and reconfiguration starts another registry cycle.
+    if id == 13 || id == 3 {
+        if source == 770 && t.registries & 4 == 0 {
+            dialog_registry(out)
+            cuts.push(out.len())
+            t.registries |= 4
+        }
+        if to == 774 {
+            if t.registries & 1 == 0 {
+                if !environment(out, "minecraft:timeline") { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+            }
+            if t.registries & 2 == 0 {
+                if !environment(out, "minecraft:zombie_nautilus_variant") { return Err(Fault.Invalid) }
+                cuts.push(out.len())
+            }
+            t.registries |= 3
+        }
+        if id == 3 { t.registries = 0 }
+    }
+    if id != 13 && (id != 7 || source == 771 && to == 772) {
+        out.extend(packet)
+        return Ok(())
+    }
+    if (source < 773) != (to < 773) {
+        return copper_config(t, source, to, id, body, out)
+    }
+    registry_packet(t, source, to, id, body, out)
+}
+
+fn registry_packet(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    var r = reader(body, source, to, out)
+    if id == 7 {
+        let reg = string(&mut r)
+        if r.bad { return Err(Fault.Invalid) }
+        if source >= 773 {
+            let timeline = str.eq(reg, "minecraft:timeline")
+            let variants = str.eq(reg, "minecraft:zombie_nautilus_variant")
+            if to == 773 && (timeline || variants) { return Ok(()) }
+            if timeline { t.registries |= 1 }
+            if variants { t.registries |= 2 }
+            out.push(7)
+            mount_registry(t, &mut r, reg)
+        } else {
+            if str.eq(reg, "minecraft:dialog") {
+                if to == 770 { return Ok(()) }
+                t.registries |= 4
+            }
+            let dimensions = str.eq(reg, "minecraft:dimension_type")
+            out.push(7)
+            var mark: usize = 0
+            for _i in 0..count(&mut r) {
+                let key = string(&mut r)
+                if flag(&mut r) {
+                    let overworld = str.eq(key, "minecraft:overworld") || str.eq(key, "minecraft:overworld_caves")
+                    walk_nbt(&mut r, false, true, &mut mark, out, dimensions, overworld)
+                }
+                if r.bad { return Err(Fault.Invalid) }
+            }
+            r.mark = mark
+        }
+    } else {
+        out.push(13)
+        tags(t, &mut r)
+    }
+    if !done(&r) { return Err(Fault.Invalid) }
+    flush_to(&mut r, r.at)
+    Ok(())
+}
+
+fn tag_name(out: &mut [u8; >..], kind: u8, key: &[u8]) {
+    out.push(kind)
+    put_nbt_string(out, key)
+}
+
+fn name_field(out: &mut [u8; >..], key: &[u8], value: &[u8]) {
+    tag_name(out, 8, key)
+    put_nbt_string(out, value)
+}
+
+fn title(out: &mut [u8; >..], key: &[u8], value: &[u8]) {
+    tag_name(out, 10, key)
+    name_field(out, "translate", value)
+    out.push(0)
+}
+
+fn dialog(out: &mut [u8; >..], name: &[u8], label: &[u8], heading: &[u8], group: &[u8]) {
+    wire.put_string(out, name)
+    out.extend(&[1, 10])
+    title(out, "external_title", label)
+    tag_name(out, 3, "button_width")
+    out.extend(&[0, 0, 1, 54])
+    tag_name(out, 3, "columns")
+    out.extend(&[0, 0, 0, 1])
+    tag_name(out, 10, "exit_action")
+    tag_name(out, 3, "width")
+    out.extend(&[0, 0, 0, 200])
+    title(out, "label", "gui.back")
+    out.push(0)
+    title(out, "title", heading)
+    if group.len() == 0 { name_field(out, "type", "minecraft:server_links") } else {
+        name_field(out, "type", "minecraft:dialog_list")
+        name_field(out, "dialogs", group)
+    }
+    out.push(0)
+}
+
+fn dialog_registry(out: &mut [u8; >..]) {
+    out.push(7)
+    wire.put_string(out, "minecraft:dialog")
+    out.push(3)
+    dialog(out, "minecraft:custom_options", "menu.custom_options", "menu.custom_options.title", "#minecraft:pause_screen_additions")
+    dialog(out, "minecraft:quick_actions", "menu.quick_actions", "menu.quick_actions.title", "#minecraft:quick_actions")
+    dialog(out, "minecraft:server_links", "menu.server_links", "menu.server_links.title", "")
+}
+
+// Missing tags introduced or removed by 1.21.6. A data pack that already
+// provides one of the names takes precedence over these vanilla defaults.
+struct Tag { registry: &[u8], key: &[u8], entries: &[i32] }
+static NEW_TAGS: [Tag; 9] = [
+    Tag { registry: "minecraft:block", key: "minecraft:happy_ghast_avoids", entries: &[821, 266, 169, 639, 183, 1042] },
+    Tag { registry: "minecraft:block", key: "minecraft:triggers_ambient_desert_dry_vegetation_block_sounds", entries: &[522, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 37, 39] },
+    Tag { registry: "minecraft:block", key: "minecraft:triggers_ambient_desert_sand_block_sounds", entries: &[37, 39] },
+    Tag { registry: "minecraft:block", key: "minecraft:triggers_ambient_dried_ghast_block_sounds", entries: &[273, 274] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:can_equip_harness", entries: &[56] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:followable_friendly_mobs", entries: &[4, 11, 19, 20, 25, 28, 34, 52, 60, 56, 64, 111, 76, 84, 87, 92, 93, 95, 99, 103, 106, 114, 124, 134, 143] },
+    Tag { registry: "minecraft:item", key: "minecraft:happy_ghast_food", entries: &[971] },
+    Tag { registry: "minecraft:item", key: "minecraft:happy_ghast_tempt_items", entries: &[971, 802, 803, 804, 805, 806, 807, 808, 809, 810, 811, 812, 813, 814, 815, 816, 817] },
+    Tag { registry: "minecraft:item", key: "minecraft:harnesses", entries: &[802, 803, 804, 805, 806, 807, 808, 809, 810, 811, 812, 813, 814, 815, 816, 817] },
+]
+static OLD_TAGS: [Tag; 1] = [
+    Tag { registry: "minecraft:block", key: "minecraft:plays_ambient_desert_block_sounds", entries: &[522, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 37, 39] },
+]
+
+fn tag_kind(r: &Reader, name: &[u8]) -> Registry {
+    if str.eq(name, "minecraft:item") { return Registry.Item }
+    if str.eq(name, "minecraft:sound_event") { return Registry.Sound }
+    if r.source >= 773 && str.eq(name, "minecraft:mob_effect") { return Registry.Effect }
+    if caves_pair(r.source, r.target) || r.source == 770 || r.target == 770 || r.source <= 754 || r.source >= 773 || r.target >= 773 {
+        if str.eq(name, "minecraft:block") { return Registry.Block }
+        if str.eq(name, "minecraft:entity_type") { return Registry.Entity }
+    }
+    Registry.Plain
+}
+
+fn tag_list(r: &mut Reader, name: &[u8], extra: &[Tag], indices: &[u16] = &[]) {
+    let kind = tag_kind(r, name)
+    let events = r.source.min(r.target) == 775 && str.eq(name, "minecraft:game_event")
+    let start = r.at
+    var names = count(r)
+    let pos = reserve(r, start)
+    var given: u64 = 0
+    for _i in 0..names {
+        let key = string(r)
+        for j in 0..extra.len() {
+            if str.eq(key, extra[j].key) { given |= 1 << (j as u64) }
+        }
+        for _j in 0..count(r) {
+            if events {
+                let p = r.at
+                let id = vint(r)
+                if id < 0 || id >= (if r.source == 775 { 60 } else { 61 }) { r.bad = true } else {
+                    replace_id(r, p, if r.source == 775 { shift(&SULFUR_GAME_EVENT_UP, id) } else { shift(&SULFUR_GAME_EVENT_DOWN, id) })
+                }
+            } else { let _ = registry_id(r, kind) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+    flush_to(r, r.at)
+    for i in 0..extra.len() {
+        let tag = &extra[i]
+        if given & (1 << (i as u64)) != 0 || !str.eq(tag.registry, name) { continue }
+        wire.put_string(r.out, tag.key)
+        if str.eq(name, "minecraft:worldgen/biome") || r.source >= 775 && str.eq(name, "minecraft:damage_type") {
+            let first = r.out.len()
+            r.out.push(0)
+            for j in 0..tag.entries.len() {
+                let ix = tag.entries[j] as usize
+                if ix < indices.len() && indices[ix] > 0 {
+                    r.out[first] += 1
+                    wire.put_varint(r.out, indices[ix] as i32 - 1)
+                }
+            }
+        } else {
+            wire.put_varint(r.out, tag.entries.len() as i32)
+            for j in 0..tag.entries.len() { wire.put_varint(r.out, tag.entries[j]) }
+        }
+        names += 1
+    }
+    finish_count(r, pos, names)
+}
+
+fn tags(t: &State, r: &mut Reader) {
+    let start = r.at
+    let size = count(r)
+    let pos = reserve(r, start)
+    var kept: usize = 0
+    var dialogs = false
+    var timeline = false
+    for _i in 0..size {
+        let p = r.at
+        let name = string(r)
+        let is_dialog = str.eq(name, "minecraft:dialog")
+        dialogs = dialogs || is_dialog
+        let is_timeline = str.eq(name, "minecraft:timeline")
+        timeline = timeline || is_timeline
+        if is_dialog && r.target == 770 || r.target == 773 && (is_timeline || str.eq(name, "minecraft:zombie_nautilus_variant")) {
+            for _j in 0..count(r) {
+                let _ = string(r)
+                for _k in 0..count(r) {
+                    let _ = vint(r)
+                    if r.bad { return }
+                }
+                if r.bad { return }
+            }
+            replace(r, p, &[])
+            continue
+        }
+        if r.source == 770 { tag_list(r, name, &NEW_TAGS) } else if r.target == 770 { tag_list(r, name, &OLD_TAGS) } else if r.target == 773 { tag_list(r, name, &TAGS_773, &t.registry_indices) } else if r.target == 774 { tag_list(r, name, &TAGS_774, &t.registry_indices) } else { tag_list(r, name, &[]) }
+        if r.bad { return }
+        kept += 1
+    }
+    if r.source == 770 && !dialogs {
+        flush_to(r, r.at)
+        wire.put_string(r.out, "minecraft:dialog")
+        r.out.push(2)
+        wire.put_string(r.out, "minecraft:pause_screen_additions")
+        r.out.push(0)
+        wire.put_string(r.out, "minecraft:quick_actions")
+        r.out.push(0)
+        kept += 1
+    }
+    if r.source == 773 && !timeline {
+        flush_to(r, r.at)
+        wire.put_string(r.out, "minecraft:timeline")
+        let first = r.out.len()
+        r.out.push(0)
+        for i in 0..TAGS_774.len() {
+            let tag = &TAGS_774[i]
+            if str.eq(tag.registry, "minecraft:timeline") {
+                r.out[first] += 1
+                wire.put_string(r.out, tag.key)
+                wire.put_varint(r.out, tag.entries.len() as i32)
+                for j in 0..tag.entries.len() { wire.put_varint(r.out, tag.entries[j]) }
+            }
+        }
+        kept += 1
+    }
+    finish_count(r, pos, kept)
+}
+
+// Applying the surrounding registry codecs in wire order ensures tag
+// defaults inserted for one release are translated into the next one's
+// indices. 1.21.8 and 1.21.9 share named registry layouts.
+fn copper_config(t: &mut State, source: i32, to: i32, id: i32, body: &mut [u8], out: &mut [u8; >..]) -> Result<(), Fault> {
+    let up = source < 773
+    let a: i32 = if up { 772 } else { 773 }
+    let b: i32 = if up { 773 } else { 772 }
+    // Only the tag packet changes on the 772 to 773 edge. A registry
+    // payload can be handed directly to the nearest applicable codec.
+    if id == 7 {
+        if source == a {
+            if to != b { return registry_packet(t, b, to, id, body, out) }
+            out.push(7)
+            out.extend(body)
+            return Ok(())
+        }
+        if to == b { return registry_packet(t, source, a, id, body, out) }
+    }
+    var stage: [u8; >..] = []
+    if source != a {
+        registry_packet(t, source, a, id, body, &mut stage)?
+        if stage.len() == 0 { return Ok(()) }
+    } else {
+        stage.push(id as u8)
+        stage.extend(body)
+    }
+    if id == 7 { return registry_packet(t, b, to, id, &mut stage[1..stage.len()], out) }
+    var middle: [u8; >..] = []
+    if id == 13 {
+        middle.push(13)
+        var r = reader(&mut stage[1..stage.len()], a, b, &mut middle)
+        for _i in 0..count(&mut r) {
+            let name = string(&mut r)
+            if up { tag_list(&mut r, name, &COPPER_TAGS_773) } else { tag_list(&mut r, name, &[]) }
+            if r.bad { return Err(Fault.Invalid) }
+        }
+        if !done(&r) { return Err(Fault.Invalid) }
+        flush_to(&mut r, r.at)
+    } else { middle.extend(&stage) }
+    if to == b {
+        out.extend(&middle)
+        return Ok(())
+    }
+    registry_packet(t, b, to, id, &mut middle[1..middle.len()], out)
+}

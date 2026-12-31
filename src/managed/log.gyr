@@ -1,0 +1,98 @@
+// Merge stdout/stderr into one nonblocking pipe. Keep two log generations.
+// The supervisor alone reads the pipe. Both log readers and writers reject
+// links and special files, including a FIFO left by a previous child.
+use hal.host.Errno
+use os.file
+use os.sys
+
+const LOG_LIMIT: u64 = 32 * 1024 * 1024
+pub const TAIL: usize = 64 * 1024
+pub struct LogPage { pub cursor: u64, pub truncated: bool, pub has_more: bool }
+pub const EMPTY_LOG: LogPage = LogPage { cursor: 0, truncated: false, has_more: false }
+
+fn regular(pathname: &[u8], flags: i32) -> Result<file.File, Errno> {
+    match file.lstat(pathname) {
+        Ok(meta) => if meta.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) },
+        Err(e) => if e.code != sys.ENOENT { return Err(e) },
+    }
+    let f = file.open_with(pathname, flags | sys.O_NONBLOCK | NOFOLLOW, 0x180)?
+    match file.fstat(&f) {
+        Ok(meta) => if meta.kind == file.Kind.File { return Ok(f) },
+        Err(_) => {}
+    }
+    let _ = file.close(f)
+    Err(Errno { code: sys.EINVAL })
+}
+
+fn append_log(i: usize, data: &[u8]) -> Result<(), Errno> {
+    let name = file_path(&LIVE[i].directory, "rift-server.log")?
+    if let Ok(meta) = file.lstat(&name) {
+        if meta.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) }
+        if meta.size >= LOG_LIMIT {
+            let old = file_path(&LIVE[i].directory, "rift-server.log.1")?
+            // Replacing a directory or link is never necessary.
+            if let Ok(target) = file.lstat(&old) {
+                if target.kind != file.Kind.File { return Err(Errno { code: sys.EINVAL }) }
+            }
+            file.rename(&name, &old)?
+        }
+    }
+    var log = regular(&name, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND)?
+    let result = file.write(&mut log, data)
+    let closed = file.close(log)
+    result?
+    closed
+}
+
+// Bound the amount of output serviced in one executor turn. A child
+// writing faster than this is backpressured by its pipe. Read the pipe
+// handle directly, just as the component worker does on Windows.
+fn drain_log(i: usize, reader: &mut file.File) {
+    var bytes: [u8; 16384] = [0; 16384]
+    for _ in 0..16 {
+        let n = match sys_read(file.fd(reader), &mut bytes) {
+            Ok(k) => k,
+            Err(e) => { if e.code == sys.EINTR { continue }; return }
+        }
+        if n == 0 { return }
+        if append_log(i, &bytes[0..n]).is_err() && SERVERS[i].error.len() == 0 {
+            record(i, "cannot append to rift-server.log")
+        }
+    }
+}
+
+// Offsets always count original file bytes, even when JSON encoding later
+// replaces malformed UTF-8. Never skip a partial line between two pages.
+fn tail(i: usize, cursor: Option<u64>, page: &mut LogPage, out: &mut [u8; >..]) -> bool {
+    let name = match file_path(&LIVE[i].directory, "rift-server.log") { Ok(p) => p, Err(_) => return false }
+    page = EMPTY_LOG
+    let f = match regular(&name, sys.O_RDONLY) {
+        Ok(f) => f,
+        Err(e) => {
+            page.truncated = cursor.unwrap_or(0) > 0
+            return e.code == sys.ENOENT
+        }
+    }
+    let length = match file.size(&f) { Ok(n) => n, Err(_) => { let _ = file.close(f); return false } }
+    page.truncated = cursor.unwrap_or(0) > length
+    let last = if length > TAIL as u64 { length - TAIL as u64 } else { 0 }
+    let start = if page.truncated { last } else { cursor.unwrap_or(last) }
+    let limit = (length - start).min(TAIL as u64) as usize
+    var data: [u8; TAIL] = [0; TAIL]
+    var n: usize = 0
+    while n < limit {
+        match file.read_at(&f, &mut data[n..limit], start + n as u64) {
+            Ok(k) => { if k == 0 { break }; n += k }
+            Err(e) => {
+                if e.code == sys.EINTR { continue }
+                let _ = file.close(f)
+                return false
+            }
+        }
+    }
+    let _ = file.close(f)
+    page.cursor = start + n as u64
+    page.has_more = n == limit && page.cursor < length
+    out.extend(&data[0..n])
+    true
+}

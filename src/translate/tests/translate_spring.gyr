@@ -1,0 +1,145 @@
+use presentation.catalog
+use str
+use translate
+use wire
+
+#[test]
+fn translation_spring_stacks() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    var old: [u8; >..] = [19, 0, 0]
+    var new: [u8; >..] = [18, 0, 0]
+    wire.put_varint(&mut old, 1385)
+    wire.put_varint(&mut new, 1385)
+    for i in 0..1385 {
+        let item = catalog.remap_item(769, 770, i).unwrap()
+        old.push(1)
+        new.push(1)
+        wire.put_varint(&mut old, i)
+        wire.put_varint(&mut new, item)
+        old.extend(&[0, 0])
+        new.extend(&[0, 0])
+    }
+    old.push(0)
+    new.push(0)
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    // An invisible unbreakable flag and visible enchantments. The new
+    // tooltip display component can occur before or after its targets.
+    check_translation(&mut up, true, &[90, 1, 1, 2, 0, 4, 0, 10, 1, 3, 2, 1], &[89, 1, 1, 3, 0, 4, 10, 1, 3, 2, 15, 0, 1, 4])
+    check_translation(&mut down, true, &[89, 1, 1, 3, 0, 4, 10, 1, 3, 2, 15, 0, 1, 4], &[90, 1, 1, 2, 0, 4, 0, 10, 1, 3, 2, 1])
+    check_translation(&mut down, true, &[89, 1, 1, 3, 0, 15, 0, 1, 4, 4, 10, 1, 3, 2], &[90, 1, 1, 2, 0, 4, 0, 10, 1, 3, 2, 1])
+    check_translation(&mut up, false, &[54, 0, 1, 1, 1, 1, 0, 25, 7, 0, 0, 0, 0, 0, 1, 1], &[54, 0, 1, 1, 1, 1, 0, 26, 0, 0, 0, 0, 0, 1])
+    check_translation(&mut down, false, &[54, 0, 1, 1, 1, 1, 0, 26, 0, 0, 0, 0, 0, 1], &[54, 0, 1, 1, 1, 1, 0, 25, 7, 0, 0, 0, 0, 0, 1, 1])
+    reject_translation(&mut up, false, &[54, 0, 1, 1, 1, 1, 0, 25, 6, 0, 0, 0, 0, 0, 1, 1])
+    // The container's item carries a remainder, charged projectiles and
+    // a bundle. All four nested fields retain the enclosing item schema.
+    let before: [u8] = [90, 1, 1, 1, 0, 62, 1, 1, 1, 3, 0,
+        23, 1, 203, 9, 0, 0, 39, 1, 2, 1, 1, 0, 4, 1, 40, 1, 1, 1, 1, 0, 3, 42]
+    let after: [u8] = [89, 1, 1, 1, 0, 66, 1, 1, 1, 3, 0,
+        22, 1, 214, 9, 0, 0, 40, 1, 2, 1, 1, 0, 4, 41, 1, 1, 1, 1, 0, 3, 42]
+    check_translation(&mut up, true, &before, &after)
+    check_translation(&mut down, true, &after, &before)
+    reject_translation(&mut down, true, &after[0..after.len() - 1])
+    check_translation(&mut up, true, &[18, 0], &[17, 0])
+}
+
+#[test]
+fn translation_spring_slot_predictions() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    let old: [u8; 17] = [16, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2, 1, 1, 0, 3, 17, 0]
+    let new: [u8; 21] = [16, 0, 0, 0, 1, 0, 0, 1, 0, 1, 1, 1, 2, 1, 3, 180, 52, 102, 33, 0, 0]
+    check_translation(&mut down, false, &old, &new)
+    // Reconstruct the old slot using the authoritative server component
+    // patch. A new menu cannot inherit data from the previous menu.
+    check_translation(&mut up, true, &[21, 0, 0, 0, 1, 2, 1, 1, 0, 3, 17], &[20, 0, 0, 0, 1, 2, 1, 1, 0, 3, 17])
+    check_translation(&mut up, false, &new, &old)
+    check_translation(&mut up, true, &[18, 0], &[17, 0])
+    check_translation(&mut up, false, &new, &[16, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2, 1, 0, 0, 0])
+    reject_translation(&mut up, false, &new[0..20])
+}
+
+#[test]
+fn translation_spring_chat_and_commands() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    var old: [u8; >..] = [59]
+    var new: [u8; >..] = [58, 0]
+    for _i in 0..36 {
+        old.push(0)
+        new.push(0)
+    }
+    old.extend(&[0, 0, 0, 1, 8, 0, 1, 65, 0])
+    new.extend(&[0, 0, 0, 1, 8, 0, 1, 65, 0])
+    check_translation(&mut up, true, &old, &new)
+    new[1] = 1
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    let text: [u8; 24] = [7, 1, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]
+    var full: [u8; >..] = []
+    full.extend(&text)
+    full.push(0)
+    check_translation(&mut down, false, &text, &full)
+    full[24] = 81
+    check_translation(&mut up, false, &full, &text)
+    reject_translation(&mut up, false, &text)
+    check_translation(&mut down, true, &[16, 1, 2, 0, 1, 120, 47, 1, 121, 0], &[17, 1, 2, 0, 1, 120, 35, 0])
+    check_translation(&mut up, true, &[17, 1, 2, 0, 1, 120, 53, 0], &[16, 1, 2, 0, 1, 120, 54, 0])
+}
+
+#[test]
+fn translation_spring_terrain() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    let voxel: [u8; 8] = [0, 1, 0, 1, 0, 0, 0, 0]
+    let adapted: [u8; 8] = [0, 1, 0, 1, 0, 0, 0, 0]
+    var old: [u8; >..] = [40, 0, 0, 0, 0, 0, 0, 0, 0, 10, 12, 0, 15]
+    old.extend("MOTION_BLOCKING")
+    old.extend(&[0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 0, 8])
+    old.extend(&voxel)
+    old.extend(&[0, 0, 0, 0, 0, 0, 0])
+    var new: [u8; >..] = [39, 0, 0, 0, 0, 0, 0, 0, 0, 1, 4, 1, 0, 0, 0, 1, 2, 3, 4, 5, 8]
+    new.extend(&adapted)
+    new.extend(&[0, 0, 0, 0, 0, 0, 0])
+    check_translation(&mut up, true, &old, &new)
+    check_translation(&mut down, true, &new, &old)
+    check_translation(&mut up, true, &[14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0], &[13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0])
+    reject_translation(&mut up, true, &[14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 1])
+}
+
+#[test]
+fn translation_spring_experience_orbs() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    var old: [u8; 28] = [0; 28]
+    old[0] = 2
+    old[1] = 42
+    old[27] = 7
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.PLAY, &mut data, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 53 && data[0] == 1 && data[1] == 42 && data[18] == 47)
+    assert(str.eq(&data[53..data.len()], &[92, 42, 8, 1, 7, 255]))
+    old[27] = 0
+    check_translation(&mut down, true, &data[0..53], &old)
+    check_translation(&mut down, true, &data[53..data.len()], &[93, 42, 255])
+    check_translation(&mut up, true, &[93, 7, 8, 22, 0, 9, 24, 1, 255], &[92, 7, 8, 22, 9, 9, 26, 2, 255])
+}
+
+#[test]
+fn translation_spring_registry_cycle() {
+    var up = translate.new(770, 769)
+    var down = translate.new(769, 770)
+    var data: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &[3], true, translate.CONFIG, &mut data, &mut cuts).unwrap()
+    assert(cuts.len() == 8 && data[cuts[7]] == 3)
+    assert(str.contains(&data[0..cuts[0]], "minecraft:cat_variant"))
+    assert(str.contains(&data[cuts[5]..cuts[6]], "minecraft:test_environment"))
+    assert(str.contains(&data[cuts[6]..cuts[7]], "minecraft:test_instance"))
+    var dropped: [u8; >..] = []
+    translate.rewrite(&mut down, &data[0..cuts[0]], true, translate.CONFIG, &mut dropped).unwrap()
+    assert(dropped.len() == 0)
+    check_translation(&mut down, true, &[92, 9, 8, 22, 9, 255], &[93, 9, 8, 22, 0, 255])
+}

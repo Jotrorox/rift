@@ -1,0 +1,73 @@
+// 1.16.2 rearranged tool, food and equipment IDs and added the
+// piglin brute and its spawn egg and sounds. Each range is (start, delta).
+static NETHER_ITEM_UP: [i32; 74] = [
+    0, 0, 572, 27, 575, -3, 586, 12, 587, -4, 591, -3, 595, 8, 599, 14,
+    602, -9, 606, 2, 610, 6, 613, -26, 614, -22, 615, -13, 616, -9, 617, -20,
+    618, -6, 619, 0, 694, 16, 695, 14, 696, -2, 698, 8, 699, 6, 700, 4,
+    701, 2, 702, 0, 703, -2, 704, -4, 705, -6, 706, -8, 707, -10, 708, 4,
+    709, -2, 711, 0, 712, -16, 713, 0, 791, 1,
+]
+static NETHER_ITEM_DOWN: [i32; 74] = [
+    0, 0, 572, 3, 583, 4, 587, 26, 588, 3, 592, 22, 593, 9, 597, 20,
+    598, -12, 599, -27, 602, 13, 603, -8, 607, 9, 608, -2, 612, 6, 613, -14,
+    616, -6, 619, 0, 694, 2, 696, 16, 697, 10, 698, 8, 699, 6, 700, 4,
+    701, 2, 702, 0, 703, -2, 704, -4, 705, -6, 706, -8, 707, 2, 709, -14,
+    710, -16, 711, 0, 712, -4, 713, 0, 791, -1,
+]
+static NETHER_SOUND_EVENT_UP: [i32; 6] = [
+    0, 0, 587, 1, 625, 7,
+]
+static NETHER_SOUND_EVENT_DOWN: [i32; 12] = [
+    0, 0, 587, -1, 626, -10, 628, -9, 629, -8, 630, -7,
+]
+
+static NETHER_TAGS_751: [Tag; 4] = [
+    Tag { registry: "minecraft:block", key: "minecraft:base_stone_nether", entries: &[193, 196, 743] },
+    Tag { registry: "minecraft:block", key: "minecraft:base_stone_overworld", entries: &[1, 2, 4, 6] },
+    Tag { registry: "minecraft:block", key: "minecraft:mushroom_grow_block", entries: &[253, 11, 696, 687] },
+    Tag { registry: "minecraft:item", key: "minecraft:stone_crafting_materials", entries: &[14, 963] },
+]
+
+static NETHER_TAGS_736: [Tag; 1] = [
+    Tag { registry: "minecraft:item", key: "minecraft:furnace_materials", entries: &[14, 962] },
+]
+
+fn nether_id(source: i32, kind: Registry, id: i32) -> i32 {
+    if id < 0 { return -1 }
+    let up = source < 751
+    match kind {
+        Registry.Item => {
+            if id >= (if up { 975 } else { 976 }) { return -1 }
+            if up { shift(&NETHER_ITEM_UP, id) } else { shift(&NETHER_ITEM_DOWN, id) }
+        }
+        Registry.Sound => {
+            if id >= (if up { 985 } else { 992 }) { return -1 }
+            if up { shift(&NETHER_SOUND_EVENT_UP, id) } else { shift(&NETHER_SOUND_EVENT_DOWN, id) }
+        }
+        Registry.Entity => {
+            if id >= (if up { 107 } else { 108 }) { return -1 }
+            if id < 61 { id } else if up { id + 1 } else { id - 1 }
+        }
+        Registry.BlockState => nether_state(up, id),
+        Registry.Block => if id < 763 { id } else { -1 },
+        Registry.Stat => if id < 74 { id } else { -1 },
+        Registry.Plain | Registry.Effect => id,
+    }
+}
+
+// 1.16.2 added horizontal chains and waterlogged lanterns. An older
+// recipient gets vertical chains and dry lanterns with the same mounting.
+fn nether_state(up: bool, id: i32) -> i32 {
+    if id < 0 || id >= (if up { 17104 } else { 17112 }) { return -1 }
+    if id < 4729 { return id }
+    if up {
+        if id < 4731 { return id + 2 }
+        if id < 14886 { return id + 4 }
+        if id < 14890 { return 14891 + 2 * (id - 14886) }
+        return id + 8
+    }
+    if id < 4735 { return 4729 + (id - 4729) % 2 }
+    if id < 14890 { return id - 4 }
+    if id < 14898 { return 14886 + (id - 14890) / 2 }
+    id - 8
+}

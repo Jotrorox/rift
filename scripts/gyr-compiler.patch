@@ -1,0 +1,311 @@
+--- a/src/roots.c
++++ b/src/roots.c
+@@ -32,14 +32,14 @@
+-#define ROOTS_MAX 128           /* roots and locations per function */
++#define ROOTS_MAX 192           /* roots and locations per function */
+ #define ROOTS_MAX_BLOCKS 4096
+ #define ROOTS_MAX_TEMPS 16384
+-#define ROOTS_MAX_SUMMARY 64    /* entries per summary list */
+-#define ROOTS_MAX_ALIAS 4096    /* the alias list's: pairs of roots, so it grows with the square */
+-#define ROOTS_MAX_INSTANCES 32  /* root patterns per function */
++#define ROOTS_MAX_SUMMARY 128    /* entries per summary list */
++#define ROOTS_MAX_ALIAS 8192    /* the alias list's: pairs of roots, so it grows with the square */
++#define ROOTS_MAX_INSTANCES 64  /* root patterns per function */
+ #define ROOTS_MAX_LOCALS 1024   /* local declarations per function */
+-#define ROOTS_MAX_EVENTS 4096   /* static truncations and escapes */
++#define ROOTS_MAX_EVENTS 16384   /* static truncations and escapes */
+ #define ROOTS_MAX_PARAMS 32
+ #define ROOTS_MAX_LAMBDA 8      /* local fn bodies expanded in each other */
+-#define ROOTS_MAX_TEV 64        /* truncations per block, for T3 */
++#define ROOTS_MAX_TEV 256        /* truncations per block, for T3 */
+ #define ROOTS_MAX_FNVALS 256    /* functions used as values */
+ #define ROOTS_MAX_DEC_TABLE 4096  /* modules, files a cache entry names (docs/cache.md §3.3) */
+ #define ROOTS_MAX_DEC_INST 65536  /* specialisations a function's entry records */
+--- a/src/stacks.h
++++ b/src/stacks.h
+@@ -19,10 +19,10 @@
+  * it reported. */
+ int stacks_check(struct program *p);
+ 
+-#define DS_MAX_STACKS 64      /* data stacks per program */
++#define DS_MAX_STACKS 96      /* data stacks per program */
+ #define DS_HOST_REGION_MAX (1u << 30)  /* the span of a host's array view (docs/host.md §13.1) */
+ #define DS_HOST_RESERVE_MAX (1ull << 40) /* a host's reservation of one checked stack */
+-#define DS_MAX_VALUES 512     /* growing arrays per program */
++#define DS_MAX_VALUES 1024     /* growing arrays per program */
+ #define DS_MAX_FN_VALUES 64   /* growing arrays per function */
+ #define DS_INF UINT32_MAX     /* an unbounded count or size */
+ #define DS_RET 63             /* bit of a function's result in ds_pushed() */
+--- a/src/events.h
++++ b/src/events.h
+@@ -16,7 +16,7 @@
+ #define EV_MAX_TASKS 64        /* task contexts: a task per spawn site */
+ #define EV_MAX_WAITS 512       /* registrations in the whole program */
+ #define EV_MAX_DEPTH 32        /* calls and futures followed into */
+-#define EV_MAX_WORK 16000000   /* instructions visited, each round */
++#define EV_MAX_WORK 512000000  /* instructions visited, each round */
+ #define EV_MAX_MEM 1024        /* places a reference is stored into */
+ #define EV_MAX_ROUNDS 4        /* walks of every task while a stored reference changes */
+ 
+--- a/src/resolve.h
++++ b/src/resolve.h
+@@ -118,7 +118,7 @@
+ /* [target] and [flash] of gyr.toml (docs/manifest.md §13, docs/flash.md
+  * §2), read with the rest of gyr.toml by comptime_run(). */
+ #define CFG_MAX_CLOCKS 8
+-#define CFG_MAX_PINNED 8
++#define CFG_MAX_PINNED 16
+ #define CFG_CONTAINER_MAX 512   /* [run] container's bytes with its NUL (docs/host.md §10) */
+ #define THREADS_MAX_PROGS 16     /* #[thread] fns of a program (docs/threads.md §1) */
+ #define THREADS_MAX_SLOTS 1024   /* [threads] max at most (docs/threads.md §5.1) */
+--- a/src/ir.h
++++ b/src/ir.h
+@@ -442,7 +442,7 @@
+ 	uint32_t ninto;
+ };
+ 
+-#define IR_MAX_DS 64   /* data stacks: DS_MAX_STACKS (stacks.h) */
++#define IR_MAX_DS 96   /* data stacks: DS_MAX_STACKS (stacks.h) */
+ 
+ struct ir_program {
+ 	arena a;
+--- a/src/guard.h
++++ b/src/guard.h
+@@ -18,7 +18,7 @@
+ #include <stdio.h>
+ 
+ #define GUARD_MAX_CORES 4
+-#define GUARD_MAX_DATA 64       /* data stacks with a guard (DS_MAX_STACKS) */
++#define GUARD_MAX_DATA 96       /* data stacks with a guard (DS_MAX_STACKS) */
+ #define GUARD_MAX_ROWS (GUARD_MAX_CORES + GUARD_MAX_DATA + 5)
+ #define GUARD_MAX_REGIONS 16    /* a unit's regions (MF_MAX_PROTECT) */
+ 
+--- a/src/stacks.c
++++ b/src/stacks.c
+@@ -2035,7 +2035,7 @@
+ 	for (uint32_t v = 0; v < S->ng; v++) {
+ 		if (find(S, v) != v)
+ 			continue;
+-		uint64_t used = 0;
++		uint8_t used[DS_MAX_STACKS] = {0};
+ 		uint8_t mine = 1;
+ 		for (uint32_t m = 0; m < S->ng; m++) {
+ 			if (find(S, m) != v)
+@@ -2044,13 +2044,13 @@
+ 				mine = 2;
+ 			for (uint32_t w = 0; w < S->ng; w++)
+ 				if (vs_get(&S->adj[m], w) && S->colour[find(S, w)] >= 0)
+-					used |= UINT64_C(1) << S->colour[find(S, w)];
++					used[S->colour[find(S, w)]] = 1;
+ 		}
+ 		for (int c = 0; c < DS_MAX_STACKS; c++)
+ 			if (kind[c] && kind[c] != mine)
+-				used |= UINT64_C(1) << c;
++				used[c] = 1;
+ 		int c = 0;
+-		while (c < DS_MAX_STACKS && (used >> c & 1))
++		while (c < DS_MAX_STACKS && used[c])
+ 			c++;
+ 		if (c == DS_MAX_STACKS) {
+ 			if (!warned)
+--- a/src/ir_lower.c
++++ b/src/ir_lower.c
+@@ -1605,6 +1605,44 @@
+ 	}
+ }
+ 
++/* A mutable RAM static can use the IR's implicit zero fill. Recognise
++ * only fixed arrays of literal zeros, including repeats of fully specified
++ * structs. In particular a bounded array also stores its length. */
++static int literal_zero(struct node *x, struct type *t)
++{
++	x = unparen(x);
++	if (!x || !t || x->val)
++		return 0;
++	uint64_t u;
++	int64_t n;
++	if (x->kind == N_INT)
++		return t->kind == TY_INT && !(t->flags & (INT_FIXED | INT_VAR)) &&
++		       int_literal(x, &u) == 0 && !u;
++	if (x->kind == N_BOOL)
++		return t->kind == TY_BOOL && x->op == TOK_KW_FALSE;
++	if (x->kind == N_ARRAY_REPEAT)
++		return t->kind == TY_ARRAY && t->sub == ARR_FIXED &&
++		       literal_int(x->b, &n) && n > 0 && (uint64_t)n == t->len &&
++		       literal_zero(x->a, t->a);
++	if (x->kind != N_STRUCT_LIT || t->kind != TY_STRUCT || variant_enum(x->a))
++		return 0;
++	struct node *s = struct_node(t);
++	uint32_t fields = 0;
++	for (uint32_t i = 0; s && i < s->n; i++) {
++		struct node *f = s->list[i];
++		if (f->kind != N_FIELD)
++			continue;
++		struct node *init = NULL;
++		for (uint32_t j = 0; j < x->n; j++)
++			if (x->list[j]->name == f->name)
++				init = x->list[j]->a;
++		if (!init || !literal_zero(init, field_type(t, f)))
++			return 0;
++		fields++;
++	}
++	return fields && fields == x->n;
++}
++
+ static struct ir_static *static_of(struct lower *L, struct decl *d)
+ {
+ 	struct ir_static *s = find_glob(L, d);
+@@ -1620,6 +1658,9 @@
+ 	s->region = (uint8_t)power_static_region(L->p, d);   /* docs/power.md §4 */
+ 	s->sp = d->sp;
+ 	add_glob(L, d, s);
++	if (L->p->host_mf && s->var && s->space == IRS_RAM && d->ty->kind == TY_ARRAY &&
++	    x && x->c && literal_zero(x->c, d->ty))
++		return s;  /* leave init NULL: zero-filled */
+ 	if (x && x->c && !is_seq(d->ty))  /* a sequential one starts empty: zeros */
+ 		s->init = fold(L, x->c, d->ty);
+ 	ref_statics(L, s, s->init, d->ty, 0);
+--- a/src/events.c
++++ b/src/events.c
+@@ -88,7 +88,7 @@
+ 	struct av v;
+ };
+ 
+-#define EV_MEMO_SIZE 4096u   /* power of 2; direct-mapped + linear probe cache */
++#define EV_MEMO_SIZE 65536u   /* power of 2; direct-mapped + linear probe cache */
+ 
+ struct ememo {
+ 	struct ir_func *f;
+@@ -611,6 +611,7 @@
+ 			       ((uint32_t)env[i].local << 16) | ((uint32_t)env[i].unknown << 24);
+ 		h = (h ^ tag) * 16777619u;
+ 		h = (h ^ (uint32_t)env[i].k) * 16777619u;
++		h = hash_str(h, env[i].root);
+ 		h = hash_str(h, env[i].desc);
+ 	}
+ 	return h & (EV_MEMO_SIZE - 1u);
+--- a/src/async.c
++++ b/src/async.c
+@@ -123,6 +123,7 @@
+ 	uint32_t first;
+ 	int auto_start;            /* on the executor, started by its first poll (§6) */
+ 	uint32_t dyn, isize;       /* #[pool(dynamic)]: its data stack + 1, an instance's bytes */
++	struct ir_static *free_at; /* host pool: every instance below this index is busy */
+ };
+ 
+ struct closer {
+@@ -1705,6 +1706,14 @@
+ 	}
+ 	uint32_t most = C->hidx == C->u8 ? 255 : 65535;
+ 	T->slots = cap > most ? most : (uint32_t)cap;
++	if (ir->p->host_mf) {
++		const char *name = pname(C, "%s.free_at", g->name);
++		if (name_taken(C, name, g->sp))
++			return -1;
++		T->free_at = ir_static_new(ir, name, C->hidx, IRS_RAM);
++		T->free_at->var = 1;
++		T->free_at->sp = g->sp;
++	}
+ 	return 0;
+ }
+ 
+@@ -2664,8 +2673,16 @@
+ 		uint32_t i = nreg(E, C->hidx), off = nreg(E, C->usize);
+ 		uint32_t head = nblock(E), body = nblock(E), next = nblock(E), up = nblock(E);
+ 		uint32_t bump = nblock(E);
+-		e_copy(E, i, IMM(0), sp);
+-		e_copy(E, off, IMM(base), sp);
++		if (T->free_at) {
++			uint32_t low = e_load(E, e_global(E, T->free_at, sp), C->hidx, sp);
++			uint32_t wide = e_cast(E, R(low), C->usize, sp);
++			uint32_t bytes = e_op(E, IR_MUL, C->usize, R(wide), IMM(T->isize), sp);
++			e_copy(E, i, R(low), sp);
++			e_copy(E, off, R(e_op(E, IR_ADD, C->usize, R(bytes), IMM(base), sp)), sp);
++		} else {
++			e_copy(E, i, IMM(0), sp);
++			e_copy(E, off, IMM(base), sp);
++		}
+ 		e_br(E, head, sp);
+ 		E->cur = head;
+ 		uint32_t top = e_cast(E, R(e_load(E, e_global(E, ir->ds_top[k], sp), u16, sp)), C->usize,
+@@ -2680,6 +2697,9 @@
+ 		e_copy(E, off, R(e_op(E, IR_ADD, C->usize, R(off), IMM(T->isize), sp)), sp);
+ 		e_br(E, head, sp);
+ 		E->cur = up;
++		/* A failed attempt can skip the same occupied prefix next time. */
++		if (T->free_at)
++			e_store(E, e_global(E, T->free_at, sp), R(i), sp);
+ 		e_cbr(E, e_op(E, IR_LT, C->tbool, R(off), IMM(end), sp), bump, *none, sp);
+ 		E->cur = bump;
+ 		uint32_t nt = e_op(E, IR_ADD, C->usize, R(off), IMM(T->isize), sp);
+@@ -2695,6 +2715,9 @@
+ 		e_store(E, ga, R(nv), sp);
+ 		e_br(E, found, sp);
+ 		E->cur = found;
++		if (T->free_at)
++			e_store(E, e_global(E, T->free_at, sp),
++				R(e_op(E, IR_ADD, C->hidx, R(i), IMM(1), sp)), sp);
+ 		return R(i);
+ 	}
+ 	int32_t fixed = C->siteslot[site];
+@@ -3338,6 +3361,26 @@
+ 	e_prof_task(E, R(st), sp);
+ 	e_call(E, T->m->st->poll, st, sp);
+ 	e_prof_task(E, IMM(0), sp);
++	/* Both descriptor completions and whole-pool wakes come through
++	 * here. A completed or cancelled instance is available again.
++	 * Load the hint after polling: the task may have spawned siblings. */
++	if (T->free_at) {
++		uint32_t check = nblock(E), lower = nblock(E), done = nblock(E);
++		uint32_t tp, tag, state = e_state(E, st, &tp, &tag, sp, T->m->st);
++		e_idle_or_done(E, state, check, done, sp);
++		E->cur = check;
++		uint64_t base = C->ir->ds_base[T->dyn - 1];
++		uint32_t bytes = e_op(E, IR_SUB, C->usize, R(off), IMM(base), sp);
++		uint32_t idx = e_op(E, IR_DIV, C->usize, R(bytes), IMM(T->isize), sp);
++		uint32_t slot = e_cast(E, R(idx), C->hidx, sp);
++		uint32_t p = e_global(E, T->free_at, sp);
++		uint32_t low = e_load(E, p, C->hidx, sp);
++		e_cbr(E, e_op(E, IR_LT, C->tbool, R(slot), R(low), sp), lower, done, sp);
++		E->cur = lower;
++		e_store(E, p, R(slot), sp);
++		e_br(E, done, sp);
++		E->cur = done;
++	}
+ 	if (C->curinst)
+ 		e_store(E, e_global(E, C->curinst, sp), IMM(0), sp);
+ }
+--- a/src/vectorize.c
++++ b/src/vectorize.c
+@@ -1183,6 +1183,13 @@
+ 	return t_simd(lane, L->vf, 0, NULL);
+ }
+ 
++/* Growing arrays live in mapped memory, which the stage simd loads and
++ * stores as it does RAM. The guard compares addresses, whatever the space. */
++static int lane_space(int space)
++{
++	return space == IRS_RAM || space == IRS_MAPPED;
++}
++
+ /* Is the body one the vector loop can do? Fills the accesses and the
+  * reductions; sets why when not. */
+ static int vec_ok(struct vl *L)
+@@ -1261,7 +1268,7 @@
+ 				return 0;
+ 			}
+ 			int kv = okind(L, &in->a[1], i);
+-			if ((kv != K_VAR && kv != K_UNI) || in->space != IRS_RAM) {
++			if ((kv != K_VAR && kv != K_UNI) || !lane_space(in->space)) {
+ 				L->why = "it stores other than a value of lanes";
+ 				return 0;
+ 			}
+@@ -1299,7 +1306,7 @@
+ 		}
+ 		switch (in->op) {
+ 		case IR_LOAD:
+-			if (okind(L, &in->a[0], i) != K_PTR || in->space != IRS_RAM) {
++			if (okind(L, &in->a[0], i) != K_PTR || !lane_space(in->space)) {
+ 				L->why = "it loads other than consecutive elements";
+ 				return 0;
+ 			}

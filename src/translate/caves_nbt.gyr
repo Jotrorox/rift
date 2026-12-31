@@ -1,0 +1,209 @@
+// In 1.16 skull profiles and item attribute modifiers store a UUID as
+// four network-order Ints. Keep unrelated and modded NBT fields byte-exact.
+use auth
+use str
+use wire
+
+fn caves_raw(r: &Reader, out: &mut [u8; >..], f: Field) {
+    out.extend(&r.bytes[f.start..f.stop])
+}
+
+fn caves_uuid_bytes(r: &Reader, f: Field) -> Option<[u8; 16]> {
+    if f.kind != 11 || f.stop - f.value != 20 { return None }
+    var id: [u8; 16] = [0; 16]
+    for i in 0..16 { id[i] = r.bytes[f.value + 4 + i] }
+    Some(id)
+}
+
+fn caves_uuid_tag(out: &mut [u8; >..], key: &[u8], id: &[u8; 16]) {
+    tag_name(out, 11, key)
+    put_bits(out, 4)
+    out.extend(id)
+}
+
+fn caves_owner(r: &mut Reader, out: &mut [u8; >..], owner: Field) {
+    var entries: Fields = []
+    children(r, owner, &mut entries)
+    out.extend(&r.bytes[owner.start..owner.value])
+    for i in 0..entries.len() {
+        let f = entries[i]
+        if str.eq(field_key(r, f), "Id") {
+            if r.target == 735 && f.kind == 8 {
+                if let Some(id) = wire.uuid(field_text(r, f)) {
+                    caves_uuid_tag(out, "Id", &id)
+                    continue
+                }
+            } else if r.target == 578 {
+                if let Some(id) = caves_uuid_bytes(r, f) {
+                    name_field(out, "Id", &auth.dashed(&id))
+                    continue
+                }
+            }
+        }
+        caves_raw(r, out, f)
+    }
+    out.push(0)
+}
+
+fn caves_modifier(r: &mut Reader, out: &mut [u8; >..]) {
+    var entries: Fields = []
+    fields(r, &mut entries)
+    if r.bad { return }
+    let most = field(r, &entries, "UUIDMost")
+    let least = field(r, &entries, "UUIDLeast")
+    let combine = r.target == 735 && most.kind == 4 && least.kind == 4
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let key = field_key(r, f)
+        if combine && f.start == most.start {
+            tag_name(out, 11, "UUID")
+            put_bits(out, 4)
+            out.extend(&r.bytes[most.value..most.stop])
+            out.extend(&r.bytes[least.value..least.stop])
+            continue
+        }
+        if combine && f.start == least.start { continue }
+        if r.target == 578 && str.eq(key, "UUID") {
+            if let Some(id) = caves_uuid_bytes(r, f) {
+                tag_name(out, 4, "UUIDMost")
+                out.extend(&id[0..8])
+                tag_name(out, 4, "UUIDLeast")
+                out.extend(&id[8..16])
+                continue
+            }
+        }
+        if f.kind == 8 && str.eq(key, "AttributeName") {
+            let at = caves_attribute_index(field_text(r, f))
+            if at < 13 {
+                name_field(out, key, if r.target == 578 { CAVES_ATTRIBUTE_OLD[at] } else { CAVES_ATTRIBUTE_NEW[at] })
+                continue
+            }
+        }
+        caves_raw(r, out, f)
+    }
+    out.push(0)
+}
+
+fn caves_nbt_text(r: &mut Reader, out: &mut [u8; >..], start: usize, stop: usize) {
+    let source = &r.bytes[start..stop]
+    if caves_json_needed(source, r.target) {
+        var decoded: [u8; >..<] = []
+        var cursor = wire.reader()
+        if wire.read_mutf(source, &mut cursor, &mut decoded) && decoded.len() <= 65535 {
+            var converted: [u8; >..<] = []
+            if caves_json(&decoded, r.target, &mut converted) {
+                if !wire.mutf(out, &converted) { r.bad = true }
+                return
+            }
+        }
+    }
+    out.extend(source)
+}
+
+fn caves_nbt_list(r: &mut Reader, out: &mut [u8; >..], f: Field, items: bool) {
+    let here = r.at
+    let end = r.end
+    r.at = f.value
+    r.end = f.stop
+    let ty = byte(r)
+    let n = int32(r)
+    if ty != (if items { 10 } else { 8 }) {
+        caves_raw(r, out, f)
+    } else {
+        out.extend(&r.bytes[f.start..r.at])
+        for _i in 0..n {
+            if items { caves_modifier(r, out) } else {
+                let pos = r.at
+                let _ = nbt_string(r)
+                if !r.bad { caves_nbt_text(r, out, pos, r.at) }
+            }
+            if r.bad { break }
+        }
+        if !done(r) { r.bad = true }
+    }
+    r.at = here
+    r.end = end
+}
+
+fn caves_new_display(out: &mut [u8; >..], label: &[u8]) {
+    tag_name(out, 10, "display")
+    name_field(out, "Name", label)
+    out.push(0)
+}
+
+fn caves_display(r: &mut Reader, out: &mut [u8; >..], display: Field, edit: i32) -> bool {
+    var entries: Fields = []
+    children(r, display, &mut entries)
+    out.extend(&r.bytes[display.start..display.value])
+    var has_name = false
+    for i in 0..entries.len() {
+        let f = entries[i]
+        let name = field_key(r, f)
+        if str.eq(name, "Name") {
+            if edit < 0 && (-edit & CAVES_NAMED) != 0 { continue }
+            has_name = true
+            if f.kind == 8 && r.source < 754 {
+                out.extend(&r.bytes[f.start..f.value])
+                caves_nbt_text(r, out, f.value, f.stop)
+            } else { caves_raw(r, out, f) }
+        } else if r.source < 754 && f.kind == 9 && str.eq(name, "Lore") {
+            caves_nbt_list(r, out, f, false)
+        } else { caves_raw(r, out, f) }
+    }
+    let add = edit > 0 && !has_name
+    if add { name_field(out, "Name", caves_label(r.source, edit)) }
+    out.push(0)
+    add
+}
+
+fn caves_nbt_fields(r: &mut Reader, out: &mut [u8; >..], list: &[Field], item: bool, edit: i32 = 0) -> i32 {
+    var seen = false
+    var result = edit
+    for i in 0..list.len() {
+        let f = list[i]
+        let key = field_key(r, f)
+        if item && str.eq(key, "display") {
+            seen = true
+            if edit < 0 && (-edit & CAVES_DISPLAY) != 0 { continue }
+            if f.kind == 10 {
+                if caves_display(r, out, f, edit) { result |= CAVES_NAMED }
+            } else { caves_raw(r, out, f) }
+        } else if f.kind == 9 && caves_inventory_key(key) || f.kind == 10 && str.eq(key, "BlockEntityTag") {
+            caves_nested(r, out, f, false)
+        } else if !item && f.kind == 10 && str.eq(key, "SpawnData") {
+            caves_nested(r, out, f, true)
+        } else if r.source >= 754 { caves_raw(r, out, f) } else if f.kind == 10 && str.eq(key, if item { "SkullOwner" } else { "Owner" }) {
+            caves_owner(r, out, f)
+        } else if item && f.kind == 9 && str.eq(key, "AttributeModifiers") {
+            caves_nbt_list(r, out, f, true)
+        } else if item && f.kind == 9 && str.eq(key, "pages") {
+            caves_nbt_list(r, out, f, false)
+        } else if !item && f.kind == 8 && (str.eq(key, "CustomName") || str.starts_with(key, "Text")) {
+            out.extend(&r.bytes[f.start..f.value])
+            caves_nbt_text(r, out, f.value, f.stop)
+        } else { caves_raw(r, out, f) }
+        if r.bad { return 0 }
+    }
+    if edit > 0 && !seen {
+        caves_new_display(out, caves_label(r.source, edit))
+        result |= CAVES_NAMED | CAVES_DISPLAY
+    }
+    out.push(0)
+    result
+}
+
+fn caves_legacy_tag(r: &mut Reader, item: bool, edit: i32 = 0) -> i32 {
+    let start = r.at
+    if r.suppress || r.at >= r.end || r.bytes[r.at] != 10 { nbt(r, true); return 0 }
+    skip(r, 1)
+    let _ = nbt_string(r)
+    let header = r.at
+    var list: Fields = []
+    fields(r, &mut list)
+    if r.bad { return 0 }
+    flush_to(r, start)
+    r.out.extend(&r.bytes[start..header])
+    let result = caves_nbt_fields(r, r.out, &list, item, edit)
+    r.mark = r.at
+    result
+}

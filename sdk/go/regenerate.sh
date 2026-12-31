@@ -1,34 +1,36 @@
 #!/usr/bin/env bash
-# Regenerate the Go bindings in gen/ from ../../wit with the pinned
-# wit-bindgen-go (fetched through the Go module proxy; no install needed).
-#
-#   sdk/go/regenerate.sh          # rewrite gen/
-#   sdk/go/regenerate.sh --check  # fail if the committed bindings are stale
+# The high-level SDK uses Rift's core interfaces. TinyGo supplies the
+# WASI imports when it builds the plugin world.
 set -euo pipefail
 
-WIT_BINDGEN_GO=go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0
+sdk=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cd "$sdk"
+case "${1:-}" in
+    ""|--check) ;;
+    *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
 
-sdk="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-wit="$sdk/../../wit"
-
-out="$sdk/gen"
-if [[ "${1:-}" == "--check" ]]; then
-    out="$(mktemp -d)/gen"
-    trap 'rm -rf "$(dirname "$out")"' EXIT
+version=v0.7.0
+if command -v wit-bindgen-go >/dev/null && [[ $(wit-bindgen-go --version) == *" $version" ]]; then
+    generator=(wit-bindgen-go)
 else
-    rm -rf "$out"
+    generator=("${GO:-go}" run "go.bytecodealliance.org/cmd/wit-bindgen-go@$version")
 fi
-
-go run "$WIT_BINDGEN_GO" generate \
-    --world plugin \
-    --package-root github.com/Jotrorox/rift/sdk/go/gen \
-    --out "$out" \
-    "$wit"
+"${generator[@]}" generate \
+    --world core \
+    --package-root github.com/Jotrorox/rift/sdk/go/internal/gen \
+    --out "$stage/gen" \
+    ../../wit
 
 if [[ "${1:-}" == "--check" ]]; then
-    if ! diff -r "$sdk/gen" "$out"; then
-        echo "error: sdk/go/gen is stale; run sdk/go/regenerate.sh" >&2
+    diff -ru internal/gen "$stage/gen" || {
+        echo 'Run sdk/go/regenerate.sh to refresh the bindings' >&2
         exit 1
-    fi
-    echo "sdk/go/gen is up to date"
+    }
+else
+    mkdir -p internal
+    rm -rf internal/gen
+    mv "$stage/gen" internal/gen
 fi

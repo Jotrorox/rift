@@ -1,0 +1,7 @@
+// Indexed byte arrays derived from the protocol 393 state report,
+// block face masks and the two versions’ language-key tables.
+const FLATTEN_WORLD_DATA: [u8] = comptime io.read_bytes("data/translation/flatten_world.nbt")
+
+const FLATTEN_GEOMETRY: FlattenRange = FlattenRange { base: 22, n: 8582 }
+const FLATTEN_UP_KEYS: FlattenRange = FlattenRange { base: 68693, n: 1592 }
+const FLATTEN_DOWN_KEYS: FlattenRange = FlattenRange { base: 179613, n: 2683 }

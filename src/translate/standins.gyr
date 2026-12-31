@@ -1,0 +1,216 @@
+// Some registry IDs have a one-way mapping. Authorize a return only
+// against the exact stack this backend supplied for an observed slot.
+// One page per affected stage holds variable-length records, oldest first.
+// Each is window, slot, visible length, original length, the first 16 bytes
+// of SHA-256 over the visible stack and the original backend stack.
+use crypto.sha256
+use str
+use wire
+
+const STANDIN_HEADER: usize = 22
+// Outside the entire u16 range of packet slot numbers.
+const ALL_SLOTS: usize = 65536
+
+fn standin_size(page: &[u8], p: usize) -> usize {
+    STANDIN_HEADER + ((page[p + 4] as usize) << 8) + page[p + 5] as usize
+}
+
+fn standin_drop(page: &mut [u8; ..PAGE_SIZE], p: usize) {
+    let n = standin_size(page, p)
+    for i in p + n..page.len() { page[i - n] = page[i] }
+    for _i in 0..n { let _ = page.pop() }
+}
+
+// These packets often pass through unchanged, bypassing the slot codecs.
+// Drop observations before a window ID can be reused. World changes also
+// include the revision pairs that forward login and respawn verbatim.
+fn inventory_reset(source: i32, id: i32, down: bool) -> bool {
+    if !down {
+        let close: i32 = match source {
+            340 => 8,
+            393 | 401 | 404 | 755 | 756 | 757 | 758 => 9,
+            759 | 761 => 11,
+            760 | 762 | 763 => 12,
+            764 | 765 => 14,
+            766 | 767 => 15,
+            768 | 769 | 770 => 17,
+            771 | 772 | 773 | 774 => 18,
+            775 | 776 | 777 | 778 | 779 => 19,
+            _ => 10,
+        }
+        return id == close
+    }
+    if source <= 404 { return id == 19 || id == 20 }
+    if source <= 498 || source == 758 { return id == 19 || id == 46 }
+    if source <= 578 { return id == 20 || id == 47 }
+    if source <= 754 { return id == 18 || id == 45 }
+    if source == 759 { return id == 16 || id == 43 }
+    if source == 760 { return id == 16 || id == 45 }
+    if source == 761 { return id == 15 || id == 44 }
+    if source <= 763 { return id == 17 || id == 48 }
+    if source <= 765 { return id == 18 || id == 49 }
+    if source <= 767 { return id == 18 || id == 51 }
+    if source <= 769 { return id == 18 || id == 53 }
+    if source <= 772 { return id == 17 || id == 52 || id == 43 || id == 75 }
+    if source <= 774 { return id == 17 || id == 57 || id == 48 || id == 80 }
+    if source <= 776 { return id == 17 || id == 59 || id == 49 || id == 82 }
+    if source == 777 { return id == 17 || id == 60 || id == 50 || id == 84 }
+    id == 18 || id == 61 || id == 51 || id == 85
+}
+
+fn release_standins(t: &mut State) {
+    if t.standins == 0 { return }
+    release_page(t.standins)
+    t.standins = 0
+}
+
+fn standin_clear(t: &mut State) {
+    release_standins(t)
+    t.player_views = [0; PLAYER_SLOTS]
+    t.lifted_slot = 0
+}
+
+fn forget_view(t: &mut State, window: i32, index: usize) {
+    if window != 0 { return }
+    if index == ALL_SLOTS { t.player_views = [0; PLAYER_SLOTS] } else if index < PLAYER_SLOTS { t.player_views[index] = 0 }
+}
+
+fn standin_forget(t: &mut State, window: i32, index: usize = ALL_SLOTS) {
+    forget_view(t, window, index)
+    if t.standins == 0 { return }
+    let page = &mut ARENA[t.standins - 1].bytes
+    var p: usize = 0
+    while p < page.len() {
+        let affected = if window == -1 { page[p] != 0 } else { page[p] as i32 == window }
+        if affected && (index == ALL_SLOTS || page[p + 1] as usize == index) {
+            standin_drop(page, p)
+            if index != ALL_SLOTS { break }
+        } else { p += standin_size(page, p) }
+    }
+    if page.len() == 0 { release_standins(t) }
+}
+
+fn note_standin(t: &mut State, index: usize) {
+    t.projected_slots[index / 64] |= (1 as u64) << ((index % 64) as u64)
+}
+
+fn standin_save(t: &mut State, window: i32, index: usize, visible: &[u8], original: &[u8]) {
+    let n = original.len()
+    let m = visible.len()
+    if n == 0 || n + STANDIN_HEADER > PAGE_SIZE || m == 0 || m > 65535 { return }
+    if t.standins == 0 {
+        if FREE_PAGES == 0 { return }
+        t.standins = acquire_page()
+    }
+    let page = &mut ARENA[t.standins - 1].bytes
+    while page.len() + STANDIN_HEADER + n > PAGE_SIZE { standin_drop(page, 0) }
+    let digest = sha256.digest_of(visible)
+    page.extend(&[window as u8, index as u8, (m >> 8) as u8, m as u8, (n >> 8) as u8, n as u8])
+    page.extend(&digest[0..16])
+    page.extend(original)
+    note_standin(t, index)
+}
+
+fn standin_return(t: &mut State, r: &mut Reader, window: i32, index: usize, allow: bool) -> bool {
+    forget_view(t, window, index)
+    if t.standins == 0 || r.bad { return false }
+    let page = &mut ARENA[t.standins - 1].bytes
+    var p: usize = 0
+    while p < page.len() {
+        if page[p] as i32 == window && page[p + 1] as usize == index { break }
+        p += standin_size(page, p)
+    }
+    if p == page.len() { return false }
+    let n = ((page[p + 2] as usize) << 8) + page[p + 3] as usize
+    var matched = false
+    if allow && n <= r.end - r.at {
+        let digest = sha256.digest_of(&r.bytes[r.at..r.at + n])
+        if str.eq(&digest[0..16], &page[p + 6..p + STANDIN_HEADER]) {
+            flush_to(r, r.at)
+            r.out.extend(&page[p + STANDIN_HEADER..p + standin_size(page, p)])
+            r.at += n
+            r.mark = r.at
+            matched = true
+        }
+    }
+    standin_drop(page, p)
+    if page.len() == 0 { release_standins(t) }
+    matched
+}
+
+// 1.21.5 and newer creative packets delimit every added value. Reuse
+// the component walker in read-only mode to obtain those exact boundaries
+// for both sides of the observation. Nested patches stay undelimited.
+fn standin_wire(raw: &mut [u8], version: i32, other: i32, out: &mut [u8; >..]) -> bool {
+    if version < 770 { out.extend(raw); return true }
+    let target = if other < 770 { 771 } else { other }
+    var probe = reader(raw, version, target, out)
+    probe.suppress = true
+    let _ = vint(&mut probe)
+    let _ = vint(&mut probe)
+    components(&mut probe, true, false, 0, true)
+    done(&probe)
+}
+
+fn inventory_entries(t: &mut State, r: &mut Reader, content: bool) {
+    let window = if r.source >= 768 { vint(r) } else { byte(r) as i32 }
+    if r.source >= 756 { let _ = vint(r) }
+    if content {
+        let n = if r.source >= 756 { count(r, 65536) } else { int16(r) as usize }
+        if r.source < 756 && n > 32767 || n > r.end - r.at { r.bad = true; return }
+        standin_forget(t, window)
+        for i in 0..n {
+            observe_item(t, r, window, i)
+            if r.bad { return }
+        }
+        if r.source >= 756 { observe_item(t, r, -1, 0) }
+    } else {
+        let index = int16(r) as usize
+        if window == 254 && r.source < 768 { observe_item(t, r, 0, caves_player_slot(index)) } else {
+            observe_item(t, r, window, index)
+        }
+    }
+}
+
+fn inventory_creative(t: &mut State, r: &mut Reader) {
+    let index = int16(r) as usize
+    creative_stack(t, r, index)
+}
+
+// Through 1.16 the final stack is the pre-click slot. Later clients
+// send predicted changes and the carried stack. Only recover exact
+// observations in their own slot and consume each observation once.
+fn inventory_click(t: &mut State, r: &mut Reader) {
+    let window = if r.source >= 766 { trials_window(r) } else { byte(r) as i32 }
+    if r.source >= 756 { let _ = vint(r) }
+    let index = int16(r) as usize
+    let button = byte(r)
+    if r.source < 755 { skip(r, 2) }
+    let mode = vint(r)
+    let allow = (mode == 0 || mode == 1) && button <= 1
+    if r.source >= 755 {
+        for _i in 0..count(r, 128) {
+            let other = int16(r) as usize
+            // The clicked slot may now be empty. Its pre-click stack
+            // follows the change list as the new carried item.
+            if other != index { standin_forget(t, window, other) }
+            if r.source >= 770 { hashed_stack(r) } else if r.target >= 770 {
+                flush_to(r, r.at)
+                spring_predict(r)
+                r.mark = r.at
+            } else { inventory_item(r) }
+            if r.bad { return }
+        }
+    }
+    if r.source >= 770 && !t.full_carried {
+        // Hashes alone cannot identify an issued stack. Other slots
+        // remain valid unless this operation could also affect them.
+        standin_forget(t, window, index)
+        hashed_stack(r)
+    } else if r.target >= 770 {
+        full_carried_item(t, r, window, index, allow)
+    } else if !standin_return(t, r, window, index, allow) { inventory_item(r) }
+    if mode == 2 && button <= 8 { standin_forget(t, 0, 36 + button as usize) }
+    if mode == 2 && button == 40 { standin_forget(t, 0, 45) }
+    if mode == 5 || mode == 6 { standin_forget(t, window) }
+}

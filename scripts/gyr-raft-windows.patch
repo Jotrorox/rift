@@ -1,0 +1,107 @@
+--- a/std/os/sys/sys.windows.gyr
++++ b/std/os/sys/sys.windows.gyr
+@@ -27,6 +27,7 @@
+ pub const O_NONBLOCK: i32 = 0x800
+ pub const O_DIRECTORY: i32 = 0x10000
+ pub const O_CLOEXEC: i32 = 0x80000
++pub const O_WRITE_THROUGH: i32 = 0x100000
+ 
+ // errno values (errno_of's, Linux's numbers).
+ pub const EPERM: i32 = 1
+@@ -114,6 +115,9 @@
+ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400
+ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000
++const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000
++const MOVEFILE_REPLACE_EXISTING: u32 = 1
++const MOVEFILE_WRITE_THROUGH: u32 = 8
+ const FILE_ATTRIBUTE_READONLY: u32 = 0x1
+ const INVALID_ATTRIBUTES: u32 = 0xFFFF_FFFF
+ const FILE_CURRENT: u32 = 1
+@@ -224,7 +228,8 @@
+     let trunc = flags & O_TRUNC != 0
+     let excl = flags & O_EXCL != 0
+     let disp = if creat && excl { CREATE_NEW } else if creat && trunc { CREATE_ALWAYS } else if creat { OPEN_ALWAYS } else if trunc { TRUNCATE_EXISTING } else { OPEN_EXISTING }
+-    let fl = if flags & O_DIRECTORY != 0 { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL }
++    var fl = if flags & O_DIRECTORY != 0 { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL }
++    if flags & O_WRITE_THROUGH != 0 { fl |= FILE_FLAG_WRITE_THROUGH }
+     let h = sys_CreateFileW(&w.w[0], access, SHARE_ALL, 0, disp, fl, 0)
+     if h == -1 {
+         let e = sys_GetLastError()
+@@ -375,8 +380,9 @@
+ pub fn rename(old: &u8, new: &u8) -> Result<(), Errno> {
+     let wo = wide(old)?
+     let wn = wide(new)?
+-    // MOVEFILE_REPLACE_EXISTING = 1
+-    if sys_MoveFileExW(&wo.w[0], &wn.w[0], 1) == 0 {
++    // file.write_atomic_mode flushes and closes its sibling before this
++    // same-volume rename. Publish the name durably too, without a copy.
++    if sys_MoveFileExW(&wo.w[0], &wn.w[0], MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0 {
+         return Err(last_errno())
+     }
+     Ok(())
+--- a/lib/raft/src/disk/disk.gyr
++++ b/lib/raft/src/disk/disk.gyr
+@@ -72,7 +72,7 @@
+     for i, b in name { root[i] = b }
+     name.extend("/raft.lock")
+     _ = regular(&name)?
+-    let lock = match file.open_with(&name, sys.O_RDWR | sys.O_CREAT, 0x180) {
++    let lock = match file.open_with(&name, sys.O_RDWR | sys.O_CREAT | CREATE_FLAGS, 0x180) {
+         Ok(f) => f,
+         Err(e) => return Err(Error.Io(e.code)),
+     }
+@@ -97,14 +97,7 @@
+ }
+ 
+ fn sync_dir(s: &Store) -> Result<(), Error> {
+-    let d = match file.open_with(&s.root[0..s.len], sys.O_RDONLY | sys.O_DIRECTORY, 0) {
+-        Ok(f) => f,
+-        Err(e) => return Err(Error.Io(e.code)),
+-    }
+-    let r = file.sync(&d)
+-    let c = file.close(d)
+-    check(r)?
+-    check(c)
++    sync_directory(&s.root[0..s.len])
+ }
+ 
+ fn state_path(s: &Store, name: &mut [u8; >..]) {
+--- a/lib/raft/src/disk/platform.host.gyr
++++ b/lib/raft/src/disk/platform.host.gyr
+@@ -1 +1,16 @@
++use std.os.file
++use std.os.sys
++
+ pub const SUPPORTED: bool = true
++pub const CREATE_FLAGS: i32 = 0
++
++pub fn sync_directory(path: &[u8]) -> Result<(), Error> {
++    let d = match file.open_with(path, sys.O_RDONLY | sys.O_DIRECTORY, 0) {
++        Ok(f) => f,
++        Err(e) => return Err(Error.Io(e.code)),
++    }
++    let r = file.sync(&d)
++    let c = file.close(d)
++    check(r)?
++    check(c)
++}
+--- a/lib/raft/src/disk/platform.windows.gyr
++++ b/lib/raft/src/disk/platform.windows.gyr
+@@ -1,2 +1,14 @@
+-// std.os.file lacks a write-through rename on this host.
+-pub const SUPPORTED: bool = false
++use std.os.file
++use std.os.sys
++
++pub const SUPPORTED: bool = true
++pub const CREATE_FLAGS: i32 = sys.O_WRITE_THROUGH
++
++// Windows has no POSIX directory fsync. Direct creations use write-through
++// handles and FlushFileBuffers. Replacements flush a fresh sibling, then
++// MoveFileExW with WRITE_THROUGH publishes it. Check the directory still
++// exists at the barrier, including when reopening a checkpoint.
++pub fn sync_directory(path: &[u8]) -> Result<(), Error> {
++    if io(file.stat(path))?.kind != file.Kind.Dir { return Err(Error.InvalidConfig) }
++    Ok(())
++}

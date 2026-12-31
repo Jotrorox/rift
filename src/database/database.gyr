@@ -1,0 +1,194 @@
+// Only the database thread owns the worker pipes. A mutation waits for
+// the database commit before publishing the corresponding in-memory state.
+use control
+pub use database_io.{Component, Backend, Settings, DEFAULT, identifier, CAPACITY, HISTORY_PAGE, IMPORT_ROWS}
+use database_io.{BLOCK, Boot, Job, Op, valid_payload}
+use fmt
+use logger
+use os
+use str
+use thread
+
+pub static var CHECK_ONLY: bool = false
+pub static var STRICT: bool = false
+
+struct Health { outcome: Outcome, pending: bool }
+enum Outcome { Success, Unavailable, Failed }
+struct Completion { outcome: Outcome, size: usize }
+struct Block { bytes: [u8; ..BLOCK] }
+
+static var CURRENT: Settings = DEFAULT
+static var CONFIGURED: bool = false
+static var OWNER: Option<thread.Thread> = None
+static var LOST: bool = false
+static var PAUSED: bool = false
+
+pub fn enabled() -> bool { CURRENT.backend != Backend.Disabled }
+pub fn permissions() -> bool { enabled() && CURRENT.permissions }
+pub fn track_players() -> bool { CURRENT.players }
+pub fn failed() -> bool { LOST }
+pub fn recovering() -> bool { PAUSED }
+
+fn same(a: &Settings, b: &Settings) -> bool {
+    a.backend == b.backend && a.standby == b.standby && a.timeout_ms == b.timeout_ms &&
+        a.players == b.players && a.permissions == b.permissions && str.eq(&a.path, &b.path) && str.eq(&a.schema, &b.schema) &&
+        str.eq(&a.url_env, &b.url_env) && str.eq(&a.ca, &b.ca)
+}
+
+fn send(data: &[u8]) {
+    var at: usize = 0
+    var b = Block { bytes: [] }
+    while at < data.len() {
+        let end = (at + BLOCK).min(data.len())
+        b.bytes.clear()
+        b.bytes.extend(&data[at..end])
+        thread.qput(b)
+        at = end
+    }
+}
+
+fn receive(size: usize, out: &mut [u8; >..]) {
+    let end = out.len() + size
+    while out.len() < end {
+        let b = thread.qget<Block>()
+        out.extend(&b.bytes)
+    }
+}
+
+// Read and write are synchronous, so at most one exchange has a payload in
+// flight. The timer's independent reply queue cannot consume normal results.
+fn reply(job: Job, result: Outcome, data: &[u8]) {
+    if job.op == Op.Ping { thread.qput(Health { outcome: result, pending: false }); return }
+    let body = result == Outcome.Success && (job.op == Op.Get || job.op == Op.Count)
+    thread.qput(Completion { outcome: result, size: if body { data.len() } else { 0 } })
+    if body { send(data) }
+}
+
+fn lost() {
+    if LOST { return }
+    LOST = true
+    logger.error("database session failed, stopping the controller to prevent conflicting ownership")
+    control.stop()
+    control.FORCED = true
+}
+
+fn exchange(op: Op, item: Component, input: &[u8]) -> Option<usize> {
+    if OWNER.is_none() || LOST || recovering() { return None }
+    thread.qput(Job { op: op, slot: item, size: input.len() })
+    send(input)
+    let result = thread.qget<Completion>()
+    // A queued ping always completed before this synchronous result.
+    // Drain it first so a delayed success cannot clear a newer pause.
+    poll_health()
+    PAUSED = result.outcome == Outcome.Unavailable
+    if result.outcome == Outcome.Success { return Some(result.size) }
+    if !CHECK_ONLY && result.outcome == Outcome.Failed { lost() }
+    None
+}
+
+fn command(op: Op) -> bool { exchange(op, Component.Managed, "").is_some() }
+
+pub fn read(item: Component, out: &mut [u8; >..], first: usize = 0) -> bool {
+    let cursor = fmt.text(n = 24, "{}", first)
+    let n = match exchange(Op.Get, item, if first == 0 { "" } else { cursor.bytes() }) { Some(v) => v, None => return false }
+    receive(n, out)
+    true
+}
+
+// Drain the entire response even on overflow so the next request can
+// never consume an earlier snapshot's remaining blocks.
+pub fn read_into(item: Component, out: &mut [u8]) -> Option<usize> {
+    let n = match exchange(Op.Get, item, "") { Some(v) => v, None => return None }
+    var at: usize = 0
+    while at < n {
+        let block = thread.qget<Block>()
+        if n <= out.len() {
+            for j in 0..block.bytes.len() { out[at + j] = block.bytes[j] }
+        }
+        at += block.bytes.len()
+    }
+    if n <= out.len() { Some(n) } else { None }
+}
+
+pub fn write(item: Component, data: &[u8]) -> bool {
+    !CHECK_ONLY && valid_payload(data) && exchange(Op.Put, item, data).is_some()
+}
+
+pub fn mirror_players(data: &[u8]) -> bool {
+    !CHECK_ONLY && valid_payload(data) && exchange(Op.Mirror, Component.History, data).is_some()
+}
+
+pub fn open(settings: Settings) -> bool {
+    if CONFIGURED {
+        if same(&settings, &CURRENT) { return true }
+        fmt.eprintln("rift: changing database settings requires a restart")
+        return false
+    }
+    CURRENT = settings
+    CONFIGURED = true
+    if !enabled() { return true }
+    let launch = match plan(settings) {
+        Some(l) => l,
+        None => return false,
+    }
+    let owner = match thread.spawn(worker) {
+        Ok(t) => t,
+        Err(_) => { fmt.eprintln("rift: cannot start database session thread"); return false }
+    }
+    thread.qput(launch)
+    var waiting = false
+    loop {
+        match thread.qget<Boot>() {
+            Boot.Ready => {
+                if waiting { logger.info("took over instance database") }
+                OWNER = Some(owner)
+                return true
+            }
+            Boot.Busy => {
+                if !settings.standby {
+                    fmt.eprintln("rift: database already owned by another Rift, set database.standby = true to wait")
+                    thread.join(owner)
+                    return false
+                }
+                if control.SIGNALS.load() != 0 { os.exit(0) }
+                if !waiting { logger.info("standing by until the database owner releases its lock") }
+                waiting = true
+            }
+            Boot.Failed => { thread.join(owner); return false }
+        }
+    }
+}
+
+// Pings continue during a server outage. Only the worker can resume service
+// after reclaiming the session lock and verifying the durable owner token.
+static var NEXT_PING: u64 = 0
+static var PENDING: bool = false
+
+fn poll_health() {
+    while PENDING {
+        var status = Health { outcome: Outcome.Failed, pending: false }
+        if !thread.qpoll(&mut status) { return }
+        PENDING = status.pending
+        if status.outcome == Outcome.Failed { lost(); return }
+        PAUSED = status.outcome == Outcome.Unavailable
+    }
+}
+
+pub fn tick(now_ms: u64) {
+    if !enabled() || OWNER.is_none() || LOST { return }
+    poll_health()
+    if PENDING || LOST { return }
+    if now_ms >= NEXT_PING {
+        NEXT_PING = now_ms + 1000
+        thread.qput(Job { op: Op.Ping, slot: Component.Managed, size: 0 })
+        PENDING = true
+    }
+}
+
+pub fn shutdown() {
+    if let Some(t) = OWNER {
+        OWNER = None
+        thread.qput(Job { op: Op.Stop, slot: Component.Managed, size: 0 })
+        thread.join(t)
+    }
+}

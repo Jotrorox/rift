@@ -1,0 +1,250 @@
+// The Lua task owns the interpreter. Client tasks copy validated events
+// into the queue and wake it. A later callback never sees session pointers
+// or a Lua handle owned by a different invocation.
+use auth
+use bus
+use cluster
+use config
+use encoding.json
+use exec.event
+use lua
+use lua.HostValue
+use mem
+use players
+use str
+
+const MAX_EVENTS: usize = 128
+// Retain the close notification for every open menu even when ordinary
+// click events fill the input queue. Keep one FIFO to preserve ordering.
+const EVENT_SLOTS: usize = MAX_EVENTS + MAX_SCREENS
+const MAX_EVENT_BYTES: usize = 24576
+struct Notice { plugin: usize, menu: bool }
+static var EVENTS: [Notice; EVENT_SLOTS] = [Notice { plugin: 0, menu: false }; EVENT_SLOTS]
+static var NOTICES: Option<mem.Rows<u8>> = None
+
+fn take_notices() -> mem.Rows<u8> {
+    let owned = NOTICES
+    NOTICES = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+static var HEAD: usize = 0
+static var COUNT: usize = 0
+static var OWNER: u32 = 0
+
+pub fn listen() { OWNER = event.me() }
+pub fn pending() -> bool { COUNT != 0 }
+
+fn event_prefix(out: &mut [u8; >..], slot: usize) {
+    let p = &players.SLOTS[slot]
+    out.extend("{\"name\":")
+    quote(out, &p.name)
+    if cluster.local_name().len() > 0 {
+        out.extend(",\"peer\":")
+        quote(out, cluster.local_name())
+    }
+    out.extend(",\"uuid\":")
+    quote(out, &auth.dashed(&p.uuid))
+    out.extend(",\"connection_id\":")
+    str.push_u64(out, p.id)
+    out.extend(",\"hostname\":")
+    quote(out, config.trim_host(&p.host))
+    out.extend(",\"language\":")
+    quote(out, players.language(p))
+    out.extend(",\"protocol\":")
+    str.push_i32(out, p.protocol)
+    out.extend(",\"server\":")
+    if p.backend < config.NBACKENDS { quote(out, config.instance(p.backend)) } else { out.extend("\"\"") }
+    out.extend(",\"listener\":")
+    if p.listener < config.NLISTENERS { quote(out, &config.LISTENERS[p.listener].name) } else { out.extend("\"\"") }
+    out.extend(",\"peer_ip\":")
+    quote(out, &p.peer)
+}
+
+fn enqueue(plugin: usize, menu: bool, data: &[u8], closing: bool = false) -> bool {
+    if COUNT == EVENT_SLOTS || (!closing && COUNT >= MAX_EVENTS) || data.len() > MAX_EVENT_BYTES { return false }
+    let at = (HEAD + COUNT) % EVENT_SLOTS
+    var rows = take_notices()
+    let ok = store_bytes(&mut rows, at, data)
+    NOTICES = Some(rows)
+    if !ok { return false }
+    EVENTS[at] = Notice { plugin: plugin, menu: menu }
+    COUNT += 1
+    event.wake_set(OWNER)
+    true
+}
+
+#[recursive(max_depth = 40)]
+pub fn as_lua(m: &mut lua.VM, v: json.Value, depth: usize) -> Result<HostValue, lua.Error> {
+    if depth >= 32 { return Ok(HostValue.Nil) }
+    if let Some(b) = v.as_bool() { return Ok(HostValue.Bool(b)) }
+    if let Some(n) = v.as_i64() { return Ok(HostValue.Integer(n)) }
+    if let Some(f) = v.as_f64() { return Ok(HostValue.Number(f)) }
+    if let Some(s) = v.text(&mut ESCAPES) { return lua.new_string(m, s) }
+    if !v.is_array() && !v.is_object() { return Ok(HostValue.Nil) }
+    let t = lua.new_table(m)?
+    var i: i64 = 0
+    var items = v.iter()
+    while let Some(item) = items.next() {
+        let mark = lua.value_mark(m)
+        let value = as_lua(m, item, depth + 1)?
+        if v.is_array() {
+            i += 1
+            lua.table_set(m, t, HostValue.Integer(i), value)?
+        } else if let Some(key) = item.key().text(&mut ESCAPES) {
+            lua.set_field(m, t, key, value)?
+        }
+        lua.release_values(m, mark)?
+    }
+    Ok(t)
+}
+
+// A replacement interpreter or component must never receive actions
+// captured by the instance it replaced. Preserve every other owner's
+// pending events in FIFO order, including across a ring wrap.
+pub fn retire_owner(owner: usize) {
+    retire_remote(owner)
+    if NSCREENS > 0 {
+        for slot in 0..players.limit() {
+            if !owns_screen(slot) || screen_owner(slot) != owner { continue }
+            if !end_screen(slot, "") { discard_screen(slot, "") }
+        }
+    }
+    var rows = take_notices()
+    var kept: usize = 0
+    for i in 0..COUNT {
+        let prior = (HEAD + i) % EVENT_SLOTS
+        if EVENTS[prior].plugin == owner { erase_row(&mut rows, prior); continue }
+        let to = (HEAD + kept) % EVENT_SLOTS
+        if prior != to {
+            EVENTS[to] = EVENTS[prior]
+            var moved = mem.empty<u8>()
+            mem.swap_row(&mut rows, prior, &mut moved)
+            mem.swap_row(&mut rows, to, &mut moved)
+            let _ = mem.release(moved)
+        }
+        kept += 1
+    }
+    NOTICES = Some(rows)
+    COUNT = kept
+}
+
+pub fn event_owner() -> usize { if COUNT > 0 { EVENTS[HEAD].plugin } else { 0 } }
+
+pub fn receive(m: &mut lua.VM) -> Result<(HostValue, bool), lua.Error> {
+    if COUNT == 0 { return Ok((HostValue.Nil, false)) }
+    let item = EVENTS[HEAD]
+    var rows = take_notices()
+    var data: [u8; >..] = []
+    data.extend(mem.row(&rows, HEAD))
+    erase_row(&mut rows, HEAD)
+    NOTICES = Some(rows)
+    HEAD = (HEAD + 1) % EVENT_SLOTS
+    COUNT -= 1
+    let value = match json.parse(&data, &mut NODES) {
+        Ok(v) => as_lua(m, v, 0)?,
+        Err(_) => HostValue.Nil,
+    }
+    Ok((value, item.menu))
+}
+
+fn bind_actions(m: &mut lua.VM, api: HostValue) -> Result<(), lua.Error> {
+    lua.set_field(m, api, "tab_list", HostValue.Native(210))?
+    lua.set_field(m, api, "menu", HostValue.Native(211))?
+    lua.set_field(m, api, "dialog", HostValue.Native(212))?
+    lua.set_field(m, api, "close_menu", HostValue.Native(213))?
+    lua.set_field(m, api, "clear_dialog", HostValue.Native(214))?
+    lua.set_field(m, api, "action_bar", HostValue.Native(215))?
+    lua.set_field(m, api, "title", HostValue.Native(216))?
+    lua.set_field(m, api, "boss_bar", HostValue.Native(217))?
+    lua.set_field(m, api, "update_menu", HostValue.Native(218))
+}
+
+pub fn bind(m: &mut lua.VM, api: HostValue) -> Result<(), lua.Error> {
+    let text = lua.new_table(m)?
+    let names: [&[u8]; 4] = ["mini", "legacy", "localize", "plain"]
+    for i in 0..4 {
+        let f = HostValue.Native(200 + i as u32)
+        lua.set_field(m, api, names[i], f)?
+        lua.set_field(m, text, if i == 2 { "message" } else { names[i] }, f)?
+    }
+    lua.set_field(m, text, "literal", HostValue.Native(203))?
+    lua.set_field(m, text, "render", HostValue.Native(204))?
+    lua.set_field(m, text, "plain", HostValue.Native(205))?
+    lua.set_field(m, text, "to_legacy", HostValue.Native(206))?
+    lua.set_field(m, text, "to_mini", HostValue.Native(207))?
+    lua.set_field(m, api, "text", text)?
+    let p = lua.get_field(m, api, "players")?
+    if table(m, p) { bind_actions(m, p)? }
+    bind_actions(m, api)
+}
+
+pub fn host(m: &mut lua.VM, req: lua.Request, out: &mut [u8; >..]) -> Result<lua.Step, lua.Error> {
+    let first = if req.count > 0 { lua.arg_value(m, 0)? } else { HostValue.Nil }
+    let second = if req.count > 1 { lua.arg_value(m, 1)? } else { HostValue.Nil }
+    if req.id >= 200 && req.id <= 203 {
+        var encoded: [u8; >..] = []
+        if req.count > 2 || !style_value(m, first, second, req.id, &mut encoded)? {
+            return lua.raise_values(m, "expected text and optional arguments", out)
+        }
+        let reply = lua.new_string(m, &encoded)?
+        return lua.resume_values(m, &[reply], out)
+    }
+    if req.id >= 204 && req.id <= 207 {
+        if req.count > 2 { return lua.raise_values(m, "expected text and optional language", out) }
+        let reply = convert_text(m, first, second, req.id)?
+        if absent(reply) { return lua.raise_values(m, "invalid text, message or language", out) }
+        return lua.resume_values(m, &[reply], out)
+    }
+    let target = match first {
+        HostValue.Integer(id) => if id > 0 { bus.by_connection(id as u64) } else { None },
+        _ => match lua.value_bytes(m, first) {
+            Ok(name) => bus.target_row(name),
+            Err(_) => return lua.raise_values(m, "expected a player name, UUID or connection ID", out),
+        },
+    }
+    let p = match target { Some(p) => p, None => return lua.resume_values(m, &[HostValue.Bool(false)], out) }
+    let third = if req.count > 2 { lua.arg_value(m, 2)? } else { HostValue.Nil }
+    let ok = if req.count > 3 { false } else if p.peer == bus.LOCAL {
+        let own = screen_owner(p.index) == 0
+        lua_draw(m, p.index, req.id, req.count, second, third, own, local_origin(0))?
+    } else { remote_lua(m, &p, req.id, req.count, second, third)? }
+    lua.resume_values(m, &[HostValue.Bool(ok)], out)
+}
+
+fn lua_draw(m: &mut lua.VM, slot: usize, op: u32, count: usize, second: HostValue, third: HostValue, own: bool, origin: Origin) -> Result<bool, lua.Error> {
+    match op {
+        210 => custom_tab(slot, m, second, third),
+        211 | 212 => Ok(count == 2 && begin_screen(slot, m, second, op == 211, origin)?),
+        213 | 214 => {
+            let id: &[u8] = if absent(second) { "" } else { lua.value_bytes(m, second)? }
+            // A close without a menu ID is intentionally global. Named
+            // closes and dialog clears belong to the origin that drew it.
+            Ok(count <= 2 && (own || op == 213 && id.len() == 0) && stop_screen(slot, op == 213, id))
+        }
+        215 | 216 => Ok(count == 2 && show_title(m, slot, second, op == 215)?),
+        217 => {
+            let key = lua.value_bytes(m, second)?
+            set_bar(m, slot, key, third)
+        }
+        218 => {
+            let key = lua.value_bytes(m, second)?
+            Ok(own && count == 3 && patch_menu(m, slot, key, third)?)
+        }
+        _ => Ok(false),
+    }
+}
+
+// Explicit conversions for logs, command responses and composed components.
+// Delivery helpers keep the original message key until they know the player.
+fn convert_text(m: &mut lua.VM, v: HostValue, language: HostValue, kind: u32) -> Result<HostValue, lua.Error> {
+    var source: [u8; >..] = []
+    if !text_value(m, v, &mut source)? { return Ok(HostValue.Nil) }
+    let lang: &[u8] = if absent(language) { "" } else {
+        match lua.value_bytes(m, language) { Ok(s) => s, Err(_) => return Ok(HostValue.Nil) }
+    }
+    var rendered: [u8; >..] = []
+    if !convert(&source, lang, kind, &mut rendered) { return Ok(HostValue.Nil) }
+    if kind != 204 { return lua.new_string(m, &rendered) }
+    let root = match json.parse(&rendered, &mut NODES) { Ok(c) => c, Err(_) => return Ok(HostValue.Nil) }
+    as_lua(m, root, 0)
+}

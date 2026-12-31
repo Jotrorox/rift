@@ -1,0 +1,80 @@
+use translate
+use wire
+
+fn global_column(version: i32, state: u64) -> [u8; >..] {
+    var p: [u8; >..] = [if version < 768 { 39 } else { 40 }]
+    for _i in 0..8 { p.push(0) }
+    p.extend(&[10, 0])
+    wire.put_varint(&mut p, 8200)
+    p.extend(&[16, 0, 15, 128, 8])
+    let bits = state | (state << 15) | (state << 30) | (state << 45)
+    for _i in 0..1024 {
+        for j in 0..8 { p.push((bits >> ((7 - j) * 8) as u64) as u8) }
+    }
+    p.extend(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0])
+    p
+}
+
+#[test]
+fn trials_global_chunk_palettes() {
+    var before = global_column(767, 15531)
+    var after = global_column(768, 16000)
+    var winter = global_column(769, 16544)
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var forward = translate.new(769, 768)
+    var reverse = translate.new(768, 769)
+    check(&mut up, true, &before, &after)
+    check(&mut down, true, &after, &before)
+    check(&mut forward, true, &after, &winter)
+    check(&mut reverse, true, &winter, &after)
+    before[15] = 14
+    reject(&mut up, true, &before)
+    after[17] = 7
+    reject(&mut forward, true, &after)
+    winter[18] = 255
+    reject(&mut reverse, true, &winter)
+}
+
+#[test]
+fn trials_known_book_limits() {
+    var down = translate.new(767, 768)
+    var nested: [u8; >..] = [68, 1, 0, 3]
+    for _i in 0..50 { nested.extend(&[7, 1]) }
+    nested.extend(&[2, 1, 2, 1, 2, 1, 0, 0, 0, 0, 1])
+    reject(&mut down, true, &nested)
+    check(&mut down, true, &[39, 0, 0, 0, 0, 0, 0, 0, 0], &[38, 0, 0, 0, 0, 0, 0, 0, 0])
+    var list: [u8; >..] = [126, 0, 1, 2, 1, 7]
+    wire.put_varint(&mut list, 32768)
+    reject(&mut down, true, &list)
+    var up = translate.new(768, 767)
+    reject(&mut up, true, &[119, 1, 1, 120, 23])
+    reject(&mut up, true, &[65, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    reject(&mut up, false, &[58, 0, 1])
+}
+
+#[test]
+fn trials_bundle_player_list_order() {
+    var up = translate.new(768, 767)
+    var down = translate.new(767, 768)
+    var old: [u8; >..] = [62, 16, 2]
+    var new: [u8; >..] = [64, 80, 2]
+    for i in 0..2 {
+        for j in 0..16 { old.push(j as u8); new.push(j as u8) }
+        old.push(i as u8)
+        new.push(i as u8)
+        wire.put_varint(&mut new, 500 + i as i32)
+    }
+    check(&mut down, true, &new, &old)
+    var back: [u8; >..] = []
+    back.extend(&old)
+    back[0] = 64
+    check(&mut up, true, &old, &back)
+    reject(&mut up, true, &[62, 64, 0])
+    reject(&mut down, true, &[64, 128, 0])
+    reject(&mut down, true, &new[0..new.len() - 1])
+    var old_client = translate.new(766, 767)
+    var new_client = translate.new(767, 766)
+    reject(&mut new_client, true, &[88, 42, 18, 23, 255, 255, 255, 255, 7, 255])
+    reject(&mut old_client, true, &[88, 42, 18, 23, 0, 9])
+}

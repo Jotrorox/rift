@@ -1,0 +1,240 @@
+// Keep the Lua layer independent of the two mutation banks. Plugin staging
+// can yield while another peer commits a permission edit. Rebase against
+// the last applied revision both at publication and after a lost race.
+use cluster
+use config
+use crypto.sha256
+use database
+use logger
+use os.clock
+
+static var CANDIDATE_RULES: [u8; ..IMAGE_LIMIT] = []
+static var DESIRED_RULES: [u8; ..IMAGE_LIMIT] = []
+static var RULES: State = EMPTY
+static var SOURCE_HASH: [u8; 32] = [0; 32]
+static var SOURCE_LEGACY: [u8; 32] = [0; 32]
+static var NEXT_LEGACY: [u8; 32] = [0; 32]
+static var SOURCE_LIMITS: Limits = EMPTY_LIMITS
+static var NEXT_LIMITS: Limits = EMPTY_LIMITS
+static var PREVIOUS_RULES: [u8; 32] = [0; 32]
+static var NEXT_RULES: [u8; 32] = [0; 32]
+static var DESIRED_HASH: [u8; 32] = [0; 32]
+static var RETRY_RULES: u64 = 0
+static var CANDIDATE_REVISION: u64 = 0
+static var CHECKED_REVISION: u64 = 0
+static var CONFLICT_REVISION: u64 = 0
+
+// The operator layer keeps its grants, tracks and audit trail. Refuse a
+// collision rather than overwriting either side of a managed slot.
+fn overlay(s: &mut State, rules: &State) -> bool {
+    s.replicated = true
+    s.baseline = rules.baseline
+    s.legacy_baseline = rules.legacy_baseline
+    s.limits = rules.limits
+    s.report_contexts = rules.report_contexts
+    s.access.clear()
+    for i in 0..rules.access.len() { s.access.push(rules.access[i]) }
+    for i in 0..rules.groups.len() {
+        let g = &rules.groups[i]
+        let owner = ensure_group(s, &g.name, CONFIG)
+        if owner == NO { return false }
+        OWNER_MAP[i] = owner
+        if g.source == CONFIG {
+            if s.groups[owner].weight != 0 || s.groups[owner].display.size > 0 { return false }
+            s.groups[owner] = rules.groups[i]
+            if !retain_blob(s.pool, &mut s.groups[owner].display) { return false }
+        }
+    }
+    for i in 0..rules.users.len() {
+        let u = &rules.users[i]
+        let owner = ensure_user(s, &u.uuid)
+        if owner == NO { return false }
+        OWNER_MAP[GROUPS + i] = owner
+        if u.primary.len() != 0 {
+            if s.users[owner - GROUPS].primary.len() > 0 { return false }
+            s.users[owner - GROUPS].primary = u.primary
+            s.users[owner - GROUPS].source = CONFIG
+        }
+    }
+    build_slots(s)
+    for i in 0..rules.nodes.len() {
+        var n = rules.nodes[i]
+        n.owner = OWNER_MAP[n.owner]
+        let slot = slot_bucket(s, &n, n.owner)
+        if SLOTS[slot] != 0 || s.nodes.len() == NODES { return false }
+        if !retain_node(s, &mut n) { return false }
+        s.nodes.push(n)
+        SLOTS[slot] = s.nodes.len() as u32
+    }
+    for i in 0..rules.tracks.len() {
+        if s.tracks.len() == TRACKS || track(s, &rules.tracks[i].name) != NO { return false }
+        append_track(s, rules.tracks[i])
+    }
+    within_limits(s)
+}
+
+fn rebase(s: &mut State, rules: &[u8], hash: &[u8; 32], image: &mut [u8; >..]) -> bool {
+    if !unpack_state(&mut RULES, rules, RULE_POOL) { return false }
+    for i in 0..32 { RULES.baseline[i] = hash[i] }
+    RULES.legacy_baseline = compatibility_hash(&RULES)
+    drop_source(s, CONFIG)
+    if s.revision == 18446744073709551615 || !overlay(s, &RULES) { return false }
+    collect_effects(current(), s)
+    s.revision += 1
+    record_change(s, "system:config", "reload", "")
+    pack_image(s, image)
+}
+
+fn prepare_image(rules: &[u8], hash: &[u8; 32], image: &mut [u8; >..]) -> bool {
+    let s = &mut STATES[1 - LIVE]
+    if !copy_state(s, current()) { return false }
+    rebase(s, rules, hash, image)
+}
+
+fn changed_input() -> bool {
+    !equal(&NEXT_RULES, &current().baseline) && (cluster.distributed() || !equal(&NEXT_RULES, &SOURCE_HASH))
+}
+
+pub fn prepare_reload() -> bool {
+    CANDIDATE_REVISION = revision()
+    if !STATES[LIVE].replicated || !changed_input() { return true }
+    if !cluster.distributed() && !cluster.access_ready() {
+        return bad("a permission policy change requires a current cluster quorum")
+    }
+    var image: [u8; >..] = []
+    if !prepare_image(&CANDIDATE_RULES, &NEXT_RULES, &mut image) {
+        // A checkpoint from an earlier deployment can already contain a
+        // conflict. Keep the committed policy available for repair and
+        // expose the failed reconciliation, even on a catching-up peer.
+        if cluster.distributed() && config.REQUEST == config.Request.Install {
+            CANDIDATE_REVISION = 0
+            return true
+        }
+        return bad("configured grants conflict with a stored grant or exceed the permission limits")
+    }
+    true
+}
+
+pub fn validated_revision() -> u64 { CANDIDATE_REVISION }
+
+pub fn replicated_config(digest: &mut [u8; 32]) -> bool {
+    let candidate = &mut STATES[1 - LIVE]
+    let active = &STATES[LIVE]
+    if database.permissions() { return bad("cluster permissions require database.permissions = false") }
+    if candidate.path.len() != 0 { return bad("cluster permissions cannot use a local permissions.file") }
+    if !portable_users(candidate) { return bad("cluster permissions require configured users by UUID") }
+    if !active.replicated && active.revision != 0 { return bad("enabling cluster permissions needs a restart") }
+    candidate.replicated = true
+    candidate.revision = 1
+    var definition: [u8; >..] = []
+    if !encode_replica(candidate, &mut definition) { return bad("permission rules exceed the cluster store limits") }
+    // Keep the full digest for reloads. Changing from the new defaults
+    // to an explicit old maximum must remain a real policy change.
+    NEXT_LIMITS = candidate.limits
+    NEXT_RULES = sha256.digest_of(&definition)
+    candidate.baseline = NEXT_RULES
+    NEXT_LEGACY = compatibility_hash(candidate)
+    candidate.legacy_baseline = NEXT_LEGACY
+    for i in 0..32 { digest[i] = NEXT_LEGACY[i] }
+    CANDIDATE_RULES.clear()
+    CANDIDATE_RULES.extend(&definition)
+    prepare_reload()
+}
+
+// A committed deployment owns this reservation until the next deployment
+// replaces it. Uncommitted probes may reuse CANDIDATE_RULES at any time.
+fn reserve_rules() {
+    DESIRED_RULES.clear()
+    DESIRED_RULES.extend(&CANDIDATE_RULES)
+    DESIRED_HASH = NEXT_RULES
+    RETRY_RULES = 0
+    CHECKED_REVISION = CANDIDATE_REVISION
+    CONFLICT_REVISION = 0
+}
+
+pub fn stage_rules() {
+    if cluster.permissions_enabled() { reserve_rules() }
+}
+
+fn startup_rules() {
+    start_peer_archive()
+    SOURCE_HASH = NEXT_RULES
+    SOURCE_LIMITS = NEXT_LIMITS
+    SOURCE_LEGACY = NEXT_LEGACY
+    // A rolling deployment may have committed the Lua file but still
+    // carry the older permission layer in its last Raft checkpoint.
+    if cluster.permission_deployments() { reserve_rules() }
+    CANDIDATE_RULES.clear()
+}
+
+fn commit_rules() {
+    if !config.STAGED && (cluster.distributed() || changed_input()) {
+        reserve_rules()
+        PREVIOUS_RULES = current().baseline
+    }
+    SOURCE_HASH = NEXT_RULES
+    SOURCE_LIMITS = NEXT_LIMITS
+    SOURCE_LEGACY = NEXT_LEGACY
+    CANDIDATE_RULES.clear()
+    reconcile()
+}
+
+pub fn pending_rules() -> bool {
+    DESIRED_RULES.len() > 0 && !equal(&STATES[LIVE].baseline, &DESIRED_HASH)
+}
+
+pub fn rules_conflict() -> bool {
+    CONFLICT_REVISION != 0 && CONFLICT_REVISION == revision() && pending_rules()
+}
+
+// Check the proposed runtime layer against both the live and reserved
+// policies. This consumes the inactive bank, after the caller has encoded
+// its response. A pre-existing conflict must still allow repair edits.
+fn fits_reservation(s: &mut State) -> bool {
+    if !cluster.distributed() || !pending_rules() || rules_conflict() { return true }
+    var future: [u8; >..] = []
+    rebase(s, &DESIRED_RULES, &DESIRED_HASH, &mut future)
+}
+
+pub fn admits_local(image: &[u8]) -> bool {
+    if !cluster.distributed() || !pending_rules() || equal(&image[0..32], &DESIRED_HASH) { return true }
+    let s = &mut STATES[1 - LIVE]
+    unpack_image(s, image) && fits_reservation(s)
+}
+
+// A legal competing write can win after validation. Retry only while the
+// same configured layer is current. A newer configuration always wins.
+pub fn reconcile() {
+    if DESIRED_RULES.len() == 0 { return }
+    let live = current()
+    let publish = !cluster.distributed() || cluster.active_leader()
+    if cluster.distributed() {
+        // Only a leader that has activated the current deployment can
+        // publish its policy. Staged and lagging peers keep the committed
+        // permission image until their configuration is active.
+        if !pending_rules() || !cluster.policy_installed() || rules_conflict() { return }
+        if !publish && CHECKED_REVISION == live.revision { return }
+    } else if equal(&live.baseline, &DESIRED_HASH) || !equal(&live.baseline, &PREVIOUS_RULES) {
+        DESIRED_RULES.clear()
+        return
+    }
+    let at = clock.monotonic_us()
+    if at < RETRY_RULES || !cluster.permission_available() { return }
+    RETRY_RULES = at + 100000
+    var image: [u8; >..] = []
+    CHECKED_REVISION = live.revision
+    if !prepare_image(&DESIRED_RULES, &DESIRED_HASH, &mut image) {
+        logger.warn("Configured permissions conflict with stored grants or limits. Resolve the conflict to retry activation.")
+        if cluster.distributed() {
+            // Report the failure on every host and retry on the next
+            // runtime revision, including after a leadership change.
+            CONFLICT_REVISION = live.revision
+        } else {
+            DESIRED_RULES.clear()
+            SOURCE_HASH = live.baseline
+        }
+        return
+    }
+    if !publish { return }
+    let _ = cluster.propose_permissions(live.revision, &image)
+}

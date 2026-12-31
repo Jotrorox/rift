@@ -1,0 +1,134 @@
+// Repair permission history outside Raft. One pull per member and at most
+// one block per route cycle leave room for consensus and live requests.
+// The control connection authenticates the member. Match a committed
+// image digest before opening a prefix, then pin its generation and size.
+use bus
+use bytes
+use crypto.sha256
+use mem
+use os.clock
+use permissions
+use quic
+use quic.peers
+
+const HISTORY_RPC: u8 = 24
+const HISTORY_BLOCK: usize = 128 * 1024
+const HISTORY_HEADER: usize = 32
+const HISTORY_REQUEST: usize = HISTORY_HEADER + 8 + 32
+
+struct HistoryPull {
+    peer: usize, epoch: u64, offset: u64, target: permissions.AuditCursor, deadline: u64,
+}
+const NO_HISTORY: permissions.AuditCursor = permissions.AuditCursor { end: 0, revision: 0 }
+const IDLE_PULL: HistoryPull = HistoryPull { peer: bus.PEERS, epoch: 0, offset: 0, target: NO_HISTORY, deadline: 0 }
+static var PULL: HistoryPull = IDLE_PULL
+static var PULL_BUSY: bool = false
+static var PULL_AFTER: [u64; bus.PEERS] = [0; bus.PEERS]
+
+fn history_anchor(revision: u64, hash: &[u8]) -> bool {
+    if revision == permissions.revision() { return equal_bytes(hash, &permissions.archive_anchor()) }
+    // A concurrent edit may have advanced the sender by the time the
+    // request arrived. Its recent receipts also cover this exact image.
+    for i in (0..ACCESS_RECEIPTS.len()).rev() {
+        let r = &ACCESS_RECEIPTS[i]
+        if revision == r.revision { return equal_bytes(hash, &r.digest) }
+    }
+    false
+}
+
+fn history_header(epoch: u64, offset: u64, cursor: permissions.AuditCursor, out: &mut [u8]) {
+    bytes.set_u64be(out, 0, epoch)
+    bytes.set_u64be(out, 8, offset)
+    bytes.set_u64be(out, 16, cursor.end)
+    bytes.set_u64be(out, 24, cursor.revision)
+}
+
+fn history_cursor(packet: &[u8]) -> permissions.AuditCursor {
+    permissions.AuditCursor { end: bytes.get_u64be(packet, 16), revision: bytes.get_u64be(packet, 24) }
+}
+
+fn history_block(packet: &[u8], reply: &mut mem.Buffer<u8>) {
+    let epoch = permissions.archive_epoch()
+    if epoch == 0 || packet.len() != HISTORY_REQUEST { return }
+    let previous = bytes.get_u64be(packet, 0)
+    let offset = bytes.get_u64be(packet, 8)
+    if (offset == 0 && previous != 0) || (offset != 0 && previous != epoch) { return }
+    var cursor = history_cursor(packet)
+    let tip = permissions.export_cursor()
+    if cursor.end == 0 {
+        if cursor.revision != 0 || !history_anchor(bytes.get_u64be(packet, 32), &packet[40..HISTORY_REQUEST]) { return }
+        cursor = tip
+    }
+    if offset >= cursor.end || cursor.end > tip.end || cursor.revision == 0 || cursor.revision > tip.revision { return }
+    let n = (cursor.end - offset).min(HISTORY_BLOCK as u64) as usize
+    var header: [u8; HISTORY_HEADER] = [0; HISTORY_HEADER]
+    history_header(epoch, offset, cursor, &mut header)
+    var data: [u8; >..] = []
+    data.extend(&header)
+    if !permissions.export_block(offset, n, &mut data) { return }
+    let check = sha256.digest_of(&data)
+    data.extend(&check)
+    let _ = mem.try_extend(reply, &data)
+}
+
+async fn serve_history(peer: usize, s: &mut quic.Stream, packet: &[u8]) -> bool {
+    var reply = mem.empty<u8>()
+    if LIVE.permissions && serving_peer(peer) { history_block(packet, &mut reply) }
+    let result = await peers.respond(s, peers.OK, mem.values(&reply), RPC_TIMEOUT)
+    let _ = mem.release(reply)
+    result.is_ok()
+}
+
+fn receive_history(data: &[u8]) -> bool {
+    if data.len() <= HISTORY_HEADER + 32 || data.len() > HISTORY_HEADER + HISTORY_BLOCK + 32 { return false }
+    let end = data.len() - 32
+    let epoch = bytes.get_u64be(data, 0)
+    let cursor = history_cursor(data)
+    if epoch == 0 || (PULL.epoch != 0 && epoch != PULL.epoch) || bytes.get_u64be(data, 8) != PULL.offset ||
+        cursor.end <= PULL.offset || cursor.revision == 0 || (PULL.target.end != 0 &&
+        (cursor.end != PULL.target.end || cursor.revision != PULL.target.revision)) ||
+        (cursor.end - PULL.offset).min(HISTORY_BLOCK as u64) as usize != end - HISTORY_HEADER ||
+        !equal_bytes(&sha256.digest_of(&data[0..end]), &data[end..data.len()]) ||
+        !permissions.stage_archive(PULL.offset, &data[HISTORY_HEADER..end], cursor) { return false }
+    PULL.epoch = epoch
+    PULL.target = cursor
+    PULL.offset += (end - HISTORY_HEADER) as u64
+    PULL.deadline = clock.monotonic_us() + 10000000
+    true
+}
+
+async fn pull_history(peer: usize, route: &mut peers.Route) {
+    if PULL_BUSY || EXPORTING || !LIVE.permissions || !permissions.history_pending() || !serving_peer(peer) { return }
+    let now = clock.monotonic_us()
+    if now < PULL_AFTER[peer] { return }
+    if PULL.peer != bus.PEERS && now >= PULL.deadline { PULL = IDLE_PULL }
+    if PULL.peer != bus.PEERS && PULL.peer != peer { return }
+    if PULL.target.end != 0 && PULL.offset == PULL.target.end {
+        if PULL.target.revision > permissions.revision() { return }
+        if permissions.publish_archive(PULL.target) { PULL = IDLE_PULL; return }
+        // The live tail advanced beyond this boundary. Extend the same
+        // immutable prefix with the sender's newly archived frames.
+        PULL.target = NO_HISTORY
+    }
+    PULL.peer = peer
+    var req: [u8; HISTORY_REQUEST] = [0; HISTORY_REQUEST]
+    history_header(PULL.epoch, PULL.offset, PULL.target, &mut req)
+    bytes.set_u64be(&mut req, 32, permissions.revision())
+    let digest = permissions.archive_anchor()
+    for i in 0..32 { req[40 + i] = digest[i] }
+    let kind = peers.Kind { code: HISTORY_RPC, class: peers.Class.Control }
+    var reply = mem.empty<u8>()
+    var ok = false
+    PULL_BUSY = true
+    if mem.try_extend_zeroed(&mut reply, 1 + HISTORY_HEADER + HISTORY_BLOCK + 32).is_ok() {
+        if let Ok(n) = await peers.call(route, kind, &req, mem.values_mut(&mut reply), RPC_TIMEOUT) {
+            ok = n > 1 && current_route(peer) && serving_peer(peer) && receive_history(&mem.values(&reply)[1..n])
+        }
+    }
+    let _ = mem.release(reply)
+    PULL_BUSY = false
+    if !ok {
+        PULL = IDLE_PULL
+        PULL_AFTER[peer] = clock.monotonic_us() + 2000000
+    }
+}

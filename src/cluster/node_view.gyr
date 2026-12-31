@@ -1,0 +1,63 @@
+// Standalone hosts never connect to their siblings. Each controller
+// forwards a read-only placement summary for the other slots of a group.
+// A host cannot issue operations, control grants or votes for a sibling.
+use bus
+use bytes
+use managed
+use os.clock
+use players
+
+const NODE_VIEW: usize = 36
+static var NODE_VOTE: [u64; GAMES] = [0; GAMES]
+static var NODE_OFFER_TIME: [u64; GAMES] = [0; GAMES]
+
+fn node_view(i: usize, owner: bool) -> [u8; NODE_VIEW] {
+    var v: [u8; NODE_VIEW] = [0; NODE_VIEW]
+    if owner {
+        bytes.set_u64be(&mut v, 20, NODE_VOTE[i])
+        bytes.set_u64be(&mut v, 28, NODE_OFFER_TIME[i])
+        return v
+    }
+    let role = service_role(i)
+    if role == EXPORT || role as usize <= bus.PEERS { return v }
+    let host = role as usize - 1
+    if !host_online(host) || !managed.current_owner(i, host) { return v }
+    let u = match MACHINES[host].report { Some(u) => u, None => return v }
+    let d = managed.total_demand(i)
+    v[0] = managed.service_status(i)
+    v[1] = MACHINES[host].slots[i].flags & (managed.ACTIVE_SLOT | managed.PAUSED | managed.DEVELOPMENT)
+    bytes.set_u16be(&mut v, 2, u.instances as u16)
+    bytes.set_u32be(&mut v, 4, d.players as u32)
+    bytes.set_u32be(&mut v, 8, d.reservations as u32)
+    bytes.set_u64be(&mut v, 12, managed.memory_headroom(u) as u64)
+    bytes.set_u64be(&mut v, 20, managed.capacity_offer(i))
+    v
+}
+
+fn valid_node_view(v: &[u8]) -> bool {
+    v[0] <= managed.VACANT && v[1] & (managed.ACTIVE_SLOT | managed.PAUSED | managed.DEVELOPMENT) == v[1] &&
+        bytes.get_u16be(v, 2) as usize <= GAMES && bytes.get_u32be(v, 4) <= bytes.get_u32be(v, 8) &&
+        bytes.get_u32be(v, 8) as usize <= bus.PEERS * players.MAX
+}
+
+fn apply_node_view(peer: usize, i: usize, v: &[u8]) {
+    let now = clock.monotonic_us() / 1000
+    let offer = bytes.get_u64be(v, 20)
+    if managed.owns(i) {
+        let sent = bytes.get_u64be(v, 28)
+        if managed.elastic(i) && sent <= now { managed.capacity_reply(i, peer, sent, offer) }
+        return
+    }
+    let role = service_role(i)
+    if role == EXPORT || role as usize <= bus.PEERS || v[0] <= managed.UNEXPORTED { return }
+    let d = managed.Demand {
+        players: bytes.get_u32be(v, 4) as usize,
+        reservations: bytes.get_u32be(v, 8) as usize,
+    }
+    var u = managed.UNBOUNDED
+    u.instances = bytes.get_u16be(v, 2) as usize
+    u.resources.memory_available_mb = bytes.get_u64be(v, 12) as usize
+    managed.service_usage(i, u, "", 0)
+    managed.service_reply(i, 0, now, v[0], v[1], d, 0, 0)
+    let _ = managed.observe_offer(i, role as usize - 1, offer)
+}

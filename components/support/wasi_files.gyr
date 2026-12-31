@@ -1,0 +1,48 @@
+// Compiled into Rift's private copy of wasm.wasi. Export only data from
+// explicitly named virtual preopens. No guest handle becomes an OS path.
+use str
+
+pub struct SnapshotEntry {
+    pub path: [u8; ..512], pub directory: bool, pub inode: usize,
+}
+
+pub fn snapshot_entries(c: &Context, mount: &[u8], out: &mut [SnapshotEntry; ..256]) -> bool {
+    var root = NONE
+    for e in c.entries {
+        if e.parent == NONE && str.eq(&e.name, mount) { root = e.ino; break }
+    }
+    if root == NONE { return false }
+    out.clear()
+    // Breadth first produces parents before children, even after a rename.
+    var cursor: usize = 0
+    loop {
+        let parent_ = if cursor == 0 { root } else { out[cursor - 1].inode }
+        if c.nodes[parent_].kind == DIR {
+            for e in c.entries {
+                if e.parent != parent_ || e.ino == NONE { continue }
+                if out.len() == 256 || e.name.len() == 0 { return false }
+                let kind = c.nodes[e.ino].kind
+                if kind != DIR && kind != FILE { return false }
+                var item = SnapshotEntry { path: [], directory: kind == DIR, inode: e.ino }
+                if cursor > 0 {
+                    let prefix = &out[cursor - 1].path
+                    if prefix.len() + e.name.len() + 1 > 512 { return false }
+                    item.path.extend(prefix)
+                    item.path.push(b'/')
+                }
+                item.path.extend(&e.name)
+                out.push(item)
+            }
+        }
+        if cursor == out.len() { return true }
+        cursor += 1
+    }
+}
+
+// Release captured output between callbacks. Retain the current allocation
+// so repeated bounded logging cannot exhaust the guest's storage arena.
+pub fn reset_stdio(c: &mut Context) {
+    if c.nodes.len() >= 3 {
+        for i in 1..3 { c.nodes[i].len = 0; c.fds[i].pos = 0 }
+    }
+}

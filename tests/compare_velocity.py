@@ -30,7 +30,7 @@ import time
 import tomllib
 import uuid
 
-from bench import (HOSTNAME, LOOPBACK_MSS, Resources, SAMPLE_INTERVAL, fixture_server,
+from bench import (LOOPBACK_MSS, Resources, SAMPLE_INTERVAL, fixture_server,
                    handshake, login_name, login_start, login_success, new_player_name,
                    packet, percentile, read_frame, tcp_socket)
 from minecraft import ROOT, process, read_varint, string, unused_port, wait_ready
@@ -347,7 +347,7 @@ def configurations(port, backend):
     backends = {{ backend = "127.0.0.1:{backend}" }},
     routes = {{ public = "backend" }},
     translation = {{ detect = false }}, -- The backend is a byte fixture that answers no status request.
-    limits = {{ max_connections = 16384 }},
+    limits = {{ max_connections = 4096, max_connections_per_address = 4096 }},
 }}
 '''
     velocity = f'''config-version = "2.9"
@@ -436,7 +436,6 @@ def launch_proxy(name, directory, backend, args):
     port = unused_port()
     sources = configurations(port, backend)
     environment = os.environ.copy()
-    environment["TOKIO_WORKER_THREADS"] = str(args.workers)
     if name == "rift":
         config = directory / "rift.lua"
         config.write_text(sources[name])
@@ -463,7 +462,7 @@ def launch_proxy(name, directory, backend, args):
                             "effective_config_source": config.read_text(),
                             "effective_config_sha256": sha256(config), "log": str(log),
                             "metrics_config_source": metrics_source,
-                            "tokio_worker_threads": environment["TOKIO_WORKER_THREADS"]}
+                            "network_workers": 1 if name == "rift" else args.workers}
 
 
 def sha256(path):
@@ -487,7 +486,7 @@ def positive_float(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     parser.add_argument("--velocity-jar", type=Path)
     parser.add_argument("--velocity-manifest", type=Path, default=ROOT / "tests/velocity.json")
     parser.add_argument("--java", default="java")
@@ -495,7 +494,8 @@ def parse_args(argv=None):
     parser.add_argument("--work-dir", type=Path, help="retain configs/logs here (must not already exist)")
     parser.add_argument("--trials", type=positive_int, default=3)
     parser.add_argument("--clients", type=positive_int, default=16)
-    parser.add_argument("--workers", type=positive_int, default=2)
+    parser.add_argument("--workers", type=positive_int, default=1,
+                        help="Velocity Netty event-loop threads and JVM processor count. Rift uses one network executor.")
     parser.add_argument("--java-heap-mib", type=positive_int, default=1024)
     parser.add_argument("--duration", type=positive_float, default=15)
     parser.add_argument("--warmup", type=positive_float, default=15)
@@ -608,17 +608,19 @@ def main(argv=None):
         directory = args.work_dir.resolve()
         directory.mkdir(parents=True, exist_ok=False)
     else:
-        runs = ROOT / "target/velocity-comparison/runs"
+        runs = ROOT / "build/velocity-comparison/runs"
         runs.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="comparison-", dir=runs))
     script = Path(__file__).resolve()
     report = {
-        "schema_version": 1, "status": "running",
+        "schema_version": 2, "status": "running",
         "recorded_at": datetime.now(timezone.utc).isoformat(), "host": host_info(),
         "provenance": {
             "command": [sys.executable, *sys.argv], "git_commit": command_output(["git", "rev-parse", "HEAD"]),
             "git_dirty": bool(command_output(["git", "status", "--porcelain"])),
             "binary": str(args.binary), "binary_sha256": sha256(args.binary),
+            "rift_version": command_output([str(args.binary), "--version"]),
+            "gyr_pin": (ROOT / "gyr.version").read_text().strip(),
             "velocity": manifest, "velocity_jar_sha256": actual,
             "java_version": command_output([args.java, "-version"]),
             "java_binary_sha256": sha256(args.java),
@@ -632,7 +634,7 @@ def main(argv=None):
                       "payload_bytes", "attempts", "burst_size", "timeout")},
         "method": {
             "scope": "Loopback, synthetic Minecraft 1.8.9 protocol fixture; no world ticks, chunks, online authentication, encryption, compression, plugins, or forwarding identity.",
-            "equivalence": "Same backend fixture, clients, packet bytes, offered rates, deadlines, worker setting and CPU affinity; fresh proxy and fixture per trial; alternate Rift/Velocity first each trial.",
+            "equivalence": "Same backend fixture, clients, bytes, offered rates, deadlines and inherited CPU affinity. Rift uses one network executor. The workers option controls Velocity. Fresh processes alternate trial order.",
             "login": "TCP connect through Login Success, Join Game and verified plugin-message echo; fixed attempts in gate-released waves; no retries.",
             "echo": "Fixed per-client schedule after login; at most one outstanding request per client. Missed slots and all remaining slots of failed sessions count as failures. Both scheduled latency and send-to-response RTT are recorded.",
             "latency": "Nearest-rank percentiles over successful operations only; failures retained in denominators and raw samples. Echo latency includes dispatch delay from the offered schedule.",

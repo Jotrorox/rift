@@ -1,0 +1,248 @@
+// A roster is useful for routing, but cannot prove that a player still
+// belongs to a backend. Ask the authenticated owner to check the original
+// session and report its active contexts before authorizing an actor.
+// The receiving proxy remains the permission authority for edits.
+use auth
+use bus.call
+use bytes
+use cluster
+use config
+use encoding.json
+use exec.event
+use hal.timer
+use mem
+use os.sys
+use permissions
+use players
+use str
+use time
+use wire
+
+fn remote_request(p: &Principal, subject: &[u8], data: &[u8]) -> Option<Online> {
+    if CONNECTED == 0 || !str.starts_with(&p.name, "server.") || data.len() > LIVE.payload { return None }
+    let report = str.eq(subject, "rift.perms.context")
+    if !report && !str.eq(subject, "rift.perms.command") && !str.eq(subject, "rift.perms.apply") { return None }
+    REQUEST_DOCUMENT.clear()
+    REQUEST_DOCUMENT.extend(data)
+    let req = match json.parse(&REQUEST_DOCUMENT, &mut REQUEST_TAPE) { Ok(v) => v, Err(_) => return None }
+    let field = if report { "uuid" } else if req.has("actor_uuid") { "actor_uuid" } else { "actor" }
+    let id = req.get(field).as_str().unwrap_or("")
+    if wire.uuid(id).is_none() || players.find(id).is_some() { return None }
+    let row = match target_row(id) { Some(v) => v, None => return None }
+    if row.peer == LOCAL || !str.eq(&row.backend, &p.name[7..p.name.len()]) { return None }
+    Some(row)
+}
+
+// The actor check and the grant check are synchronous at their respective
+// peers. A context report is installed only where the socket lives.
+fn install_context(slot: usize, payload: &[u8]) -> bool {
+    if payload.len() > LIVE.payload { return false }
+    REQUEST_DOCUMENT.clear()
+    REQUEST_DOCUMENT.extend(payload)
+    let req = match json.parse(&REQUEST_DOCUMENT, &mut REQUEST_TAPE) { Ok(v) => v, Err(_) => return false }
+    let id = req.get("uuid").as_str().unwrap_or("")
+    if wire.uuid(id).is_none() || players.find(id).unwrap_or(players.MAX) != slot { return false }
+    let ttl = req.get("ttl_ms")
+    let ms = if ttl.exists() { ttl.as_u64().unwrap_or(0) } else { 12000 }
+    permissions.report_contexts(slot, req.get("contexts"), ms)
+}
+
+pub fn confirm_actor(peer: usize, slot: usize, data: &[u8]) -> Result<bool, bytes.Error> {
+    if !cluster.serving_peer(peer) { return Ok(false) }
+    var r = bytes.reader(data)
+    let ticket = r.read_bytes(16)?
+    let backend = read_string(&mut r)?
+    let report = r.read_u8()?
+    if report > 1 || (report == 0 && !r.is_done()) { return Err(bytes.Error.Tag) }
+    var body: [u8; >..] = []
+    body.push(1)
+    if slot < players.limit() && players.SLOTS[slot].joined && str.eq(backend, server_name(players.SLOTS[slot].backend)) {
+        if report == 1 {
+            body[0] = if install_context(slot, r.rest()) { 0 } else { 2 }
+        } else if permissions.actor_context(slot, &mut body) { body[0] = 0 }
+    }
+    Ok(send_action(peer, "player.proof", ticket, &body))
+}
+
+// Consumer replies and actor checks share a bounded pool of one-use,
+// random reply addresses. Peer indices are separate from membership IDs.
+const PROOF_MARK: usize = 0x80000000
+
+pub fn actor_reply(peer: usize, ticket: &[u8], data: &[u8]) -> bool {
+    data.len() <= permissions.MAX_CONTEXT + 1 && cluster.serving_peer(peer) && stream_response(PROOF_MARK + peer, ticket, data)
+}
+
+fn issue_check(index: usize, row: &Online, report: bool, data: &[u8]) -> bool {
+    if !cluster.serving_peer(row.peer) { return false }
+    var body: [u8; >..] = []
+    body.extend(&WAITING[index].key)
+    put_string(&mut body, &row.backend)
+    body.push(if report { 1 } else { 0 })
+    if report { body.extend(data) }
+    cluster.action_at(row.index, "player.actor", &body)
+}
+
+async fn wait_actor(slot: usize) {
+    while !WAITING[slot].ready { await event.pending() }
+}
+
+async fn actor_check(row: &Online, report: bool, data: &[u8], ms: usize) -> Result<usize, ResultCode> {
+    var slot: usize = 0
+    while slot < WAITERS && WAITING[slot].task != 0 { slot += 1 }
+    if slot == WAITERS { return Err(ResultCode.Full) }
+    let guard = call.Guard { slot: slot, stream: true }
+    sys.random(&mut WAITING[slot].key)
+    WAITING[slot].task = event.me()
+    WAITING[slot].leader = PROOF_MARK + row.peer
+    if !issue_check(slot, row, report, data) {
+        call.close(guard)
+        return Err(ResultCode.Unavailable)
+    }
+    select {
+        _ = wait_actor(slot) => {}
+        _ = timer.after(time.from_millis(ms as u64).unwrap()) => {}
+    }
+    let w = WAITING[slot]
+    WAITING[slot].message = 0
+    call.close(guard)
+    if !w.ready { return Err(ResultCode.Timeout) }
+    match w.code {
+        0 => Ok(w.message),
+        1 => Err(ResultCode.Denied),
+        2 => Err(ResultCode.Invalid),
+        _ => Err(ResultCode.Full),
+    }
+}
+
+fn current_session(row: &Online) -> bool {
+    if !cluster.serving_peer(row.peer) { return false }
+    let now = match target_row(&auth.dashed(&row.uuid)) { Some(v) => v, None => return false }
+    row.id == now.id && row.peer == now.peer && str.eq(&row.backend, &now.backend)
+}
+
+fn authorized_result(principal: usize, generation: u64, row: &Online, subject: &[u8], data: &[u8],
+    proof: usize, out: &mut [u8; >..]) -> bool {
+    var contexts: [u8; >..] = []
+    append_payload(proof, &mut contexts)
+    release(proof)
+    if !valid_epoch(principal, generation) || !current_session(row) { return false }
+    let p = principal_at(principal)
+    if !can_publish(p, subject, "") || !str.starts_with(&p.name, "server.") || !str.eq(&p.name[7..p.name.len()], &row.backend) { return false }
+    permissions.backend_seen(&p.name)
+    if str.eq(subject, "rift.perms.context") {
+        out.extend("{\"ok\":true,\"data\":true}")
+        return true
+    }
+    if !permissions.begin_actor(&auth.dashed(&row.uuid), &row.backend, &contexts) { return false }
+    let _ = permission_service(p, subject, data, out)
+    permissions.end_actor()
+    true
+}
+
+async fn remote_permission(principal: usize, row: Online, subject: &[u8], data: &[u8], reply: &[u8],
+    direct: bool, ms: usize) -> Result<usize, ResultCode> {
+    let report = str.eq(subject, "rift.perms.context")
+    if reply.len() == 0 && !report { return Err(ResultCode.Invalid) }
+    let generation = epoch(principal)
+    let proof = await actor_check(&row, report, data, ms.min(5000).min(LIVE.io_ms))
+    var body: [u8; >..] = []
+    let ok = match proof {
+        Ok(id) => authorized_result(principal, generation, &row, subject, data, id, &mut body),
+        Err(_) => false,
+    }
+    if !ok {
+        if !report { audit(principal_at(principal), subject, false) }
+        if reply.len() == 0 { return Err(ResultCode.Invalid) }
+        body.extend("{\"ok\":false,\"code\":\"forbidden\",\"error\":\"backend or player unavailable\"}")
+    }
+    if direct {
+        if body.len() > LIVE.payload { return Err(ResultCode.Full) }
+        let id = store(reply, "", "", &body)
+        if id == 0 { return Err(ResultCode.Full) }
+        return Ok(id)
+    }
+    if reply.len() > 0 && publish_as(reply, &body, "", "").is_none() { return Err(ResultCode.Full) }
+    Ok(0)
+}
+
+fn replicated_edit(subject: &[u8]) -> bool {
+    cluster.permissions_enabled() &&
+        (str.eq(subject, "rift.perms.command") || str.eq(subject, "rift.perms.apply"))
+}
+
+fn permission_answer(reply: &[u8], body: &[u8], direct: bool) -> Result<usize, ResultCode> {
+    if body.len() > LIVE.payload { return Err(ResultCode.Full) }
+    if direct {
+        let id = store(reply, "", "", body)
+        if id == 0 { return Err(ResultCode.Full) }
+        return Ok(id)
+    }
+    if publish_as(reply, body, "", "").is_none() { return Err(ResultCode.Full) }
+    Ok(0)
+}
+
+fn prepare_permission_reply(principal: usize, generation: u64, remote: Option<Online>, subject: &[u8],
+    data: &[u8], proof: usize, pending: &mut mem.Buffer<u8>) -> bool {
+    var body: [u8; >..] = []
+    if let Some(row) = remote {
+        if !authorized_result(principal, generation, &row, subject, data, proof, &mut body) {
+            body.extend("{\"ok\":false,\"code\":\"forbidden\",\"error\":\"backend or player unavailable\"}")
+        }
+    } else { let _ = permission_service(principal_at(principal), subject, data, &mut body) }
+    if mem.try_extend(pending, &body).is_err() { return false }
+    str.starts_with(&body, "{\"ok\":true,") && !str.contains(&body, "\"accepted\":false,")
+}
+
+// Never carry the temporary actor context across a suspension. Each retry
+// obtains a new proof and repeats authorization against the new revision.
+async fn confirmed_permission(principal: usize, subject: &[u8], data: &[u8], reply: &[u8], direct: bool,
+    ms: usize) -> Result<usize, ResultCode> {
+    let generation = epoch(principal)
+    let configuration = config.REVISION
+    let operator_name = principal_at(principal).name
+    for _ in 0..32 {
+        if !await cluster.permission_turn() { break }
+        if !valid_epoch(principal, generation) || config.REVISION != configuration { return Err(ResultCode.Denied) }
+        let remote = remote_request(principal_at(principal), subject, data)
+        var proof: usize = 0
+        if let Some(row) = remote {
+            proof = (await actor_check(&row, false, data, ms.min(5000).min(LIVE.io_ms))).unwrap_or(0)
+            if proof == 0 {
+                audit_as(&operator_name, subject, false, "")
+                return permission_answer(reply, "{\"ok\":false,\"code\":\"forbidden\",\"error\":\"backend or player unavailable\"}", direct)
+            }
+            if !cluster.permission_available() {
+                release(proof)
+                await timer.after(10.ms())
+                continue
+            }
+        }
+        if !await cluster.permission_begin() {
+            if proof != 0 { release(proof) }
+            break
+        }
+        if configuration != config.REVISION || !valid_epoch(principal, generation) ||
+            !can_publish(principal_at(principal), subject, if direct { "" } else { reply }) {
+            if proof != 0 { release(proof) }
+            cluster.cancel_permission()
+            return Err(ResultCode.Denied)
+        }
+        var pending = mem.empty<u8>()
+        let accepted = prepare_permission_reply(principal, generation, remote, subject, data, proof, &mut pending)
+        let result = await cluster.permission_finish()
+        if result == cluster.PermissionResult.Applied {
+            audit_as(&operator_name, subject, accepted, "")
+            flush_permissions()
+            let answer: Result<usize, ResultCode> = if mem.len(&pending) == 0 { Err(ResultCode.Full) } else {
+                permission_answer(reply, mem.values(&pending), direct)
+            }
+            let _ = mem.release(pending)
+            return answer
+        }
+        let _ = mem.release(pending)
+        if result != cluster.PermissionResult.Retry { break }
+        await timer.after(10.ms())
+    }
+    audit_as(&operator_name, subject, false, "")
+    permission_answer(reply, "{\"ok\":false,\"code\":\"unavailable\",\"error\":\"permission revision unconfirmed, check the change log\"}", direct)
+}

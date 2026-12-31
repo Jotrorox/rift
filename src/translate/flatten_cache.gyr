@@ -1,0 +1,137 @@
+// A 1.12 client needs the backend's recipe aliases and tab-list names,
+// and the last request text to splice server completion ranges. These
+// short records share the edge's page allocation. Their body starts
+// after the input packet in the translation scratch buffer.
+use link.Fault
+use str
+use wire
+
+const FLATTEN_REQUEST: u8 = 1
+const FLATTEN_NAME: u8 = 2
+const FLATTEN_ALIAS: u8 = 3
+
+fn flatten_cached(down: bool, code: u8) -> bool {
+    if down { code == 16 || code == 45 || code == 48 || code == 52 || code == 84 } else {
+        code == 5 || code == 22 || code == 27
+    }
+}
+
+fn flatten_record(t: &mut State, kind: u8, key: usize, data: &[u8]) -> Result<(), Fault> {
+    let n = data.len()
+    if n > 1048570 || t.cached + n + 6 > 1048576 { return Err(Fault.Invalid) }
+    extend_store(t, &[kind, (key >> 8) as u8, key as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8])?
+    extend_store(t, data)
+}
+
+fn flatten_record_end(r: &Reader, i: usize) -> usize {
+    let n = ((r.bytes[i + 3] as usize) << 16) | ((r.bytes[i + 4] as usize) << 8) | r.bytes[i + 5] as usize
+    i + 6 + n
+}
+
+fn flatten_record_key(r: &Reader, i: usize) -> usize {
+    ((r.bytes[i + 1] as usize) << 8) | r.bytes[i + 2] as usize
+}
+
+// Discard marked records or every record of a replaced kind. No new
+// output or allocation is necessary when a search has removed nothing.
+fn flatten_purge(t: &mut State, r: &mut Reader, kind: u8) -> Result<(), Fault> {
+    var p = r.end
+    var dest = p
+    while p < r.bytes.len() {
+        let stop = flatten_record_end(r, p)
+        if r.bytes[p] != kind {
+            if dest == p { dest = stop } else {
+                for j in p..stop {
+                    r.bytes[dest] = r.bytes[j]
+                    dest += 1
+                }
+            }
+        }
+        p = stop
+    }
+    if dest != r.bytes.len() { store(t, &r.bytes[r.end..dest])? }
+    Ok(())
+}
+
+fn flatten_profile(r: &mut Reader, action: i32, edit: bool) {
+    if action == 0 {
+        let _ = string(r, 16)
+        for _i in 0..count(r) {
+            let _ = string(r)
+            let _ = string(r)
+            if flag(r) { let _ = string(r) }
+            if r.bad { return }
+        }
+        let _ = vint(r)
+        let _ = vint(r)
+        if flag(r) { if edit { flatten_json(r) } else { let _ = string(r, 262144) } }
+    } else if action == 1 || action == 2 { let _ = vint(r) } else if action == 3 {
+        if flag(r) { if edit { flatten_json(r) } else { let _ = string(r, 262144) } }
+    } else if action != 4 { r.bad = true }
+}
+
+fn flatten_tab(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    let old = r.source == 340
+    r.out.push(if old { 48 } else { 46 })
+    let action = vint(r)
+    let n = count(r, 65536)
+    let first = r.at
+    for _i in 0..n {
+        let id = r.at
+        skip(r, 16)
+        flatten_profile(r, action, true)
+        if r.bad { return Err(Fault.Invalid) }
+        if old || action != 4 && action != 0 { continue }
+        var p = r.end
+        while p < r.bytes.len() {
+            if r.bytes[p] == FLATTEN_NAME && flatten_equal(&r.bytes[id..id + 16], &r.bytes[p + 6..p + 22]) {
+                r.bytes[p] = 0
+            }
+            p = flatten_record_end(r, p)
+        }
+    }
+    if !done(r) { return Err(Fault.Invalid) }
+    if old { return Ok(()) }
+    flatten_purge(t, r, 0)?
+    if action == 0 {
+        r.at = first
+        for _i in 0..n {
+            let pos = r.at
+            skip(r, 16)
+            let _ = string(r, 16)
+            if t.cached < 983040 { flatten_record(t, FLATTEN_NAME, 0, &r.bytes[pos..r.at])? }
+            r.at = pos + 16
+            flatten_profile(r, action, false)
+        }
+    }
+    Ok(())
+}
+
+fn flatten_chat_matches(t: &mut State, r: &mut Reader, word: &[u8]) -> Result<(), Fault> {
+    var selected: [usize; ..512] = []
+    var p = r.end
+    while p < r.bytes.len() && selected.len() < 512 {
+        let end = flatten_record_end(r, p)
+        if r.bytes[p] == FLATTEN_NAME {
+            let name = &r.bytes[p + 23..end]
+            if name.len() >= word.len() && str.eq_ignore_case(&name[0..word.len()], word) {
+                var j = selected.len()
+                selected.push(p)
+                while j != 0 {
+                    let before = selected[j - 1]
+                    let other = &r.bytes[before + 23..flatten_record_end(r, before)]
+                    if !str.less(name, other) { break }
+                    selected[j] = before
+                    j -= 1
+                }
+                selected[j] = p
+            }
+        }
+        p = end
+    }
+    var reply: [u8; >..] = []
+    reply.push(14)
+    wire.put_varint(&mut reply, selected.len() as i32)
+    for i in selected { wire.put_string(&mut reply, &r.bytes[i + 23..flatten_record_end(r, i)]) }
+    respond(t, &reply)
+}

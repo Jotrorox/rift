@@ -1,0 +1,84 @@
+use str
+use translate
+use wire
+
+fn wild_expect(t: &mut translate.State, down: bool, packet: &[u8], expected: &[u8]) {
+    var out: [u8; >..] = []
+    translate.rewrite(t, packet, down, translate.PLAY, &mut out).unwrap()
+    assert(str.cmp(&out, expected) == str.Ordering.Equal)
+}
+
+fn wild_reject(t: &mut translate.State, down: bool, packet: &[u8]) {
+    var out: [u8; >..] = []
+    assert(translate.rewrite(t, packet, down, translate.PLAY, &mut out).is_err())
+}
+
+#[test]
+fn wild_sign_side_is_scoped_to_one_position_and_edit() {
+    var older = translate.new(762, 763)
+    var newer = translate.new(763, 762)
+    let request: [u8; 9] = [49, 255, 0, 0, 2, 0, 0, 0, 4]
+    let back: [u8; 10] = [49, 255, 0, 0, 2, 0, 0, 0, 4, 0]
+    let front: [u8; 10] = [49, 255, 0, 0, 2, 0, 0, 0, 4, 1]
+    let edit: [u8; 14] = [46, 255, 0, 0, 2, 0, 0, 0, 4, 0, 1, 120, 0, 0]
+    let text: [u8; 15] = [46, 255, 0, 0, 2, 0, 0, 0, 4, 1, 0, 1, 120, 0, 0]
+    let other: [u8; 15] = [46, 255, 0, 0, 2, 0, 0, 0, 4, 0, 0, 1, 120, 0, 0]
+    wild_expect(&mut older, true, &back, &request)
+    wild_expect(&mut older, false, &edit, &other)
+    wild_expect(&mut older, false, &edit, &text)
+    wild_expect(&mut newer, true, &request, &front)
+    wild_expect(&mut newer, false, &text, &edit)
+    wild_expect(&mut newer, false, &other, &[])
+    wild_expect(&mut older, true, &back, &request)
+    wild_expect(&mut older, false, &[46, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0], &[46, 0, 0, 0, 0, 0, 0, 0, 9, 1, 0, 0, 0, 0])
+    wild_expect(&mut older, false, &edit, &text)
+    wild_reject(&mut newer, false, &[46, 0, 0, 0, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0])
+    wild_reject(&mut older, true, &request)
+}
+
+#[test]
+fn wild_light_masks_and_section_change() {
+    var older = translate.new(762, 763)
+    var newer = translate.new(763, 762)
+    wild_expect(&mut newer, true, &[39, 3, 5, 1, 0, 0, 0, 0, 0, 0], &[39, 3, 5, 0, 0, 0, 0, 0, 0])
+    wild_expect(&mut older, true, &[39, 3, 5, 0, 0, 0, 0, 0, 0], &[39, 3, 5, 1, 0, 0, 0, 0, 0, 0])
+    wild_reject(&mut older, true, &[39, 3, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+    wild_expect(&mut older, true, &[67, 1, 2, 3, 4, 5, 6, 7, 8, 1, 129, 32], &[67, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 129, 32])
+    wild_reject(&mut older, true, &[67, 1, 2, 3, 4, 5, 6, 7, 8, 1, 255, 255, 255, 255, 255, 1])
+}
+
+#[test]
+fn wild_advancements_combat_and_features() {
+    var older = translate.new(762, 763)
+    var newer = translate.new(763, 762)
+    let before: [u8; 16] = [105, 1, 1, 1, 97, 0, 0, 1, 1, 98, 1, 1, 1, 98, 0, 0]
+    let after: [u8; 17] = [105, 1, 1, 1, 97, 0, 0, 1, 1, 98, 1, 1, 1, 98, 0, 0, 0]
+    wild_expect(&mut newer, true, &before, &after)
+    wild_expect(&mut older, true, &after, &before)
+    wild_expect(&mut older, true, &[54, 194, 1], &[54, 194, 1, 255, 255, 255, 255])
+    wild_expect(&mut newer, true, &[56, 1, 0, 0, 0, 8, 2, 123, 125], &[56, 1, 2, 123, 125])
+    var flags: [u8; >..] = [107, 2]
+    wire.put_string(&mut flags, "minecraft:vanilla")
+    wire.put_string(&mut flags, "minecraft:update_1_20")
+    var single: [u8; >..] = [107, 1]
+    wire.put_string(&mut single, "minecraft:vanilla")
+    wild_expect(&mut newer, true, &flags, &single)
+    wild_expect(&mut older, true, &single, &flags)
+    wild_expect(&mut older, true, &flags, &flags)
+}
+
+#[test]
+fn wild_recipes_strip_only_unreadable_serializers() {
+    var newer = translate.new(763, 762)
+    var recipes: [u8; >..] = [109, 2]
+    wire.put_string(&mut recipes, "minecraft:smithing")
+    wire.put_string(&mut recipes, "old")
+    recipes.extend(&[0, 0, 1, 1, 1, 0])
+    var supported: [u8; >..] = [109, 1]
+    wire.put_string(&mut supported, "minecraft:smithing_transform")
+    wire.put_string(&mut supported, "new")
+    supported.extend(&[0, 0, 0, 1, 1, 1, 0])
+    recipes.extend(&supported[2..supported.len()])
+    wild_expect(&mut newer, true, &recipes, &supported)
+    wild_reject(&mut newer, true, &recipes[0..recipes.len() - 1])
+}

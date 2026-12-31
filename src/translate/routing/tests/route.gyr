@@ -1,0 +1,66 @@
+use translate
+use wire
+
+fn convert_one(r: &mut translate.Route, data: &[u8], down: bool, expected: &[u8]) {
+    var out: [u8; >..<] = []
+    translate.single(r, data, down, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out, expected))
+}
+
+#[test]
+fn routes_track_independent_keep_alives_and_recycle_cancelled_stages() {
+    let count = translate.live_stages()
+    var live = translate.route(335)
+    assert(translate.target(&mut live, 335))
+    assert(translate.live_stages() == count)
+    assert(translate.append_stage(&mut live, 338))
+    assert(translate.append_stage(&mut live, 340))
+    let token: [u8; 6] = [31, 255, 255, 255, 255, 15]
+    let response: [u8; 6] = [12, 255, 255, 255, 255, 15]
+    convert_one(&mut live, &[31, 123, 75, 4, 3, 0, 1, 2, 0], true, &token)
+    for _i in 0..64 {
+        var candidate = translate.route(335)
+        assert(translate.target(&mut candidate, 340))
+        assert(translate.live_stages() == count + 3)
+        convert_one(&mut candidate, &response, false, &[])
+        convert_one(&mut candidate, &[31, 1, 2, 3, 4, 5, 6, 7, 8], true, &token)
+        candidate.close()
+    }
+    convert_one(&mut live, &response, false, &[11, 123, 75, 4, 3, 0, 1, 2, 0])
+    convert_one(&mut live, &response, false, &[])
+    assert(!translate.target(&mut live, 5010))
+    assert(live.backend == live.client && translate.live_stages() == count)
+    live.close()
+}
+
+#[test]
+fn packet_splits_survive_every_later_stage() {
+    let count = translate.live_stages()
+    var path = translate.route(578)
+    assert(translate.append_stage(&mut path, 575))
+    assert(translate.append_stage(&mut path, 573))
+    assert(translate.append_stage(&mut path, 477))
+    var old: [u8; ..58] = [3, 42]
+    for _i in 0..16 { old.push(0) }
+    old.push(84)
+    for _i in 0..33 { old.push(0) }
+    old.extend(&[15, 16, 2, 3, 4, 255])
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut path, &old, true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 52)
+    assert(out[0] == 3 && out[1] == 42 && out[18] == 85)
+    assert(wire.equal(&out[52..out.len()], &[68, 42, 17, 16, 2, 3, 4, 255]))
+    path.close()
+    assert(translate.live_stages() == count)
+}
+
+#[test]
+fn a_drop_in_an_intermediate_stage_never_becomes_an_empty_packet() {
+    var path = translate.route(340)
+    assert(translate.append_stage(&mut path, 338))
+    assert(translate.append_stage(&mut path, 335))
+    convert_one(&mut path, &[1, 1, 2, 3], false, &[2, 1, 2, 3])
+    convert_one(&mut path, &[18, 1, 2, 3], false, &[])
+    path.close()
+}

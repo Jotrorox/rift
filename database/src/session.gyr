@@ -1,0 +1,243 @@
+// A connection owns its drivers, statement cache and stream. Only the last
+// confirmed token and one outstanding request survive a broken connection.
+use database_io as ipc
+use database_io.{Settings, Backend, Start, Boot, Job, Op, Component, MAX}
+use exec.full.with_timeout
+use fmt
+use hal.timer
+use mysql
+use os.clock
+use os.socket.tcp
+use os.stdio
+use postgres
+use str
+use stream.Stream
+use tls
+
+struct Remote {
+    ready: bool, waiting: bool, copying: bool, owner: Owner,
+    job: Job, input: [u8; >..<],
+}
+
+enum Attempt { Stopped, Failed, Interrupted, Offline, NextHost }
+
+fn read_request(state: &mut Remote, readonly: bool) {
+    state.job = next_job(readonly)
+    state.input.clear()
+    receive(state.job.size, &mut state.input)
+}
+
+async fn insert_players<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, input: &[u8], mirror: bool) -> bool {
+    let b = match batch(input) { Some(b) => b, None => return false }
+    let wait = (cfg.timeout_ms as u64).ms()
+    if cfg.backend == Backend.Postgres {
+        match await with_timeout(wait, import_pg(&mut c.pg, s, &mut c.scratch, &cfg.schema, &b, input, mirror)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(e)) => { c.disconnected = pg_disconnected(e) }
+            Err(_) => { c.disconnected = true }
+        }
+    } else {
+        match await with_timeout(wait, import_maria(&mut c.maria, s, &mut c.scratch, &b, input, mirror)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(e)) => { c.disconnected = maria_disconnected(e) }
+            Err(_) => { c.disconnected = true }
+        }
+    }
+    fmt.eprintln("rift: player directory batch write failed")
+    false
+}
+
+async fn execute<T: Stream>(cfg: &Settings, c: &mut Drivers, s: &mut T, state: &mut Remote, out: &mut [u8; >..]) -> bool {
+    let job = state.job
+    if job.op == Op.Ping { return await verify_owner(cfg, c, s, &mut state.owner) }
+    // A copy is already one transaction spanning several pipe requests.
+    // It must never reconnect partway through or replay an uncertain COMMIT.
+    if job.op == Op.Begin { state.copying = true }
+    let write = !state.copying && (job.op == Op.Put || job.op == Op.Mirror)
+    if write {
+        if !generate_token(&mut state.owner.next) { return false }
+        if !await statement(cfg, c, s, Statement.Begin, job.slot, "", out) { return false }
+        if !await statement(cfg, c, s, Statement.Rotate, job.slot, &state.owner.next, out, &state.owner.current) { return false }
+    }
+    if job.op == Op.Import || job.op == Op.Mirror {
+        if !await insert_players(cfg, c, s, &state.input, job.op == Op.Mirror) { return false }
+    } else if !await statement(cfg, c, s, query_op(job.op), job.slot, &state.input, out) { return false }
+    if write {
+        state.owner.committing = true
+        if !await statement(cfg, c, s, Statement.Commit, job.slot, "", out) { return false }
+        state.owner.current = state.owner.next
+        state.owner.committing = false
+    }
+    true
+}
+
+fn failure(c: &Drivers) -> Attempt { if c.disconnected { Attempt.Offline } else { Attempt.Failed } }
+
+async fn session<T: Stream>(start: &Start, c: &mut Drivers, s: &mut T, state: &mut Remote) -> Attempt {
+    let cfg = &start.settings
+    let readonly = start.check || start.source
+    var replay = state.ready
+    var exists = true
+    if cfg.backend == Backend.MariaDB {
+        var out: [u8; >..] = []
+        if !await statement(cfg, c, s, Statement.Autocommit, Component.Managed, "", &mut out) { return failure(c) }
+    }
+    if replay {
+        match await reclaim(cfg, c, s, &mut state.owner) {
+            Receipt.Failed => return failure(c),
+            Receipt.Waiting => return Attempt.Offline,
+            Receipt.Committed => { replay = false }
+            Receipt.Current => { replay = state.job.op != Op.Ping }
+        }
+        fmt.eprintln("rift: database session recovered, ownership verified")
+        if !replay { reply(state.job, true, "") }
+    } else {
+        exists = match await setup(start, c, s, state) {
+            Some(found) => found, None => return failure(c),
+        }
+        state.ready = true
+        boot(Boot.Ready)
+    }
+    loop {
+        if !replay { read_request(state, readonly) }
+        let job = state.job
+        if job.op == Op.Stop {
+            if cfg.backend == Backend.Postgres {
+                let _ = await with_timeout(500.ms(), postgres.terminate(&mut c.pg, s))
+            } else {
+                let _ = await with_timeout(500.ms(), mysql.terminate(&mut c.maria, s))
+            }
+            return Attempt.Stopped
+        }
+        // Never append to the abandoned stream's partial response.
+        var out: [u8; >..] = []
+        if (exists || job.op != Op.Get) && !await execute(cfg, c, s, state, &mut out) {
+            if !c.disconnected || readonly || state.copying { return Attempt.Failed }
+            return if replay { Attempt.Offline } else { Attempt.Interrupted }
+        }
+        reply(job, true, &out)
+        replay = false
+    }
+}
+
+// This check runs before taking a lock or writing anything on a candidate.
+// A read-only replica can have the correct database, schema and token.
+async fn selected<T: Stream>(start: &Start, a: &Login, c: &mut Drivers, s: &mut T, state: &mut Remote) -> Attempt {
+    if a.read_write {
+        var mode: [u8; >..] = []
+        let wait = (start.settings.timeout_ms as u64).ms()
+        match await with_timeout(wait, pg_statement(&mut c.pg, s, &mut c.scratch,
+            "SHOW transaction_read_only", "", &mut mode, None, false)) {
+            Ok(Ok(_)) => if !str.eq(&mode, "off") { return Attempt.NextHost },
+            _ => return Attempt.NextHost,
+        }
+    }
+    await session(start, c, s, state)
+}
+
+async fn connect_one(start: &Start, a: &Login, target: &Endpoint, roots: usize, state: &mut Remote) -> Attempt {
+    let cfg = &start.settings
+    let wait = (cfg.timeout_ms as u64).ms()
+    let pg = cfg.backend == Backend.Postgres
+    var raw = match await with_timeout(wait, dial(target, pg)) {
+        Ok(Ok(sock)) => sock,
+        Ok(Err(_)) => return Attempt.NextHost,
+        Err(_) => return Attempt.NextHost,
+    }
+    var c = Drivers { pg: postgres.new(), maria: mysql.new(), scratch: [], disconnected: false }
+    let page: [u8; 4096] = [0; 4096]
+    for _i in 0..MAX / 4096 + 1 { c.scratch.extend(&page) }
+    if target.secure {
+        let trust = tls.ClientConfig { host: &target.host, anchors: &ROOTS[0..roots], verify: true }
+        var hello: [u8; 16384] = [0; 16384]
+        match await with_timeout(wait, login_secure(pg, a, &mut c, raw, &trust, &mut hello)) {
+            Ok(Ok(t)) => {
+                var socket = t
+                let result = await selected(start, a, &mut c, &mut socket, state)
+                socket.close()
+                return result
+            }
+            Ok(Err(_)) => {}
+            Err(_) => {}
+        }
+    } else {
+        if (await with_timeout(wait, login_plain(pg, a, &mut c, &mut raw))).unwrap_or(false) {
+            let result = await selected(start, a, &mut c, &mut raw, state)
+            tcp.close(raw)
+            return result
+        }
+        tcp.close(raw)
+    }
+    Attempt.NextHost
+}
+
+async fn connect(start: &Start, a: &Login, roots: usize, state: &mut Remote) -> Attempt {
+    for i in 0..a.endpoints.len() {
+        match await connect_one(start, a, &a.endpoints[i], roots, state) {
+            Attempt.NextHost => {}
+            // A live session, denied owner or interrupted write must
+            // always go through the ordinary fencing and recovery path.
+            result => return result,
+        }
+    }
+    Attempt.Offline
+}
+
+async fn run_remote(start: &Start) {
+    let cfg = &start.settings
+    let a = match endpoint(start) {
+        Some(a) => a,
+        None => { fmt.eprintln("rift: invalid database connection URL"); boot(Boot.Failed); return }
+    }
+    var roots: usize = 0
+    var tls_needed = false
+    for i in 0..a.endpoints.len() { if a.endpoints[i].secure { tls_needed = true } }
+    if tls_needed {
+        roots = if cfg.ca.len() > 0 { tls.load_pem(&cfg.ca, &mut ROOTS).unwrap_or(0) } else { tls.system_roots(&mut ROOTS).unwrap_or(0) }
+        if roots == 0 {
+            fmt.eprintln("rift: cannot load database certificate authorities")
+            boot(Boot.Failed)
+            return
+        }
+    }
+    var state = Remote {
+        ready: false, waiting: false, copying: false,
+        owner: Owner { current: [0; 32], next: [0; 32], committing: false, session: 0 },
+        job: Job { op: Op.Stop, slot: Component.Managed, size: 0 }, input: [],
+    }
+    var deadline: u64 = 0
+    loop {
+        match await connect(start, &a, roots, &mut state) {
+            Attempt.Stopped => return,
+            Attempt.Failed => break,
+            Attempt.Interrupted => {
+                fmt.eprintln("rift: database session lost, reconnecting")
+                if stdio.write_out(&ipc.RECONNECTING).is_err() { return }
+                deadline = clock.monotonic_us() + cfg.timeout_ms as u64 * 1000
+            }
+            Attempt.Offline | Attempt.NextHost => {
+                if !state.ready {
+                    if !state.waiting { fmt.eprintln("rift: cannot connect to instance database (connection, authentication, TLS handshake or target session attributes)"); break }
+                    boot(Boot.Busy)
+                    await timer.after(1.s())
+                    continue
+                }
+                // Refusing a write is safe only while COMMIT was never sent
+                // or when its rollback has been confirmed under the lock.
+                if state.owner.committing {
+                    if clock.monotonic_us() >= deadline {
+                        fmt.eprintln("rift: cannot verify database commit, refusing to continue")
+                        break
+                    }
+                    await timer.after(100.ms())
+                    continue
+                }
+                if stdio.write_out(&ipc.UNAVAILABLE).is_err() { return }
+                read_request(&mut state, false)
+                if state.job.op == Op.Stop { return }
+                if state.job.op != Op.Ping { break }
+            }
+        }
+    }
+    if state.ready { reply(state.job, false, "") } else { boot(Boot.Failed) }
+}

@@ -1,0 +1,204 @@
+// One compact record per account. SQL rows have stable indices, so a join,
+// departure or language change only rewrites the affected account. A UUID
+// index keeps the hot login and logout paths independent of directory size.
+use config
+use bus
+use cluster
+use logger
+use mem
+use database
+use os.clock
+use players
+use str
+use wire
+
+pub const CAPACITY: usize = database.CAPACITY
+pub struct Record {
+    pub uuid: [u8; 16],
+    pub name: [u8; ..16],
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub last_ip: [u8; ..47],
+    pub last_server: [u8; ..63],
+    pub language: [u8; ..32],
+    stamp: u64,
+}
+const EMPTY: Record = Record {
+    uuid: [0; 16], name: [], first_seen: 0, last_seen: 0, last_ip: [],
+    last_server: [], language: [], stamp: 0,
+}
+static var COUNT: usize = 0
+static var LATEST: u64 = 0
+pub static var RECORD_IP: bool = true
+pub static var REPLICATED: bool = false
+
+fn live(i: usize) -> Option<usize> {
+    let r = record_at(i)
+    players.account(&r.uuid)
+}
+
+pub fn online(i: usize) -> bool {
+    let r = record_at(i)
+    if let Some(slot) = players.account(&r.uuid) { if players.SLOTS[slot].joined { return true } }
+    cluster.account_online(&r.uuid)
+}
+
+pub fn lookup(target: &[u8]) -> Option<usize> {
+    if !database.track_players() { return None }
+    if target.len() > 16 {
+        if let Some(id) = wire.uuid(target) { return by_uuid(&id) }
+        return None
+    }
+    by_name(target)
+}
+
+pub fn search(prefix: &[u8], limit: usize) -> [usize; ..100] {
+    var hits: [usize; ..100] = []
+    if !database.track_players() || limit == 0 || limit > 100 || prefix.len() > 16 { return hits }
+    var link = FIRST
+    let rows = take_pages()
+    let owned = take_links()
+    let links = mem.values(&owned)
+    while link != 0 && hits.len() < limit {
+        let i = link as usize - 1
+        let r = &mem.row(&rows, i / PAGE)[i % PAGE]
+        if prefix.len() <= r.name_len as usize && str.eq_ignore_case(prefix, &r.name[0..prefix.len()]) { hits.push(i) }
+        link = links[i].older
+    }
+    LINKS = Some(owned)
+    PAGES = Some(rows)
+    hits
+}
+
+pub fn valid_language(lang: &[u8]) -> bool {
+    if lang.len() > 32 { return false }
+    for c in lang { if !str.is_alnum(c) && c != b'_' && c != b'-' { return false } }
+    true
+}
+
+pub fn prepare(slot: usize) {
+    if !database.track_players() { return }
+    if let Some(i) = by_uuid(&players.SLOTS[slot].uuid) { players.SLOTS[slot].preferred = record_at(i).language }
+}
+
+fn update_language(i: usize, language: &[u8]) -> bool {
+    var r = record_at(i)
+    r.language.clear()
+    r.language.extend(language)
+    if !store(i, &r) && !REPLICATED { return false }
+    write_record(i, &r)
+    refresh_language(i)
+    true
+}
+
+fn refresh_language(i: usize) {
+    if !database.track_players() { return }
+    if let Some(slot) = live(i) {
+        players.SLOTS[slot].preferred = record_at(i).language
+        bus.PLAYERS_REVISION += 1
+        players.refresh()
+    }
+}
+
+// A snapshot can change many local preferences and evict old accounts at
+// once. Visit each active slot once, then wake the roster only if needed.
+fn refresh_languages() {
+    if !database.track_players() { return }
+    var changed = false
+    for slot in 0..players.limit() {
+        let p = &mut players.SLOTS[slot]
+        if !p.active { continue }
+        var preferred: [u8; ..32] = []
+        if let Some(i) = by_uuid(&p.uuid) { preferred = record_at(i).language }
+        if !wire.equal(&p.preferred, &preferred) {
+            p.preferred = preferred
+            changed = true
+        }
+    }
+    if changed { bus.PLAYERS_REVISION += 1; players.refresh() }
+}
+
+fn language_command(i: usize, value: &[u8]) -> [u8; ..49] {
+    var entry: [u8; ..49] = []
+    entry.push(cluster.PLAYER_LANGUAGE)
+    let r = record_at(i)
+    entry.extend(&r.uuid)
+    entry.extend(value)
+    entry
+}
+
+pub fn set_language(target: &[u8], language: &[u8]) -> bool {
+    if REPLICATED || !valid_language(language) { return false }
+    let i = match lookup(target) { Some(v) => v, None => return false }
+    update_language(i, language)
+}
+
+pub async fn change_language(target: &[u8], language: &[u8]) -> bool {
+    if !REPLICATED { return set_language(target, language) }
+    if !valid_language(language) { return false }
+    let i = match lookup(target) { Some(v) => v, None => return false }
+    let entry = language_command(i, language)
+    (await cluster.write_data(&entry)).status == cluster.ACCEPTED_WRITE
+}
+
+fn vacant() -> usize {
+    if COUNT < CAPACITY { return COUNT }
+    // A disconnected peer's live roster can differ. The replicated
+    // directory uses only committed timestamps for deterministic eviction.
+    var cursor = LAST
+    while cursor != 0 {
+        let i = cursor as usize - 1
+        if REPLICATED || live(i).is_none() { return i }
+        cursor = index_at(i).newer
+    }
+    CAPACITY
+}
+
+fn observe(var record: Record) -> bool {
+    if LATEST >= 9223372036854775807 { return false }
+    let existing = by_uuid(&record.uuid)
+    let i = match existing { Some(v) => v, None => vacant() }
+    if !reserve(i) { return false }
+    if existing.is_some() {
+        let old = record_at(i)
+        record.first_seen = old.first_seen.min(record.first_seen)
+        record.last_seen = old.last_seen.max(record.last_seen)
+        record.language = old.language
+    }
+    record.stamp = record.stamp.max(LATEST + 1)
+    if !store(i, &record) && !REPLICATED { return false }
+    if i < COUNT { remove(i) }
+    insert(i, record)
+    true
+}
+
+fn record_command(record: &Record) -> [u8; ..256] {
+    var data: [u8; >..] = []
+    encode_record(record, &mut data)
+    var entry: [u8; ..256] = []
+    entry.push(cluster.PLAYER_RECORD)
+    entry.extend(&data)
+    entry
+}
+
+pub async fn seen(slot: usize) {
+    if !database.track_players() { return }
+    let p = &players.SLOTS[slot]
+    let now = clock.realtime_ns()
+    var record = EMPTY
+    record.uuid = p.uuid
+    record.first_seen = now / 1000000000
+    record.name = p.name
+    record.stamp = now
+    record.last_seen = record.first_seen
+    if RECORD_IP { record.last_ip = p.peer }
+    if p.backend < config.NBACKENDS { record.last_server.extend(config.instance(p.backend)) }
+    if !REPLICATED {
+        if !observe(record) { logger.error("failed to update the player directory") }
+        return
+    }
+    let data = record_command(&record)
+    if (await cluster.write_data(&data)).status != cluster.ACCEPTED_WRITE {
+        logger.warn("no quorum to update the player directory")
+    }
+}

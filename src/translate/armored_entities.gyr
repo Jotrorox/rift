@@ -1,0 +1,217 @@
+use wire
+
+// Only classes with a field change or a block state disguised as a plain
+// integer need per-entity tracking. Normalize all IDs through 1.20.4.
+const ARMORED_CART: u8 = 1
+const ARMORED_TNT: u8 = 2
+const ARMORED_CLOUD: u8 = 3
+const ARMORED_LLAMA: u8 = 4
+const ARMORED_NOT_EFFECT: u8 = 5
+const ARMORED_BOGGED: u8 = 6
+const ARMORED_SPAWNER: u8 = 7
+
+fn armored_class(r: &Reader, id: i32, base: i32) -> u8 {
+    if base == 15 || base == 18 || base == 41 || base == 49 || base == 65 || base == 94 || base == 103 { return ARMORED_CART }
+    if r.target == 764 && base == 102 { return ARMORED_TNT }
+    if r.source != 766 && r.target != 766 { return 0 }
+    if base == 1 { return ARMORED_CLOUD }
+    if base == 61 || base == 104 { return ARMORED_LLAMA }
+    if r.source == 765 && (base == 3 || base == 8 || base == 56 || base == 101) {
+        // Arrow and display metadata also have a VarInt at index ten.
+        return ARMORED_NOT_EFFECT
+    }
+    if r.source == 766 && id == 11 { return ARMORED_BOGGED }
+    if r.source == 766 && id == 61 { return ARMORED_SPAWNER }
+    0
+}
+
+fn armored_spawn(t: &mut State, r: &mut Reader) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = armored_id(r, ArmoredSet.Entity)
+    let base = if r.source == 765 { id } else { armored_map(r, ArmoredSet.Entity, id) }
+    skip(r, 27)
+    if base == 37 { let _ = armored_id(r, ArmoredSet.State) } else { let _ = vint(r) }
+    skip(r, 6)
+    if !done(r) { r.bad = true; return }
+    untrack(t, entity)
+    let class = armored_class(r, id, base)
+    if class != 0 && !track(t, entity, class) { r.bad = true }
+}
+
+fn armored_metadata_value(r: &mut Reader, kind: i32) {
+    match kind {
+        0 => skip(r, 1),
+        1 | 12 | 19 | 21 | 22 | 24 | 25 => { let _ = vint(r) }
+        2 => vlong(r),
+        3 => skip(r, 4),
+        4 => { let _ = string(r) }
+        5 => armored_text(r),
+        6 => armored_optional_text(r),
+        7 => armored_stack(r),
+        8 => { let _ = flag(r) }
+        9 | 26 => skip(r, 12),
+        10 => skip(r, 8),
+        11 => if flag(r) { skip(r, 8) },
+        13 => if flag(r) { skip(r, 16) },
+        14 | 15 => { let _ = armored_id(r, ArmoredSet.State) }
+        16 => nbt(r),
+        17 => { let _ = armored_particle(r, false) }
+        18 => { for _i in 0..3 { let _ = vint(r) } }
+        20 => {
+            let at = r.at
+            let pose = vint(r)
+            if r.target == 764 && pose >= 15 { replace_id(r, at, 0) }
+        }
+        23 => if flag(r) {
+            let _ = string(r)
+            skip(r, 8)
+        },
+        27 => skip(r, 16),
+        _ => { r.bad = true }
+    }
+}
+
+fn armored_metadata(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = metadata_class(t, entity)
+    while !r.bad {
+        let start = r.at
+        let index = byte(r)
+        if index == 255 || r.bad { return }
+        let kind = vint(r)
+        if r.bad { return }
+        if class == ARMORED_CART && index == 11 && kind == 1 {
+            let _ = armored_id(r, ArmoredSet.State)
+            continue
+        }
+        if class == ARMORED_TNT && index == 9 && kind == 14 {
+            let _ = vint(r)
+            replace(r, start, &[])
+            continue
+        }
+        if r.source == 766 || r.target == 766 { armored_modern_metadata(r, class, index, kind, start) } else { armored_metadata_value(r, kind) }
+    }
+}
+
+// 1.20.5 moved particle IDs behind the location fields. This code also
+// runs on embedded particles which have no position in either release.
+fn armored_particle(r: &mut Reader, positioned: bool) -> i32 {
+    let start = r.at
+    if positioned && r.source == 766 { let _ = flag(r); skip(r, 44) }
+    let id = vint(r)
+    let fields = if r.source == 766 { start } else { r.at }
+    if positioned && r.source != 766 { let _ = flag(r); skip(r, 44) }
+    let mapped = armored_map(r, ArmoredSet.Particle, id)
+    if r.bad || mapped < 0 { r.bad = true; return 0 }
+    let base = if r.source == 765 { id } else { mapped }
+    var effect: u32 = if id == 0 { 0x26ffffff } else { 0xffffffff }
+    if positioned && r.source == 765 && r.target == 766 && id == 21 {
+        // The RGB offsets of a single potion effect became an explicit
+        // color. An empty particle count means a single particle.
+        effect = armored_particle_color(r, fields + 25)
+        if r.bytes[fields + 41] == 0 && r.bytes[fields + 42] == 0 && r.bytes[fields + 43] == 0 && r.bytes[fields + 44] == 0 {
+            for j in fields + 25..fields + 37 { r.bytes[j] = 0 }
+        }
+    }
+    if !r.suppress {
+        flush_to(r, start)
+        if r.target != 766 { wire.put_varint(r.out, mapped) }
+        if positioned { r.out.extend(&r.bytes[fields..fields + 45]) }
+        if r.target == 766 { wire.put_varint(r.out, mapped) }
+        r.mark = r.at
+    }
+    match base {
+        2 | 3 | 27 => { let _ = armored_id(r, ArmoredSet.State) }
+        14 => skip(r, 16),
+        15 => {
+            if r.source != 766 && r.target != 766 { skip(r, 28); return 0 }
+            skip(r, 12)
+            let pos = r.at
+            skip(r, 16)
+            if !r.suppress && !r.bad {
+                // Both use two RGB vectors and one scale. 766 writes the
+                // two vectors together, before the scale.
+                let split = if r.source == 766 { pos + 12 } else { pos + 4 }
+                flush_to(r, pos)
+                r.out.extend(&r.bytes[split..r.at])
+                r.out.extend(&r.bytes[pos..split])
+                r.mark = r.at
+            }
+        }
+        33 => skip(r, 4),
+        42 => armored_stack(r),
+        43 => armored_vibration(r),
+        96 => { let _ = vint(r) }
+        _ => {
+            if r.source == 766 && id == 20 {
+                let pos = r.at
+                let color = int32(r)
+                replace(r, pos, &[])
+                return color & 0x00ffffff
+            }
+            if r.target == 766 && mapped == 20 && !r.suppress {
+                put_bits(r.out, effect)
+            }
+        }
+    }
+    0
+}
+
+fn armored_vibration(r: &mut Reader) {
+    let pos = r.at
+    var block = false
+    if r.source == 766 {
+        let id = vint(r)
+        if id < 0 || id > 1 { r.bad = true; return }
+        block = id == 0
+        if !r.suppress {
+            flush_to(r, pos)
+            wire.put_string(r.out, if block { "minecraft:block" } else { "minecraft:entity" })
+            r.mark = r.at
+        }
+    } else {
+        let name = armored_bare(string(r))
+        block = armored_equal(name, "block")
+        if !block && !armored_equal(name, "entity") { r.bad = true; return }
+        if r.target == 766 { replace_id(r, pos, if block { 0 } else { 1 }) }
+    }
+    if block { skip(r, 8) } else { let _ = vint(r); skip(r, 4) }
+    let _ = vint(r)
+}
+
+fn armored_explosion(r: &mut Reader) {
+    skip(r, 28)
+    let count_at = r.at
+    skip(r, count(r) * 3)
+    let motion = r.at
+    skip(r, 12)
+    if r.bad { return }
+    if r.source == 764 {
+        flush_to(r, r.at)
+        // DESTROY, explosion, explosion emitter, and the vanilla sound.
+        r.out.extend(&[1, 23, 22])
+        wire.put_string(r.out, "minecraft:entity.generic.explode")
+        r.out.push(0)
+        return
+    }
+    let extra = r.at
+    let interaction = vint(r)
+    if interaction < 0 || interaction > 3 { r.bad = true; return }
+    r.suppress = r.target == 764
+    let _ = armored_particle(r, false)
+    let _ = armored_particle(r, false)
+    if r.target == 764 {
+        let _ = string(r)
+        if flag(r) { skip(r, 4) }
+        r.suppress = false
+        if !done(r) { r.bad = true; return }
+        if interaction == 0 || interaction == 3 {
+            // KEEP and TRIGGER_BLOCK must not destroy blocks on 764.
+            flush_to(r, count_at)
+            r.out.push(0)
+            r.out.extend(&r.bytes[motion..extra])
+        } else { flush_to(r, extra) }
+        r.mark = r.at
+    } else { armored_explosion_sound(r) }
+}

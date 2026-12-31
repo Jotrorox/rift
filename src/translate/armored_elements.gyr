@@ -1,0 +1,97 @@
+use link.Fault
+use str
+
+fn armored_vanilla_element(out: &mut [u8; >..], k: usize, rec: TrialsEntry) -> Result<(), Fault> {
+    let source = trials_payload(rec)
+    if source.len() == 0 || source[0] != 10 { return Err(Fault.Invalid) }
+    if k != 1 && k != 3 {
+        out.extend(&source[1..source.len()])
+        return Ok(())
+    }
+    if source.len() > 4096 { return Err(Fault.Invalid) }
+    var data: [u8; ..4096] = []
+    data.extend(source)
+    var r = reader(&mut data, 766, 765, out)
+    armored_element(&mut r, k, Field { kind: 10, start: 0, value: 1, stop: data.len() }, out)
+    if r.bad { return Err(Fault.Invalid) }
+    Ok(())
+}
+
+// Only three registry element layouts changed. Preserve every unknown
+// field and every custom registry key outside the exact affected path.
+fn armored_element(r: &mut Reader, k: usize, entry: Field, out: &mut [u8; >..]) {
+    if k == 1 || k == 3 || k == 5 {
+        var list: Fields = []
+        children(r, entry, &mut list)
+        if k == 1 {
+            let overrides = field(r, &list, "override_armor_materials")
+            if overrides.kind == 10 {
+                list.clear()
+                children(r, overrides, &mut list)
+                out.extend(&r.bytes[entry.value..overrides.value])
+                for i in 0..list.len() {
+                    let child = list[i]
+                    let key = field_key(r, child)
+                    if r.target == 765 { tag_name(out, child.kind, armored_bare(key)) } else if str.contains(key, ":") { tag_name(out, child.kind, key) } else {
+                        if key.len() > 65525 { r.bad = true; return }
+                        out.push(child.kind)
+                        out.push(((key.len() + 10) >> 8) as u8)
+                        out.push((key.len() + 10) as u8)
+                        out.extend("minecraft:")
+                        out.extend(key)
+                    }
+                    out.extend(&r.bytes[child.value..child.stop])
+                }
+                out.extend(&r.bytes[overrides.stop - 1..entry.stop])
+                return
+            }
+        } else if k == 3 {
+            let provider = field(r, &list, "monster_spawn_light_level")
+            if provider.kind == 10 {
+                list.clear()
+                children(r, provider, &mut list)
+                let value = field(r, &list, "value")
+                if r.target == 766 && value.kind == 10 {
+                    out.extend(&r.bytes[entry.value..value.start])
+                    out.extend(&r.bytes[value.value..value.stop - 1])
+                    out.extend(&r.bytes[value.stop..entry.stop])
+                    return
+                }
+                if r.target == 765 && value.kind == 0 {
+                    out.extend(&r.bytes[entry.value..provider.value])
+                    let tag = field(r, &list, "type")
+                    let first = tag.start == provider.value
+                    if first { out.extend(&r.bytes[tag.start..tag.stop]) }
+                    tag_name(out, 10, "value")
+                    for i in 0..list.len() {
+                        if list[i].start != tag.start { out.extend(&r.bytes[list[i].start..list[i].stop]) }
+                    }
+                    out.push(0)
+                    if !first && tag.kind != 0 { out.extend(&r.bytes[tag.start..tag.stop]) }
+                    out.extend(&r.bytes[provider.stop - 1..entry.stop])
+                    return
+                }
+            }
+        } else {
+            let effects = field(r, &list, "effects")
+            list.clear()
+            children(r, effects, &mut list)
+            let particle = field(r, &list, "particle")
+            if particle.kind == 10 {
+                list.clear()
+                children(r, particle, &mut list)
+                let options = field(r, &list, "options")
+                list.clear()
+                children(r, options, &mut list)
+                // Particle options with parameters use a different
+                // schema. A biome remains valid without its particles.
+                if list.len() != 1 || field(r, &list, "type").kind != 8 {
+                    out.extend(&r.bytes[entry.value..particle.start])
+                    out.extend(&r.bytes[particle.stop..entry.stop])
+                    return
+                }
+            }
+        }
+    }
+    out.extend(&r.bytes[entry.value..entry.stop])
+}

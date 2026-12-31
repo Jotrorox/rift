@@ -6,10 +6,10 @@ import io.github.jotrorox.rift.network.RiftNetworkProvider;
 import io.github.jotrorox.rift.network.client.NetworkClient;
 import io.github.jotrorox.rift.permissions.RiftPermissions;
 import io.github.jotrorox.rift.permissions.RiftPermissionsProvider;
-import io.github.jotrorox.rift.permissions.SubjectUpdatedEvent;
 import io.github.jotrorox.rift.permissions.client.PermissionsClient;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.logging.Level;
 import org.bukkit.command.PluginCommand;
@@ -20,17 +20,18 @@ import org.bukkit.plugin.java.JavaPlugin;
 /**
  * RiftPerms: Rift's permission service on Paper, Folia and Purpur. It follows the proxy over the
  * messaging bus, answers {@code hasPermission} from the replica through an injected permissible,
- * registers {@link RiftPermissions} with the services manager, and bridges Vault, PlaceholderAPI and
+ * registers {@link RiftPermissions} with the services manager, and bridges
  * {@code /perms}. When the configuration asks for it, it also formats chat and the tab list with
  * prefixes and suffixes. The same bus connection serves {@link RiftNetwork}, the network API for
  * other plugins.
  */
-public final class RiftPermsPlugin extends JavaPlugin {
+public class RiftPermsPlugin extends JavaPlugin {
     private MessagingClient bus;
     private PermissionsClient client;
     private NetworkClient network;
     private PlayerListener players;
     private TabList tab;
+    private Runnable removePlaceholders;
 
     @Override
     public void onEnable() {
@@ -51,23 +52,35 @@ public final class RiftPermsPlugin extends JavaPlugin {
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
+        boolean vault = config.vault().enabled() && getServer().getPluginManager().isPluginEnabled("Vault");
         try {
-            bus = MessagingClient.builder()
+            var connection = MessagingClient.builder()
                     .address(config.host(), config.port())
                     .serverName(config.serverName())
                     .trust(config.certificate())
-                    .token(token)
-                    .build();
-            client = PermissionsClient.builder()
+                    .token(token);
+            for (var peer : config.peers()) connection.addAddress(peer.host(), peer.port());
+            // A kept server can outlive its local broker. Detect a lost QUIC
+            // session quickly without shortening deadlines across the network.
+            if (config.peers().isEmpty() && config.host().equals("127.0.0.1")) {
+                connection.idleTimeout(Duration.ofSeconds(3))
+                        .connectTimeout(Duration.ofSeconds(2))
+                        .reconnectDelay(Duration.ofMillis(200), Duration.ofSeconds(2));
+            }
+            bus = connection.build();
+            var permissionsBuilder = PermissionsClient.builder()
                     .messaging(bus)
                     .server(config.server())
                     .group(config.group())
-                    .joinTimeout(config.joinTimeout())
                     .requestTimeout(config.requestTimeout())
                     .offlinePolicy(config.offlinePolicy())
+                    .groupDirectory(true) // /rp group completion also uses this directory
                     .logger(getLogger())
-                    .platform(permissions -> new PaperPlatform(permissions, config.server(), getLogger()))
-                    .build();
+                    .platform(permissions -> new PaperPlatform(permissions, config.server(), getLogger()));
+            if (config.registerPermissions()) {
+                permissionsBuilder.permissions(PermissionRegistrar.collect(getServer().getPluginManager().getPlugins()));
+            }
+            client = permissionsBuilder.build();
         } catch (IOException | RuntimeException e) {
             getLogger().log(Level.SEVERE, "Cannot start Rift permissions; RiftPerms stays disabled", e);
             if (bus != null) {
@@ -89,18 +102,25 @@ public final class RiftPermsPlugin extends JavaPlugin {
         getServer().getServicesManager().register(RiftNetwork.class, network, this, ServicePriority.Highest);
         RiftNetworkProvider.register(network);
 
-        players = new PlayerListener(this, client, paper, config.joinTimeout());
+        players = new PlayerListener(this, client, paper, config.joinTimeout(), config.reportContexts());
         getServer().getPluginManager().registerEvents(players, this);
         for (Player online : getServer().getOnlinePlayers()) {
-            client.playerJoined(online.getUniqueId());
-            players.inject(online);
+            players.joined(online);
         }
-        client.events().subscribe(SubjectUpdatedEvent.class, event -> {
-            Player player = getServer().getPlayer(event.uuid());
+        client.onUpdate(uuid -> {
+            Player player = getServer().getPlayer(uuid);
             if (player != null) {
                 players.refresh(player);
             }
         });
+
+        Lookups lookups = new Lookups(client, paper, config.server(), config.requestTimeout(), getLogger(), config.vault());
+        if (vault) {
+            VaultHook.register(this, lookups);
+        }
+        if (config.placeholders() && getServer().getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            removePlaceholders = PlaceholderHook.install(this, client, lookups);
+        }
 
         if (config.chat().enabled()) {
             getServer().getPluginManager().registerEvents(new ChatFormatter(client, config.chat().format()), this);
@@ -109,10 +129,8 @@ public final class RiftPermsPlugin extends JavaPlugin {
         if (config.tab().enabled()) {
             tab = new TabList(this, client, config.tab());
             getServer().getPluginManager().registerEvents(tab, this);
-            // Snapshots and contexts reach the list through the player refresh; weights arrive with
-            // the group table, which is fetched after the change that moved them.
             players.onRefresh(tab::apply);
-            client.onGroups(tab::refreshAll);
+            if (config.tab().sort()) client.onGroups(tab::refreshAll);
             tab.refreshAll();
             getLogger().info("Decorating the tab list with Rift prefixes and suffixes");
         }
@@ -121,19 +139,6 @@ public final class RiftPermsPlugin extends JavaPlugin {
         PluginCommand command = Objects.requireNonNull(getCommand("perms"), "perms is declared in plugin.yml");
         command.setExecutor(perms);
         command.setTabCompleter(perms);
-
-        Lookups lookups = new Lookups(client, paper, config.server(), config.requestTimeout(), getLogger());
-        if (config.vault() && getServer().getPluginManager().getPlugin("Vault") != null) {
-            VaultHook.register(this, lookups);
-            getLogger().info("Registered Vault permission and chat providers");
-        }
-        if (config.placeholders() && getServer().getPluginManager().getPlugin("PlaceholderAPI") != null) {
-            PlaceholderHook.register(this, client, lookups);
-            getLogger().info("Registered the %rift_...% placeholders");
-        }
-        // One tick after startup every plugin is enabled, so every plugin.yml permission is known.
-        getServer().getGlobalRegionScheduler().runDelayed(this,
-                task -> client.register(PermissionRegistrar.collect(getServer().getPluginManager().getPlugins())), 1);
     }
 
     @Override
@@ -141,7 +146,13 @@ public final class RiftPermsPlugin extends JavaPlugin {
         if (client == null) {
             return;
         }
-        players.restoreAll(getServer().getOnlinePlayers());
+        if (players != null) {
+            players.restoreAll(getServer().getOnlinePlayers());
+        }
+        if (removePlaceholders != null) {
+            removePlaceholders.run();
+            removePlaceholders = null;
+        }
         if (tab != null) {
             tab.restoreAll(getServer().getOnlinePlayers());
             tab = null;

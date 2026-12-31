@@ -1,0 +1,6 @@
+fn host_ready(raw: i32, writing: bool) -> bool {
+    var p: [u8; 16] = [0; 16]
+    put(&mut p, 0, 4, raw as usize)
+    p[4] = if writing { 4 } else { 1 }
+    sys_poll(&mut p, 1, 0).unwrap_or(1) != 0
+}

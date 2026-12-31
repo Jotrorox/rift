@@ -1,0 +1,33 @@
+name: Pull request
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  java:
+    uses: ./.github/workflows/java.yml
+
+  # Branch protection requires this exact name. Check the entire PR run,
+  # independently of the separate push workflow on the source branch.
+  ci-ready:
+    name: CI ready
+    if: always()
+    needs: [test, java]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both test workflows to pass
+        env:
+          GYR_RESULT: ${{ needs.test.result }}
+          JAVA_RESULT: ${{ needs.java.result }}
+        run: |
+          echo "Gyr CI $GYR_RESULT, Java distributions $JAVA_RESULT"
+          test "$GYR_RESULT" = success
+          test "$JAVA_RESULT" = success

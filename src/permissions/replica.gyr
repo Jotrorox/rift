@@ -1,0 +1,277 @@
+// Each proposal carries the complete, validated result. Followers never
+// replay operators, evaluate relative times or open an origin's import file.
+use cluster
+use crypto.sha256
+use database
+use encoding.flate
+use encoding.json
+use fmt
+use os.file
+use os.sys
+use players
+use str
+
+const HEADER: usize = 48
+pub const IMAGE_LIMIT: usize = MAX_FILE - 1
+
+fn ready() -> bool { !STATES[LIVE].replicated || cluster.access_ready() }
+
+fn portable_users(s: &State) -> bool {
+    for i in 0..s.users.len() {
+        if s.users[i].uuid.len() != 32 { return false }
+    }
+    true
+}
+
+// A fresh founder fingerprints its Lua policy before the capability
+// exchange. Keep that identity and the published wire image readable by
+// the previous release whenever the policy fits. A committed feature bit
+// allows wider images only after every voter and learner can decode them.
+const LEGACY_USERS: usize = 61440 - 32768
+fn legacy_limits(l: Limits) -> Limits {
+    Limits {
+        groups: if l.groups == GROUPS { 1024 } else { l.groups },
+        group_nodes: if l.group_nodes == DIRECT_NODES { 32768 } else { l.group_nodes },
+        user_nodes: if l.user_nodes == DIRECT_NODES { 32768 } else { l.user_nodes },
+        parents: if l.parents == DIRECT_NODES { 32768 } else { l.parents },
+        contexts: if l.contexts == MAX_PAIRS { 32 } else { l.contexts },
+        tracks: if l.tracks == TRACKS { 64 } else { l.tracks },
+        compiled_entries: if l.compiled_entries == MAX_ENTRIES { 4096 } else { l.compiled_entries },
+        ..l,
+    }
+}
+
+fn legacy_image(s: &State) -> bool {
+    let v = legacy_limits(s.limits)
+    if v.groups > 1024 || v.tracks > 64 || v.contexts > 32 || v.compiled_entries > 4096 ||
+        v.group_nodes > 32768 || v.user_nodes > 32768 || v.parents > 32768 || s.groups.len() > 1024 ||
+        s.tracks.len() > 64 || s.nodes.len() > 32768 || s.report_contexts.len() > 32 { return false }
+    for i in 0..s.report_contexts.len() { if !valid_name(&s.report_contexts[i]) { return false } }
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        if n.text.size > 256 || n.ctx.count > 32 || n.ctx.data.size > 384 { return false }
+        if n.ctx.count == 0 { continue }
+        var text: [u8; >..] = []
+        load_bytes(n.ctx.data, &mut text)
+        var pairs = str.lines(&text)
+        while let Some(pair) = pairs.next() {
+            let (key, value) = str.split_once(pair, b'=').unwrap()
+            if !valid_name(key) || str.find(value, 32).is_some() { return false }
+        }
+    }
+    true
+}
+
+fn encode_replica(s: &State, out: &mut [u8; >..], legacy: bool = false) -> bool {
+    index_nodes(s)
+    write_state(s, false, true, out, legacy)
+    index_nodes(&STATES[LIVE])
+    if out.len() > IMAGE_LIMIT { return false }
+    let doc = match json.parse(out, &mut TAPE) { Ok(d) => d, Err(_) => return false }
+    // Reserve identity slots for local online players on every replica.
+    let limit = if legacy { LEGACY_USERS } else { USERS - players.MAX }
+    json.len(doc.get("users")) <= limit
+}
+
+fn compatibility_hash(s: &State) -> [u8; 32] {
+    var definition: [u8; >..] = []
+    if legacy_image(s) && encode_replica(s, &mut definition, true) { return sha256.digest_of(&definition) }
+    s.baseline
+}
+
+fn pack_image(s: &State, image: &mut [u8; >..], initial: bool = false) -> bool {
+    var raw: [u8; >..<] = []
+    let rolling = !cluster.expanded_permissions()
+    var legacy = rolling && legacy_image(s)
+    if rolling && !legacy && !initial { return false }
+    if !portable_users(s) { return false }
+    if !encode_replica(s, &mut raw, legacy) {
+        // A fresh cluster may already require more durable user slots.
+        if !initial || !legacy { return false }
+        legacy = false
+        raw.clear()
+        if !encode_replica(s, &mut raw) { return false }
+    }
+    if legacy { image.extend(&s.legacy_baseline) } else { image.extend(&s.baseline) }
+    // Simultaneous identical operations can have the same actor, text and
+    // wall-clock second. Only the submitted image may satisfy its waiter.
+    var nonce: [u8; 16] = [0; 16]
+    if s.revision != 1 { sys.random(&mut nonce) }
+    image.extend(&nonce)
+    if raw.len() > 65536 {
+        var packed: [u8; >..] = []
+        // Keep initial checkpoint bytes identical across releases. Use
+        // fast compression for large proposals on the consensus executor.
+        let level: u8 = if !initial && !rolling && raw.len() >= 512 * 1024 { 1 } else { flate.LEVEL_DEFAULT }
+        let _ = flate.gzip_compress(&mut PACKER, &raw, &mut packed, level)
+        if packed.len() > 0 && packed.len() + HEADER <= IMAGE_LIMIT && packed.len() < raw.len() { image.extend(&packed); return true }
+    }
+    if raw.len() + HEADER > IMAGE_LIMIT { return false }
+    image.extend(&raw)
+    true
+}
+
+fn names_from<N: usize>(list: json.Value, names: &mut [Name; ..N], player: bool, contexts: bool = false) -> bool {
+    if !list.is_array() || json.len(list) > N { return false }
+    var entries = json.iter(list)
+    while let Some(item) = json.next(&mut entries) {
+        let v = match json_text(item) { Some(t) => t, None => return false }
+        if player {
+            if !valid_username(&v) && uuid(&v).is_none() { return false }
+        } else if contexts { if !context_key(&v) { return false } } else if !valid_name(&v) { return false }
+        names.push(normalized(&v))
+    }
+    true
+}
+
+fn read_policy(s: &mut State, doc: json.Value) -> bool {
+    let v = doc.get("limits")
+    let l = &mut s.limits
+    l.groups = v.get("groups").as_u32().unwrap_or(0) as usize
+    l.group_nodes = v.get("group_nodes").as_u32().unwrap_or(0) as usize
+    l.user_nodes = v.get("user_nodes").as_u32().unwrap_or(0) as usize
+    l.parents = v.get("parents").as_u32().unwrap_or(0) as usize
+    l.contexts = v.get("contexts").as_u32().unwrap_or(0) as usize
+    l.tracks = v.get("tracks").as_u32().unwrap_or(0) as usize
+    l.compiled_entries = v.get("compiled_entries").as_u32().unwrap_or(0) as usize
+    l.batch = v.get("batch").as_u32().unwrap_or(0) as usize
+    l.sweep_ms = doc.get("sweep_interval_ms").as_u32().unwrap_or(0) as usize
+    if l.groups == 0 || l.groups > GROUPS || l.group_nodes == 0 || l.group_nodes > DIRECT_NODES ||
+        l.user_nodes == 0 || l.user_nodes > DIRECT_NODES || l.parents == 0 || l.parents > DIRECT_NODES ||
+        l.contexts == 0 || l.contexts > MAX_PAIRS || l.tracks == 0 || l.tracks > TRACKS ||
+        l.compiled_entries == 0 || l.compiled_entries > MAX_ENTRIES || l.batch == 0 ||
+        l.batch > 256 || l.sweep_ms < 1000 || l.sweep_ms > 86400000 { return false }
+    if !names_from(doc.get("report_contexts"), &mut s.report_contexts, false, true) { return false }
+    for i in 0..s.report_contexts.len() {
+        let key = &s.report_contexts[i]
+        if reserved(key) { return false }
+        for j in 0..i { if equal(key, &s.report_contexts[j]) { return false } }
+    }
+    let access = doc.get("access")
+    if !access.is_object() || json.len(access) > ACCESS { return false }
+    var entries = json.iter(access)
+    while let Some(rule) = json.next(&mut entries) {
+        let dest = match json_text(json.key(rule)) { Some(t) => t, None => return false }
+        if !valid_name(&dest) { return false }
+        for i in 0..s.access.len() { if str.eq_ignore_case(&s.access[i].destination, &dest) { return false } }
+        let restricted = match rule.get("restricted").as_bool() { Some(b) => b, None => return false }
+        let key = match json_text(rule.get("permission")) { Some(t) => t, None => return false }
+        if key.len() != 0 && (!valid_node(&key) || str.ends_with(&key, "*")) { return false }
+        var a = Access { destination: normalized(&dest), restricted: restricted, permission: key, groups: [], allow: [], deny: [] }
+        if !names_from(rule.get("groups"), &mut a.groups, false) || !names_from(rule.get("allow"), &mut a.allow, true) ||
+            !names_from(rule.get("deny"), &mut a.deny, true) { return false }
+        s.access.push(a)
+    }
+    true
+}
+
+fn unpack_state(s: &mut State, raw: &[u8], pool: usize) -> bool {
+    let doc = match json.parse(raw, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    fresh(s, pool)
+    s.replicated = true
+    if !read_policy(s, doc) || !read_state(s, doc) || s.users.len() > USERS - players.MAX ||
+        !portable_users(s) || !within_limits(s) || s.revision == 0 { return false }
+    for i in 0..s.users.len() { if s.users[i].name.len() != 0 { return false } }
+    true
+}
+
+fn unpack_image(s: &mut State, image: &[u8], legacy: bool = false) -> bool {
+    if image.len() <= HEADER || image.len() > IMAGE_LIMIT { return false }
+    let payload = &image[HEADER..image.len()]
+    if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
+        var raw: [u8; >..] = []
+        if flate.gzip_decompress(payload, &mut raw, MAX_FILE).is_err() || !unpack_state(s, &raw, STORE_POOL + 1 - LIVE) { return false }
+    } else if !unpack_state(s, payload, STORE_POOL + 1 - LIVE) { return false }
+    if legacy && (s.users.len() > LEGACY_USERS || !same_limits(&s.limits, &legacy_limits(s.limits)) ||
+        !legacy_image(s)) { return false }
+    for i in 0..32 { s.baseline[i] = image[i] }
+    s.legacy_baseline = s.baseline
+    // A replayed checkpoint can precede capability activation. Only
+    // restore defaults for the identical, locally validated Lua policy.
+    // Unknown or explicitly lowered limits remain authoritative.
+    if equal(&s.baseline, &SOURCE_LEGACY) && same_limits(&s.limits, &legacy_limits(SOURCE_LIMITS)) {
+        s.baseline = SOURCE_HASH
+        s.limits = SOURCE_LIMITS
+    }
+    true
+}
+
+// Only authenticated serving peers can reach this preflight. Reject bad
+// input before it becomes an entry that every voter must apply forever.
+pub fn valid_proposal(image: &[u8]) -> bool {
+    let live = current()
+    let s = &mut STATES[1 - LIVE]
+    if !live.replicated || !unpack_image(s, image, !cluster.expanded_permissions()) || s.revision <= live.revision ||
+        s.revision - live.revision != 1 || s.log.len() == 0 { return false }
+    let entry = &s.log[s.log.len() - 1]
+    entry.revision == s.revision && (equal(&s.baseline, &live.baseline) ||
+        (!cluster.distributed() && equal(&entry.actor, "system:config") && equal(&entry.line, "reload"))) && fits_reservation(s)
+}
+
+fn replicate(s: &State, out: &mut [u8; >..]) -> bool {
+    if !portable_users(s) { return fail(out, "Use UUIDs for replicated permission subjects.") }
+    if !cluster.confirming_permissions() && !cluster.permission_available() {
+        return fail(out, "Permission writer unavailable. Check cluster quorum and retry.")
+    }
+    var image: [u8; >..] = []
+    if !pack_image(s, &mut image) {
+        if !cluster.expanded_permissions() && !legacy_image(s) {
+            return fail(out, "Upgrade every cluster member before using expanded permission limits.")
+        }
+        return fail(out, "Permission image exceeds the cluster store limits.")
+    }
+    if !cluster.propose_permissions(revision(), &image) {
+        return fail(out, "Permission writer unavailable. Check cluster quorum and retry.")
+    }
+    if cluster.confirming_permissions() {
+        fmt.push(out, "Updated permissions at revision {}.", s.revision)
+    } else {
+        fmt.push(out, "Queued permission revision {}. Check the log for commitment.", s.revision)
+    }
+    true
+}
+
+// Snapshots can skip revisions on startup. A replay of the exact last
+// image is idempotent, including the first seeded standalone store.
+pub fn install_replica(image: &[u8]) -> bool {
+    let live = current()
+    if !live.replicated { return false }
+    let digest = sha256.digest_of(image)
+    if live.loaded && equal(&live.backing, &digest) { return true }
+    let s = &mut STATES[1 - LIVE]
+    if !unpack_image(s, image) || s.revision < live.revision ||
+        (s.revision == live.revision && live.loaded) || !bind_online(s) { return false }
+    if !peer_archive(live, s) { return false }
+    s.loaded = true
+    s.backing = digest
+    activate(false)
+    MUTATIONS +%= 1
+    players.refresh()
+    true
+}
+
+pub fn initial_image(image: &mut [u8; >..]) -> bool {
+    let live = current()
+    live.replicated && live.revision == 1 && pack_image(live, image, true)
+}
+
+// A standalone store contains just the runtime layer. The target Lua
+// policy is merged once, then persisted in the new cluster's first image.
+pub fn seed_replica(path: &[u8], image: &mut [u8; >..]) -> bool {
+    let live = current()
+    if !live.replicated { return false }
+    var raw: [u8; >..] = []
+    if path.len() > 0 {
+        if file.is_link(path) || !read_limited(path, &mut raw) || raw.len() == 0 { return false }
+    } else if database.enabled() {
+        if !database.read(database.Component.Permissions, &mut raw) || raw.len() > MAX_FILE { return false }
+    }
+    if raw.len() == 0 { return pack_image(live, image, true) }
+    let doc = match json.parse(&raw, &mut TAPE) { Ok(v) => v, Err(_) => return false }
+    let s = &mut STATES[1 - LIVE]
+    fresh(s, STORE_POOL + 1 - LIVE)
+    if !read_state(s, doc) || !portable_users(s) || !overlay(s, live) { return false }
+    SEED_ARCHIVE = s.audit
+    s.revision = s.revision.max(1)
+    pack_image(s, image, true)
+}

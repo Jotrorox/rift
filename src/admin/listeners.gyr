@@ -1,0 +1,149 @@
+// Reserve new endpoints before asynchronous plugin initialization. Until
+// publication the old roles keep serving and new tasks wait on PREPARED.
+// A rejected reload releases its sockets without accepting connections.
+use cluster
+use config
+use control
+use exec.event
+use fmt
+use gateway
+use logger
+use os
+use os.socket
+
+struct Endpoint {
+    id: usize,
+    requested: Option<socket.SocketAddr>,
+    bound: Option<socket.SocketAddr>,
+}
+const DISABLED: Endpoint = Endpoint { id: 0, requested: None, bound: None }
+static var ACTIVE: [Endpoint; 4] = [DISABLED; 4]
+static var PREPARED: [Endpoint; 4] = [DISABLED; 4]
+static var SERIAL: usize = 0
+
+fn service_name(i: usize) -> &[u8] {
+    if i == METRICS_SERVICE { "metrics" } else { SERVICES[i] }
+}
+
+fn requested(settings: &Settings, i: usize) -> Option<socket.SocketAddr> {
+    if i != METRICS_SERVICE { return settings.services[i].addr }
+    if cluster.is_witness() { None } else { config.METRICS }
+}
+
+fn opening(i: usize, l: socket.TcpListener, addr: socket.SocketAddr) -> bool {
+    let bound = socket.local_addr(&l).unwrap_or(addr)
+    SERIAL += 1
+    if !gateway.serve_http(l, SERIAL) { return invalid("no listener slot for HTTP service") }
+    PREPARED[i] = Endpoint { id: SERIAL, requested: Some(addr), bound: Some(bound) }
+    true
+}
+
+fn publish_listeners() {
+    var changed = false
+    for i in 0..4 {
+        if ACTIVE[i].id == PREPARED[i].id { continue }
+        changed = true
+        if let Some(addr) = PREPARED[i].bound {
+            logger.info(fmt.text(n = 1024, "{} on {}", service_name(i), addr).bytes())
+        }
+    }
+    ACTIVE = PREPARED
+    if changed { event.wake() }
+}
+
+pub async fn start(path: &[u8]) -> bool {
+    if (LIVE.services[ADMIN].addr.is_some() || LIVE.services[WEB].addr.is_some()) && !init_records(path) {
+        return invalid("cannot initialize the operator records directory")
+    }
+    for i in 0..4 {
+        if let Some(addr) = requested(&LIVE, i) {
+            let l = match await control.listen(addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    fmt.eprintln("rift: error: cannot listen for {} on {}: {}", service_name(i), addr, os.strerror(e))
+                    return false
+                }
+            }
+            if !opening(i, l, addr) { return false }
+            // Startup may await another bind. Make this task visible now.
+            ACTIVE[i] = PREPARED[i]
+            logger.info(fmt.text(n = 1024, "{} on {}", service_name(i), ACTIVE[i].bound.unwrap()).bytes())
+        }
+    }
+    RUNNING = true
+    announce_token()
+    true
+}
+
+fn reused(i: usize, addr: socket.SocketAddr) -> Option<Endpoint> {
+    // A configured :0 preserves its actual port on unrelated edits. A
+    // fixed address may change roles, including swapping web and status.
+    for j in 0..4 {
+        if addr.port == 0 && i != j { continue }
+        if ACTIVE[j].id != 0 && (same(Some(addr), ACTIVE[j].requested) || same(Some(addr), ACTIVE[j].bound)) {
+            for k in 0..i { if PREPARED[k].id == ACTIVE[j].id { return None } }
+            var found = ACTIVE[j]
+            found.requested = Some(addr)
+            return Some(found)
+        }
+    }
+    None
+}
+
+pub fn prepare_listeners(verify: bool) -> bool {
+    if !RUNNING { return true }
+    if control.DRAINING || control.CLOSING { return invalid("the proxy is shutting down") }
+    PREPARED = [DISABLED; 4]
+    for i in 0..4 {
+        let addr = match requested(&NEXT, i) { Some(a) => a, None => continue }
+        if let Some(endpoint) = reused(i, addr) {
+            PREPARED[i] = endpoint
+            continue
+        }
+        let listener = match socket.listen(addr) {
+            Ok(l) => l,
+            Err(e) => {
+                let message = fmt.text(n = 512, "cannot listen for {} on {}: {}", service_name(i), addr, os.strerror(e))
+                return invalid(message.bytes())
+            }
+        }
+        if verify { listener.close() } else if !opening(i, listener, addr) { return false }
+    }
+    if !verify && !has_records() && (NEXT.services[ADMIN].addr.is_some() || NEXT.services[WEB].addr.is_some()) {
+        if !init_records(&config.PATH) { return invalid("cannot initialize the operator records directory") }
+        if !stage_history(&ACTIVE_SOURCE) { return invalid("cannot archive the active configuration") }
+        finish_history(true)
+    }
+    true
+}
+
+pub fn cancel_listeners() {
+    finish_history(false)
+    if !RUNNING { return }
+    for i in 0..4 {
+        if PREPARED[i].id != ACTIVE[i].id {
+            PREPARED = ACTIVE
+            event.wake()
+            return
+        }
+    }
+}
+
+fn reserved(id: usize) -> bool {
+    if role(id).is_some() { return false }
+    for endpoint in &PREPARED { if endpoint.id == id { return true } }
+    false
+}
+
+fn role(id: usize) -> Option<usize> {
+    for i in 0..4 { if ACTIVE[i].id == id { return Some(i) } }
+    None
+}
+
+async fn retired(id: usize) {
+    while !control.CLOSING && role(id).is_some() { await event.pending() }
+}
+
+fn current(service: usize, id: usize, encrypted: bool) -> bool {
+    ACTIVE[service].id == id && (service != WEB || (LIVE.cert.key_len != 0) == encrypted)
+}

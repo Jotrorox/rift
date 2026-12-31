@@ -1,0 +1,111 @@
+use wire
+
+fn poplar_omitted(r: &mut Reader, raw: i32) {
+    match raw {
+        41 => weapon_component(r, 40),
+        43 | 44 | 117 | 121 => { let _ = vint(r) }
+        45 => skip(r, 4),
+        84 | 85 | 86 => {
+            for _i in 0..(if raw == 84 { 1 as usize } else { 2 }) {
+                if flag(r) { skip(r, 4) } else { let _ = string(r) }
+            }
+        }
+        87 => {
+            let suppress = r.suppress
+            r.suppress = true
+            holder_set(r, Registry.Entity)
+            r.suppress = suppress
+            skip(r, 4)
+        }
+        118 | 119 => {
+            for _i in 0..4 { nbt(r) }
+            if flag(r) { for _i in 0..4 { nbt(r) } }
+            let _ = vint(r)
+            let _ = flag(r)
+        }
+        120 => {}
+        _ => { r.bad = true }
+    }
+}
+
+fn poplar_trim_name(name: &[u8]) -> &[u8] {
+    var start: usize = 0
+    for i in 0..name.len() { if name[i] == 47 || name[i] == 58 { start = i + 1 } }
+    &name[start..name.len()]
+}
+
+fn poplar_trim(r: &mut Reader) {
+    let pos = r.at
+    let name = string(r)
+    if r.source != 777 {
+        for _i in 0..count(r) {
+            let _ = string(r)
+            let _ = string(r)
+            if r.bad { return }
+        }
+    }
+    if !r.bad && !r.suppress {
+        flush_to(r, pos)
+        if r.source == 777 {
+            wire.put_string(r.out, poplar_trim_name(name))
+            r.out.push(0)
+        } else {
+            var split: usize = 0
+            for i in 0..name.len() { if name[i] == 58 { split = i + 1 } }
+            wire.put_varint(r.out, name.len() as i32 + 5 + (if split == 0 { 10 } else { 0 }))
+            if split == 0 { r.out.extend("minecraft:") } else { r.out.extend(&name[0..split]) }
+            r.out.extend("trim/")
+            r.out.extend(&name[split..name.len()])
+        }
+        r.mark = r.at
+    }
+    nbt(r)
+}
+
+// Clay bricks occupy the empty sides of an old decorated pot. A present
+// template may itself contain nested components. Consume these without
+// emitting them into the old list of four item IDs.
+#[recursive(max_depth = 144)]
+fn poplar_pot(r: &mut Reader, depth: usize) {
+    let old = if r.source == 777 { r.target } else { r.source }
+    let brick: i32 = if old == 775 { 1026 } else { 1054 }
+    let suppress = r.suppress
+    flush_to(r, r.at)
+    if r.source == 777 {
+        if !suppress { r.out.push(4) }
+        for _i in 0..4 {
+            var item = brick
+            if flag(r) {
+                let start = r.at
+                item = remap(r, Registry.Item, vint(r))
+                r.at = start
+                r.suppress = true
+                stack_template(r, depth)
+                r.suppress = suppress
+            }
+            if r.bad || item < 0 {
+                r.bad = true
+                return
+            }
+            if !suppress { wire.put_varint(r.out, item) }
+        }
+    } else {
+        let n = count(r, 4)
+        for i in 0..4 {
+            let raw = if i < n { vint(r) } else { brick }
+            let id = remap(r, Registry.Item, raw)
+            if id < 0 || r.bad {
+                r.bad = true
+                return
+            }
+            if !suppress {
+                if raw == brick { r.out.push(0) } else {
+                    r.out.push(1)
+                    wire.put_varint(r.out, id)
+                    r.out.extend(&[1, 0, 0])
+                }
+            }
+        }
+    }
+    if !suppress { r.mark = r.at }
+}

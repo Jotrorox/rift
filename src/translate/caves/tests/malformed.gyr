@@ -1,0 +1,47 @@
+// Exercise every discriminator with incomplete and out-of-range bodies.
+// A changed packet is validated or declined. Opaque packets can still
+// pass through, but never leak a stage, leave a cut outside the output,
+// or access bytes beyond a truncated field.
+use translate
+
+#[test]
+fn caves_short_packets_and_invalid_varints() {
+    let before = translate.retained_bytes()
+    let allocated = translate.live_stages()
+    let versions: [i32; 6] = [578, 735, 754, 755, 756, 757]
+    let sizes: [usize; 7] = [0, 1, 5, 8, 12, 24, 64]
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    var data: [u8; 65] = [0; 65]
+    for v in 0..6 {
+        var route = translate.route(versions[v])
+        let target = versions[v ^ 1]
+        for direction in 0..2 {
+            let limit: usize = if direction == 0 { 105 } else { 51 }
+            for id in 0..limit {
+                data[0] = id as u8
+                for fixture in 0..3 {
+                    for i in 1..data.len() {
+                        data[i] = if fixture == 0 { 0 } else if fixture == 1 { 255 } else { (id * 131 + i * 19) as u8 }
+                    }
+                    for s in 0..sizes.len() {
+                        translate.reset(&mut route)
+                        assert(translate.append_stage(&mut route, target))
+                        out.clear()
+                        cuts.clear()
+                        let result = translate.convert(&mut route, &data[0..sizes[s] + 1], direction == 0,
+                            translate.PLAY, &mut out, &mut cuts)
+                        if result.is_err() { continue }
+                        var start: usize = 0
+                        for i in 0..cuts.len() {
+                            assert(cuts[i] > start && cuts[i] <= out.len())
+                            start = cuts[i]
+                        }
+                    }
+                }
+            }
+        }
+        translate.close(route)
+    }
+    assert(translate.retained_bytes() == before && translate.live_stages() == allocated)
+}

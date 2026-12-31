@@ -1,0 +1,78 @@
+fn wild_effect(r: &mut Reader, add: bool) {
+    let _ = vint(r)
+    let pos = r.at
+    let raw = vint(r)
+    let id = wild_id(r.source, r.target, WILD_EFFECT, raw)
+    if id < 0 { r.suppress = true } else if raw != id { replace_id(r, pos, id) }
+    if !add { return }
+    skip(r, 1)
+    let tick = r.at
+    let duration = vint(r)
+    if r.target == 761 && r.source == 762 && duration == -1 { replace_id(r, tick, 2147483647) }
+    let flags = r.at
+    let bits = byte(r)
+    if !r.bad { r.bytes[flags] = bits & 7 }
+    let factor = r.at
+    if r.source >= 759 {
+        if flag(r) { nbt(r, true) }
+        if r.target == 758 { replace(r, factor, "") }
+    } else if r.target >= 759 { replace(r, factor, &[0]) }
+}
+
+fn wild_vibration(r: &mut Reader) {
+    let start = r.at
+    if r.source == 758 {
+        skip(r, 8)
+        replace(r, start, "")
+    }
+    let key = wild_key(string(r))
+    let point = r.at
+    let block = wild_equal(key, "block")
+    if block { skip(r, 8) } else if wild_equal(key, "entity") {
+        if r.target == 758 && !r.suppress {
+            flush_to(r, start)
+            r.out.extend(&[0, 0, 0, 0, 0, 0, 0, 0])
+        }
+        let _ = vint(r)
+        let height = r.at
+        if r.source >= 759 {
+            skip(r, 4)
+            if r.target == 758 { replace(r, height, "") }
+        } else if r.target >= 759 { replace(r, height, &[0, 0, 0, 0]) }
+    } else { r.bad = true }
+    if block && r.target == 758 && !r.bad && !r.suppress {
+        // Vibration particles lost their origin in 1.19. Prefer the
+        // destination block to an arbitrary block in a different chunk.
+        flush_to(r, start)
+        r.out.extend(&r.bytes[point..point + 8])
+    }
+    let _ = vint(r)
+}
+
+fn wild_particle(r: &mut Reader, level: bool) {
+    let pos = r.at
+    let raw = if level && r.source == 758 { int32(r) } else { vint(r) }
+    if raw < 0 || raw >= WILD_PARTICLE_SIZES[(r.source - 758) as usize] {
+        r.bad = true
+        return
+    }
+    let id = wild_id(r.source, r.target, WILD_PARTICLE, raw)
+    if id < 0 { r.suppress = true } else if level && r.target == 758 {
+        replace(r, pos, &[0, 0, 0, id as u8])
+    } else if raw != id || level && r.source == 758 { replace_id(r, pos, id) }
+    if level {
+        let _ = flag(r)
+        skip(r, 44)
+    }
+    // Normalize the option-bearing IDs. 1.19.4 added three cherry
+    // particles and 1.20 replaced them with a single particle.
+    let item: i32 = if r.source == 758 { 35 } else if r.source == 762 { 42 } else if r.source == 763 { 40 } else { 39 }
+    let falling: i32 = if r.source == 758 { 24 } else { 25 }
+    if raw == 2 || raw == 3 || raw == falling {
+        let _ = wild_map(r, WILD_STATE)
+    } else if raw == 14 { skip(r, 16) } else if raw == 15 { skip(r, 28) } else if raw == item {
+        wild_stack(r)
+    } else if raw == item + 1 { wild_vibration(r) } else if r.source >= 759 && raw == item - 9 {
+        skip(r, 4)
+    } else if r.source >= 759 && raw == item + 53 { let _ = vint(r) }
+}

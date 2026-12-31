@@ -1,0 +1,44 @@
+use translate
+
+// Exercise short frames at each parser boundary, including the last
+// valid packet ID and unknown IDs. Every successful conversion must
+// produce ordered, nonempty frames and release retained route storage.
+#[test]
+fn wild_partial_play_frames_stay_within_their_batch() {
+    let before = translate.retained_bytes()
+    let live = translate.live_stages()
+    let lengths: [usize; 7] = [0, 1, 4, 8, 17, 33, 64]
+    var body: [u8; 65] = [0; 65]
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    for edge in 0..10 {
+        let lower = 758 + (edge / 2) as i32
+        let up = edge % 2 == 0
+        var route = translate.route(if up { lower } else { lower + 1 })
+        let backend = if up { lower + 1 } else { lower }
+        for down in 0..2 {
+            let ids: usize = if down == 1 { 112 } else { 52 }
+            for id in 0..ids {
+                body[0] = id as u8
+                for sample in 0..3 {
+                    for i in 1..body.len() {
+                        body[i] = if sample == 0 { 0 } else if sample == 1 { 255 } else { (i * 43 + id * 17 + edge) as u8 }
+                    }
+                    for j in 0..lengths.len() {
+                        translate.reset(&mut route)
+                        assert(translate.append_stage(&mut route, backend))
+                        let packet = &body[0..lengths[j] + 1]
+                        if translate.convert(&mut route, packet, down == 1, translate.PLAY, &mut out, &mut cuts).is_err() { continue }
+                        var start: usize = 0
+                        for i in 0..cuts.len() {
+                            assert(cuts[i] > start && cuts[i] < out.len())
+                            start = cuts[i]
+                        }
+                    }
+                }
+            }
+        }
+        route.close()
+    }
+    assert(translate.retained_bytes() == before && translate.live_stages() == live)
+}

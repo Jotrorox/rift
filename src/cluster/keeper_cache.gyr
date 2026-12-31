@@ -1,0 +1,74 @@
+// Alternate brokers can restart while a keeper, but not its controller,
+// is reachable. These launch-scoped delegations belong to one local disk.
+// They never enter a Raft entry, snapshot, portable backup or recovery.
+use bus
+use config
+use crypto.hkdf
+use crypto.sha256
+use crypto.storage
+use managed
+use os.file
+use os.path
+
+const KEEPER_CACHE: &[u8] = "/.rift-broker-logins"
+
+fn keeper_directory() -> bool {
+    if !persistent() || is_witness() || file.is_link(&LIVE.store) { return false }
+    var folder: [u8; >..] = []
+    path.canonicalize(&mut folder, &LIVE.store).is_ok() && managed.keeper_storage_safe(&folder)
+}
+
+fn keeper_key() -> [u8; 32] {
+    var scope: [u8; >..] = []
+    put_number(&mut scope, LIVE.group_id)
+    put_number(&mut scope, LIVE.id as u64)
+    bus.put_string(&mut scope, &LIVE.name)
+    bus.put_string(&mut scope, &LIVE.store)
+    scope.extend(&LIVE.identity)
+    hkdf.hmac_sha256_2(&LIVE.token, "rift/cluster/local-broker/v1/", &scope)
+}
+
+// Bind the delegation to a single registration, including the numeric
+// member slot. A replacement with the same peer name gets a different ID.
+pub fn keeper_binding(i: usize, peer: usize, grants: &[u8]) -> [u8; 32] {
+    var data: [u8; >..] = []
+    put_number(&mut data, LIVE.members[peer].id as u64)
+    bus.put_string(&mut data, &LIVE.members[peer].name)
+    bus.put_string(&mut data, &config.BACKENDS[i].name)
+    bus.put_string(&mut data, &config.backend_label(i))
+    put_number(&mut data, managed.instance_id(i))
+    put_number(&mut data, managed.placement_version(i))
+    data.extend(grants)
+    sha256.digest_of(&data)
+}
+
+pub fn forget_keepers() -> bool {
+    if !persistent() { return false }
+    let name = companion(&LIVE.store, KEEPER_CACHE)
+    if missing(&name) { return true }
+    !file.is_link(&name) && file.is_file(&name) && file.remove(&name).is_ok() && sync_directory(&LIVE.store)
+}
+
+// Consume the file once under the controller's exclusive disk lock.
+// No stale entry stays on disk while the restored registrations are
+// being checked or if an alternate is disabled in this configuration.
+pub fn take_keepers(out: &mut [u8; >..], limit: usize) -> usize {
+    if !persistent() || is_witness() { return 0 }
+    let name = companion(&LIVE.store, KEEPER_CACHE)
+    if missing(&name) { return 0 }
+    let readable = keeper_directory() && read_local(&name, limit + storage.OVERHEAD, out)
+    if !forget_keepers() || !readable { return 0 }
+    storage.open_in_place(&keeper_key(), KEEPER_CACHE, out).unwrap_or(0)
+}
+
+pub fn save_keepers(data: &[u8]) -> bool {
+    if data.len() == 0 { return forget_keepers() }
+    if !keeper_directory() { return false }
+    let name = companion(&LIVE.store, KEEPER_CACHE)
+    if !missing(&name) && (file.is_link(&name) || !file.is_file(&name)) { return false }
+    var record: [u8; >..] = []
+    if !record.try_reserve(data.len() + storage.OVERHEAD) { return false }
+    for _ in 0..data.len() + storage.OVERHEAD { record.push(0) }
+    if storage.seal(&keeper_key(), KEEPER_CACHE, data, &mut record).is_err() { return false }
+    file.write_atomic_mode(&name, &record, 0x180).is_ok() && sync_directory(&LIVE.store)
+}

@@ -1,0 +1,90 @@
+// Before 1.21.5 heightmaps use one network NBT compound, and each
+// paletted container explicitly writes its number of packed longs.
+fn trials_palette(r: &mut Reader, blocks: bool) {
+    let kind = if blocks { Registry.BlockState } else { Registry.Plain }
+    let sent = byte(r) as usize
+    if sent == 0 {
+        let _ = registry_id(r, kind)
+        if vint(r) != 0 { r.bad = true }
+        return
+    }
+    if sent > 32 {
+        r.bad = true
+        return
+    }
+    let width: usize = if blocks && sent < 4 { 4 } else { sent }
+    if sent <= (if blocks { 8 } else { 3 }) {
+        let n = count(r, 1 << width)
+        if n == 0 { r.bad = true }
+        for _i in 0..n {
+            let _ = registry_id(r, kind)
+            if r.bad { return }
+        }
+    } else if blocks {
+        if width != 15 || vint(r) != 1024 { r.bad = true } else { global_palette(r) }
+        return
+    }
+    let per = 64 / width
+    let size: usize = if blocks { 4096 } else { 64 }
+    let longs = (size + per - 1) / per
+    if count(r) != longs {
+        r.bad = true
+        return
+    }
+    skip(r, longs * 8)
+}
+
+fn trials_block_entity(r: &mut Reader) -> bool {
+    let start = r.at
+    let id = vint(r)
+    if id < 0 || id >= (if r.source < 768 { 44 } else { 45 }) {
+        r.bad = true
+        return false
+    }
+    let mapped = trials_block_entity_type_id(r.source, r.target, id)
+    if mapped >= 0 && mapped != id { replace_id(r, start, mapped) }
+    nbt(r)
+    mapped >= 0
+}
+
+fn trials_block_entity_packet(r: &mut Reader) {
+    skip(r, 8)
+    if trials_block_entity(r) { r.out.push(7) } else { r.mark = r.at }
+}
+
+fn trials_chunk(r: &mut Reader) {
+    skip(r, 8)
+    nbt(r)
+    let p = r.at
+    let size = count(r)
+    let prefix = reserve(r, p)
+    let packet = r.end
+    r.end = r.at + size
+    var sections: usize = 0
+    while !r.bad && r.at < r.end {
+        sections += 1
+        if sections > 4096 || int16(r) > 4096 {
+            r.bad = true
+            return
+        }
+        trials_palette(r, true)
+        trials_palette(r, false)
+    }
+    if r.bad { return }
+    finish_size(r, prefix)
+    r.end = packet
+    let q = r.at
+    let entities = count(r)
+    let pos = reserve(r, q)
+    var kept: usize = 0
+    for _i in 0..entities {
+        let begin = r.at
+        skip(r, 3)
+        if trials_block_entity(r) { kept += 1 } else { replace(r, begin, &[]) }
+        if r.bad { return }
+    }
+    finish_count(r, pos, kept)
+    // Sky and block light masks use the same bitsets and arrays in all
+    // four versions. They contain no registry references.
+    r.at = packet
+}

@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
 import io
+import json
 from pathlib import Path
 import socket
 import struct
@@ -19,8 +20,8 @@ import threading
 import time
 import uuid
 
-from minecraft import (Client, PROTOCOLS, ROOT, client_settings, empty_chat_update, login_start, process,
-                       read_varint, string, teleport_acknowledgement, unused_port, varint, wait_ready)
+from minecraft import (Client, PROTOCOLS, ROOT, bound_loopback, client_settings, empty_chat_update, login_start,
+                       process, read_varint, string, teleport_acknowledgement, varint, wait_listener)
 
 PROTOCOL = 774
 # Independent client mappings, shared by fake-peer and real-server acceptance.
@@ -65,7 +66,9 @@ class Backend:
         self.name, self.entity_id, self.threshold = name, entity_id, threshold
         self.login_ban, self.config_ban = login_ban, config_ban
         self.login_fail, self.login_stall = login_fail, login_stall
+        self.intent = 2
         self.on_login = None
+        self.before_join = None
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", port))
@@ -107,7 +110,8 @@ class Backend:
             assert read_varint(data) == PROTOCOL
             read_string(data)
             assert len(data.read(2)) == 2
-            assert read_varint(data) == 2
+            record["intent"] = read_varint(data)
+            assert record["intent"] == self.intent
             packet_id, start = peer.receive()
             assert packet_id == 0
             record["name"] = read_string(io.BytesIO(start))
@@ -118,7 +122,8 @@ class Backend:
             if self.login_stall:
                 self.closed.wait(3)
             if self.login_ban:
-                self.reject(peer, 0, string('{"text":"' + self.login_ban + '"}'))
+                reason = self.login_ban if isinstance(self.login_ban, dict) else {"text": self.login_ban}
+                self.reject(peer, 0, string(json.dumps(reason, separators=(",", ":"), ensure_ascii=False)))
                 return
             peer.send(3, varint(self.threshold & 0xFFFFFFFF))
             peer.threshold = self.threshold if self.threshold >= 0 else None
@@ -144,6 +149,8 @@ class Backend:
                     record["brands"].append(body)
                 elif packet_id != 7:
                     raise AssertionError(f"{self.name}: unexpected configuration packet {packet_id:#x}")
+            if self.before_join:
+                self.before_join()
             peer.send(0x30, join_game(self.entity_id))
             peer.send(0x18, string("rift:joined") + string(self.name))
             record["ready"] = True
@@ -199,10 +206,10 @@ class Backend:
 
 
 class NetworkClient(Client):
-    def __init__(self, port, name="Alice", chat=True, bootstrap=True, protocol=PROTOCOL):
+    def __init__(self, port, name="Alice", chat=True, bootstrap=True, protocol=PROTOCOL, intent=2):
         self.protocol = protocol
         self.packets = NETWORK_PROTOCOLS[protocol]
-        super().__init__(port, 2, protocol)
+        super().__init__(port, intent, protocol)
         self.name, self.chat = name, chat
         self.bootstrap = bootstrap
         self.phase = "login"
@@ -323,25 +330,32 @@ class NetworkClient(Client):
 
 
 @contextmanager
-def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on_kick=None):
-    with tempfile.TemporaryDirectory(prefix="rift-network-") as tmp:
+def network(binary, backends, initial=("lobby",), hubs=("lobby",), access="", on_kick=None, commands=""):
+    with tempfile.TemporaryDirectory(prefix="rift-network-") as tmp, ExitStack() as reservations:
         directory = Path(tmp)
-        port = unused_port()
         config = directory / "network.lua"
-        addresses = ",".join(f"['{name}']='127.0.0.1:{backend.port if isinstance(backend, Backend) else backend}'"
+
+        def backend_port(backend):
+            if backend is None:
+                return reservations.enter_context(bound_loopback()).getsockname()[1]
+            return backend.port if isinstance(backend, Backend) else backend
+
+        addresses = ",".join(f"['{name}']='127.0.0.1:{backend_port(backend)}'"
                              for name, backend in backends.items())
         names = lambda values: ",".join(repr(item) for item in values)
-        config.write_text("return {listeners={public='127.0.0.1:" + str(port)
-                          + "'},backends={" + addresses + "},routes={public='lobby'},"
+        config.write_text("return {listeners={public='127.0.0.1:0'},backends={" + addresses + "},routes={public='lobby'},"
                           # The backends are byte fixtures that answer no status request.
                           + "translation={detect=false},"
                           + "limits={connect_timeout_ms=1500},network={initial={" + names(initial) + "},hubs={" + names(hubs)
                           + "},access={" + access + "}"
+                          + (",commands={" + commands + "}" if commands else "")
                           + ("" if on_kick is None else ",on_kick=" + repr(on_kick)) + "}}")
         log = directory / "proxy.log"
         with process([str(binary), "--config", str(config)], directory, "proxy.log") as proxy:
             try:
-                wait_ready(proxy, lambda: "rift: listening on" in log.read_text(), log)
+                port = wait_listener(proxy, log)
+                # Bound but non-listening sockets can time out on macOS.
+                reservations.close()
                 yield port
                 assert proxy.poll() is None, log.read_text()
             except Exception:
@@ -362,9 +376,8 @@ def check(binary):
         config_ban = backend("config_ban", 55, config_ban="Explicit configuration ban")
         failed = backend("failed", 66, login_fail=True)
         stalled = backend("stalled", 77, login_stall=True)
-        closed = unused_port()
         targets = dict(lobby=lobby, survival=survival, backup=backup, banned=banned,
-                       config_ban=config_ban, offline=closed, failed=failed, stalled=stalled)
+                       config_ban=config_ban, offline=None, failed=failed, stalled=stalled)
         access = "survival={allow={'Alice'},deny={'Eve'}},backup={deny={'Eve'}}"
         with network(binary, targets, access=access) as port:
             with NetworkClient(port) as client:
@@ -488,6 +501,38 @@ def check(binary):
                     reason = client.until("disconnect")
                     assert text in reason, (destination, reason)
                 assert len(lobby.connections) == before, "explicit restriction bypassed by fallback"
+        # A manual return stages the whole hub list. Explicit /server
+        # requests remain pinned, even when aimed at its first entry.
+        with network(binary, targets, hubs=("failed", "offline", "survival", "backup"),
+                     access="survival={allow={}}", commands="lobby=true") as port:
+            for command in ("hub", "lobby"):
+                with NetworkClient(port, command) as client:
+                    client.joined("lobby")
+                    blocked, before = len(survival.connections), len(backup.connections)
+                    client.command("server failed")
+                    client.until("message")
+                    client.probe("lobby")
+                    assert len(survival.connections) == blocked and len(backup.connections) == before
+                    client.command(command)
+                    client.joined("backup")
+                    client.probe("backup")
+                    assert client.transitions == 1
+                    assert len(survival.connections) == blocked and len(backup.connections) == before + 1
+                    attempts = len(failed.connections)
+                    client.command(command)
+                    client.until("message", b"already")
+                    client.probe("backup")
+                    assert len(failed.connections) == attempts
+        for hubs, reason in ((("failed", "offline"), b"cannot be reached"),
+                             (("failed", "banned", "backup"), b"Explicit login ban")):
+            with network(binary, targets, hubs=hubs) as port, NetworkClient(port) as client:
+                client.joined("lobby")
+                before = len(backup.connections)
+                client.command("hub")
+                client.until("message", reason)
+                client.probe("lobby")
+                assert client.transitions == 0 and len(backup.connections) == before
+        print("PASS: ordered /hub and /lobby, direct targets and terminal preflight refusal")
         with network(binary, targets, hubs=("offline", "backup", "lobby"),
                      access="backup={allow={}}") as port:
             with NetworkClient(port) as client:
@@ -526,7 +571,7 @@ def check(binary):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/rift")
+    parser.add_argument("--binary", type=Path, default=ROOT / "rift")
     args = parser.parse_args()
     if not __debug__:
         parser.error("assertions must be enabled")

@@ -1,0 +1,118 @@
+use translate
+use wire
+use str
+
+fn legacy_multi(t: &mut translate.State, rows: &[[i32; 4]]) -> bool {
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    before.extend(&[16, 0, 0, 0, 0, 0, 0, 0, 0])
+    after.extend(&[15, 0, 0, 0, 0, 0, 0, 0, 0])
+    wire.put_varint(&mut before, rows.len() as i32)
+    wire.put_varint(&mut after, rows.len() as i32)
+    for i in 0..rows.len() {
+        let coords: [u8; 2] = [rows[i][0] as u8, rows[i][1] as u8]
+        before.extend(&coords)
+        after.extend(&coords)
+        wire.put_varint(&mut before, rows[i][2])
+        wire.put_varint(&mut after, rows[i][3])
+    }
+    bridge(t, true, &before, &after)
+}
+
+fn legacy_unload(t: &mut translate.State, x: u8) {
+    converted(t, true, &[29, 0, 0, 0, x, 0, 0, 0, 0], &[31, 0, 0, 0, x, 0, 0, 0, 0])
+}
+
+#[test]
+fn legacy_connected_shapes() {
+    let baseline = translate.retained_bytes()
+    var t = translate.new(393, 340)
+    // Rows specify packed X/Z, Y, 1.12 id/data, and expected 1.13 state.
+    // Fences join stone and other wooden fences. Glass panes join bars
+    // but do not attach to full glass. The straight wall loses its post.
+    assert(legacy_multi(&mut t, &[
+        [17, 1, 1360, 3474], [33, 1, 1360, 3486], [34, 1, 1360, 3483], [1, 1, 16, 1],
+        [49, 1, 1808, 4527], [85, 1, 1632, 4226], [101, 1, 1616, 4209], [84, 1, 320, 230],
+        [136, 1, 2224, 5156], [137, 1, 2224, 5176], [138, 1, 2224, 5180], [152, 1, 1714, 4303],
+    ]))
+    // Removing the stone changes the neighbouring fence.
+    pair(&mut t, true, b"\x0b\0\0\0\0\x04\0\0\x01\0", b"\x0b\0\0\0\0\x04\0\0\x01\0",
+        b"\x0b\0\0\0\x40\x04\0\0\x01\x93\x1b")
+    legacy_unload(&mut t, 0)
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_stairs_doors_and_chests() {
+    var t = translate.new(393, 340)
+    // Outer-left stair, joined door halves, lilac top, double chest.
+    assert(legacy_multi(&mut t, &[[17, 1, 848, 1725], [33, 1, 851, 1659]]))
+    assert(legacy_multi(&mut t, &[[119, 1, 1028, 3168], [119, 2, 1033, 3160]]))
+    assert(legacy_multi(&mut t, &[[153, 1, 2801, 6845], [153, 2, 2808, 6844]]))
+    assert(legacy_multi(&mut t, &[[187, 1, 867, 1739], [203, 1, 867, 1737]]))
+    legacy_unload(&mut t, 0)
+}
+
+#[test]
+fn legacy_plants_fire_and_power() {
+    var t = translate.new(393, 340)
+    // A mature stem bends towards its melon. A chorus plant joins its
+    // flower above and end stone below. Snow and vines look upwards.
+    assert(legacy_multi(&mut t, &[[28, 1, 1687, 4249], [29, 1, 1648, 4243]]))
+    assert(legacy_multi(&mut t, &[[60, 1, 1936, 4634], [60, 2, 3184, 8032], [60, 3, 3200, 8067]]))
+    assert(legacy_multi(&mut t, &[[92, 1, 32, 8], [92, 2, 1248, 3415]]))
+    assert(legacy_multi(&mut t, &[[124, 4, 816, 1150], [140, 4, 80, 15]]))
+    assert(legacy_multi(&mut t, &[[172, 4, 1700, 4289], [172, 5, 16, 1]]))
+    assert(legacy_multi(&mut t, &[[193, 1, 2112, 4866], [209, 1, 2097, 4752]]))
+    assert(legacy_multi(&mut t, &[[68, 1, 880, 2474], [84, 1, 1489, 3524], [69, 1, 16, 1], [69, 2, 880, 2768]]))
+    legacy_unload(&mut t, 0)
+}
+
+#[test]
+fn legacy_column_edges_and_respawn_cleanup() {
+    let baseline = translate.retained_bytes()
+    var t = translate.new(393, 340)
+    // Two fences on opposite sides of the x=16 column boundary.
+    assert(bridge(&mut t, true, b"\x0b\0\0\x03\xc0\x04\0\0\x01\xd0\x0a", b"\x0b\0\0\x03\xc0\x04\0\0\x01\xa3\x1b"))
+    pair(&mut t, true, b"\x0b\0\0\x04\0\x04\0\0\x01\xd0\x0a",
+        b"\x0b\0\0\x04\0\x04\0\0\x01\xa2\x1b", b"\x0b\0\0\x03\xc0\x04\0\0\x01\x93\x1b")
+    assert(translate.retained_bytes() > baseline)
+    legacy_unload(&mut t, 0)
+    assert(translate.retained_bytes() > baseline)
+    assert(bridge(&mut t, true, b"\x35\xff\xff\xff\xff\x01\0\x04flat", b"\x38\xff\xff\xff\xff\x01\0\x04flat"))
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_sparse_column_changes() {
+    let baseline = translate.retained_bytes()
+    var t = translate.new(393, 340)
+    // Keep distinct shapes at the two height limits. Changing one side
+    // of the column must preserve cached state far outside the update.
+    let lower = b"\x0b\0\0\0\0\0\0\0\0\xd0\x0a"
+    let upper = b"\x0b\0\0\0\x03\xfc\0\0\0\xd0\x0a"
+    converted(&mut t, true, lower, b"\x0b\0\0\0\0\0\0\0\0\xa3\x1b")
+    converted(&mut t, true, upper, b"\x0b\0\0\0\x03\xfc\0\0\0\xa3\x1b")
+    let place = b"\x0b\0\0\0\x40\0\0\0\0\x10"
+    let remove = b"\x0b\0\0\0\x40\0\0\0\0\0"
+    for _i in 0..1024 {
+        pair(&mut t, true, place, b"\x0b\0\0\0\x40\0\0\0\0\x01", b"\x0b\0\0\0\0\0\0\0\0\x93\x1b")
+        pair(&mut t, true, remove, remove, b"\x0b\0\0\0\0\0\0\0\0\xa3\x1b")
+    }
+    pair(&mut t, true, b"\x0b\0\0\0\x43\xfc\0\0\0\x10", b"\x0b\0\0\0\x43\xfc\0\0\0\x01", b"\x0b\0\0\0\x03\xfc\0\0\0\x93\x1b")
+    assert(translate.retained_bytes() == baseline + 4096)
+    legacy_unload(&mut t, 0)
+    assert(translate.retained_bytes() == baseline)
+}
+
+#[test]
+fn legacy_column_limit_and_eviction() {
+    let baseline = translate.retained_bytes()
+    var t = translate.new(393, 340)
+    for x in 0..42 {
+        assert(bridge(&mut t, true, &[11, 0, 0, (x * 4) as u8, 0, 0, 0, 0, 0, 16], &[11, 0, 0, (x * 4) as u8, 0, 0, 0, 0, 0, 1]))
+    }
+    assert(translate.retained_bytes() == baseline + 32 * 4096)
+    for x in 10..42 { legacy_unload(&mut t, x as u8) }
+    assert(translate.retained_bytes() == baseline)
+}

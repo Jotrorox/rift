@@ -1,0 +1,200 @@
+use str
+use translate
+use wire
+
+fn armored_named(out: &mut [u8; >..], tag: u8, name: &[u8]) {
+    out.push(tag)
+    assert(wire.mutf(out, name))
+}
+
+fn armored_codec() -> [u8; >..] {
+    var old: [u8; >..] = [5, 10]
+    armored_named(&mut old, 10, "minecraft:dimension_type")
+    armored_named(&mut old, 8, "type")
+    assert(wire.mutf(&mut old, "minecraft:dimension_type"))
+    armored_named(&mut old, 9, "value")
+    old.extend(&[10, 0, 0, 0, 2])
+    for i in 0..2 {
+        armored_named(&mut old, 8, "name")
+        assert(wire.mutf(&mut old, if i == 0 { "rift:void" } else { "minecraft:overworld" }))
+        armored_named(&mut old, 3, "id")
+        old.extend(&[0, 0, 0, (1 - i) as u8])
+        armored_named(&mut old, 10, "element")
+        if i == 0 {
+            armored_named(&mut old, 10, "monster_spawn_light_level")
+            armored_named(&mut old, 8, "type")
+            assert(wire.mutf(&mut old, "minecraft:uniform"))
+            armored_named(&mut old, 10, "value")
+            armored_named(&mut old, 3, "min_inclusive")
+            old.extend(&[0, 0, 0, 2])
+            armored_named(&mut old, 3, "max_inclusive")
+            old.extend(&[0, 0, 0, 6, 0, 0])
+        }
+        old.extend(&[0, 0])
+    }
+    old.extend(&[0, 0])
+    old
+}
+
+#[test]
+fn translation_armored_registry_split_and_collect() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    let before = translate.retained_bytes()
+    var old = armored_codec()
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 7 && output[0] == 7)
+    assert(str.contains(&output, "minecraft:wolf_variant"))
+    assert(str.contains(&output, "minecraft:banner_pattern"))
+    var dim = wire.reader()
+    dim.at = cuts[4]
+    assert(wire.varint(&output, &mut dim) == 7)
+    let (a, b) = wire.string(&output, &mut dim, 100)
+    assert(wire.equal(&output[a..b], "minecraft:dimension_type"))
+    assert(wire.varint(&output, &mut dim) == 5)
+    let (c, d) = wire.string(&output, &mut dim, 100)
+    assert(wire.equal(&output[c..d], "minecraft:overworld"))
+    assert(wire.equal(&output[dim.at..dim.at + 3], &[1, 10, 0]))
+    dim.at += 3
+    let (e, f) = wire.string(&output, &mut dim, 100)
+    assert(wire.equal(&output[e..f], "rift:void"))
+    assert(str.contains(&output[f..cuts[5]], "min_inclusive"))
+    assert(!str.contains(&output[f..cuts[5]], "value"))
+    var collected: [u8; >..] = []
+    for i in 0..8 {
+        let start = if i == 0 { 0 } else { cuts[i - 1] }
+        let end = if i == 7 { output.len() } else { cuts[i] }
+        translate.rewrite(&mut down, &output[start..end], true, translate.CONFIG, &mut collected).unwrap()
+    }
+    assert(collected[0] == 5 && collected[1] == 10 && collected[collected.len() - 1] == 0)
+    assert(str.contains(&collected, "rift:void"))
+    assert(str.contains(&collected, "value"))
+    assert(!str.contains(&collected, "minecraft:banner_pattern"))
+    assert(translate.retained_bytes() == before)
+    var respawn: [u8; >..] = [69]
+    wire.put_string(&mut respawn, "rift:void")
+    var current: [u8; >..] = [71, 1]
+    let tail: [u8; 17] = [1, 97, 0, 0, 0, 0, 0, 0, 0, 1, 1, 255, 0, 1, 0, 0, 3]
+    respawn.extend(&tail)
+    current.extend(&tail)
+    armored_expect(&mut up, true, &respawn, &current)
+    armored_expect(&mut down, true, &current, &respawn)
+    var again: [u8; >..] = []
+    var more: [usize; >..] = []
+    translate.batch(&mut up, &collected, true, translate.CONFIG, &mut again, &mut more).unwrap()
+    assert(more.len() == 7 && wire.equal(&again, &output))
+    old[old.len() - 1] = 9
+    armored_reject(&mut up, true, &old, translate.CONFIG)
+}
+
+#[test]
+fn translation_armored_registry_partial_and_known_pack_fallback() {
+    var down = translate.new(765, 766)
+    let before = translate.retained_bytes()
+    var registry: [u8; >..] = [7]
+    wire.put_string(&mut registry, "minecraft:dimension_type")
+    registry.push(1)
+    wire.put_string(&mut registry, "minecraft:the_nether")
+    registry.push(0)
+    armored_expect(&mut down, true, &registry, &[], translate.CONFIG)
+    assert(translate.retained_bytes() > before)
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &[3], true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == output.len() - 1 && output[cuts[0]] == 2)
+    assert(str.contains(&output, "minecraft:the_nether"))
+    assert(str.contains(&output, "minecraft:worldgen/biome"))
+    assert(str.contains(&output, "minecraft:badlands"))
+    assert(translate.retained_bytes() == before)
+    var invalid: [u8; >..] = [7]
+    wire.put_string(&mut invalid, "minecraft:dimension_type")
+    invalid.push(1)
+    wire.put_string(&mut invalid, "rift:no_data")
+    invalid.push(0)
+    armored_reject(&mut down, true, &invalid, translate.CONFIG)
+}
+
+#[test]
+fn translation_armored_sparse_biomes_keep_chunk_ids() {
+    var up = translate.new(766, 765)
+    var down = translate.new(765, 766)
+    var old: [u8; >..] = [5, 10]
+    armored_named(&mut old, 10, "minecraft:worldgen/biome")
+    armored_named(&mut old, 8, "type")
+    assert(wire.mutf(&mut old, "minecraft:worldgen/biome"))
+    armored_named(&mut old, 9, "value")
+    old.extend(&[10, 0, 0, 0, 2])
+    var highest: usize = 0
+    for i in 0..2 {
+        armored_named(&mut old, 8, "name")
+        assert(wire.mutf(&mut old, if i == 0 { "rift:reserved/biome/00000" } else { "rift:high" }))
+        armored_named(&mut old, 3, "id")
+        old.extend(&[0, 0, 0, if i == 0 { 0 } else { 175 }])
+        highest = old.len() - 1
+        armored_named(&mut old, 10, "element")
+        old.extend(&[0, 0])
+    }
+    old.extend(&[0, 0])
+    var output: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut up, &old, true, translate.CONFIG, &mut output, &mut cuts).unwrap()
+    assert(cuts.len() == 7)
+    var combined: [u8; >..] = []
+    for i in 0..8 {
+        let a = if i == 0 { 0 } else { cuts[i - 1] }
+        let b = if i == 7 { output.len() } else { cuts[i] }
+        translate.rewrite(&mut down, &output[a..b], true, translate.CONFIG, &mut combined).unwrap()
+    }
+    var probe: [u8; >..] = []
+    probe.extend("rift:high")
+    armored_named(&mut probe, 3, "id")
+    probe.extend(&[0, 0, 0, 175])
+    assert(str.contains(&combined, &probe))
+    assert(str.contains(&combined, "rift:reserved/biome/00174"))
+    var chunk: [u8; ..32] = [37, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 9, 0, 1, 0, 1, 0, 0, 175, 1, 0, 0]
+    var modern = chunk
+    modern[0] = 39
+    armored_expect(&mut up, true, &chunk, &modern)
+    armored_expect(&mut down, true, &modern, &chunk)
+    old[highest] = 0
+    armored_reject(&mut up, true, &old, translate.CONFIG)
+    old[highest - 1] = 64
+    armored_reject(&mut up, true, &old, translate.CONFIG)
+}
+
+#[test]
+fn translation_armored_custom_dimension_pages_released() {
+    let before = translate.retained_bytes()
+    var t = translate.route(765)
+    assert(translate.target(&mut t, 766))
+    var registry: [u8; >..] = [7]
+    wire.put_string(&mut registry, "minecraft:dimension_type")
+    registry.push(26)
+    var name: [u8; ..64] = []
+    for i in 0..26 {
+        name.clear()
+        name.extend("rift:custom_dimension_")
+        name.push((97 + i) as u8)
+        wire.put_string(&mut registry, &name)
+        registry.extend(&[1, 10, 0])
+    }
+    var out: [u8; >..<] = []
+    var cuts: [usize; >..<] = []
+    translate.convert(&mut t, &registry, true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(out.len() == 0)
+    translate.convert(&mut t, &[3], true, translate.CONFIG, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && translate.retained_bytes() > before)
+    out.clear()
+    var old: [u8; >..] = [69]
+    wire.put_string(&mut old, &name)
+    var respawn: [u8; >..] = [71, 25]
+    let tail: [u8; 17] = [1, 97, 0, 0, 0, 0, 0, 0, 0, 1, 1, 255, 0, 1, 0, 0, 3]
+    respawn.extend(&tail)
+    old.extend(&tail)
+    translate.single(&mut t, &respawn, true, translate.PLAY, &mut out).unwrap()
+    assert(wire.equal(&out, &old))
+    translate.close(t)
+    assert(translate.retained_bytes() == before)
+}

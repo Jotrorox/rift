@@ -1,1 +1,8 @@
-{"kind": "wire", "name": "command-console", "type": "command_request", "json": {"args": ["sync"]}}
+{
+  "kind": "wire",
+  "name": "command-console",
+  "type": "command_request",
+  "json": {
+    "line": "sync"
+  }
+}

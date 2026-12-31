@@ -1,0 +1,149 @@
+use str.utf8
+use wire
+
+struct WildChatType {
+    show: bool,
+    overlay: bool,
+    fallback: bool,
+    key: &[u8],
+    parameters: Field,
+    style: Field,
+}
+
+fn wild_chat_type() -> WildChatType {
+    let absent = Field { kind: 0, start: 0, value: 0, stop: 0 }
+    WildChatType { show: true, overlay: false, fallback: true, key: "chat.type.text", parameters: absent, style: absent }
+}
+
+// Keep the source registry when a chat type must be rendered on behalf
+// of an older recipient. Vanilla data lives in the static defaults.
+// On 1.18.2 the cached dimensions follow this prefix in the same store.
+fn wild_cache_chat(t: &mut State, r: &mut Reader, top: &[Field], base: usize) {
+    if r.source.min(r.target) > 760 { return }
+    discard(t)
+    t.selected = 0
+    t.serial = 0
+    t.debug_ticks = 0
+    t.sneaking = false
+    t.slots[2] = 1
+    t.slots[3] = 2
+    if r.source == 758 || r.target == 761 { return }
+    let sent = field(r, top, "minecraft:chat_type")
+    if sent.kind == 0 { return }
+    let defaults = wild_default(r.source, WILD_CHAT, base)
+    let bytes = &r.bytes[sent.value..sent.stop]
+    if wild_equal(bytes, &r.bytes[defaults.value..defaults.stop]) { return }
+    if sent.kind != 10 { r.bad = true; return }
+    if r.target == 758 && !wild_private(t) { r.bad = true; return }
+    let saved = if r.target == 758 { extend_store(t, bytes) } else { store_registry(t, bytes) }
+    if saved.is_err() { r.bad = true; return }
+    t.selected = bytes.len() as i32
+}
+
+fn wild_lookup_chat(t: &State, r: &mut Reader, id: i32) -> WildChatType {
+    var result = wild_chat_type()
+    let body = r.end
+    let pos = r.at
+    r.end = r.bytes.len()
+    var entries: Fields = []
+    let start = body + (if r.target == 758 && t.selected > 0 { WILD_QUEUE_BYTES } else { 0 })
+    let stop = if t.selected > 0 { start + t.selected as usize } else { r.end }
+    if stop > r.end { r.bad = true; return result }
+    let root = Field { kind: 10, start: 0, value: start, stop: stop }
+    children(r, root, &mut entries)
+    let list = field(r, &entries, "value")
+    for _i in 0..list_length(r, list) {
+        entries.clear()
+        fields(r, &mut entries)
+        if r.bad { break }
+        let number = field(r, &entries, "id")
+        if number.kind != 3 || field_bits(r, number) as i32 != id { continue }
+        let element = field(r, &entries, "element")
+        entries.clear()
+        children(r, element, &mut entries)
+        var display = field(r, &entries, "chat")
+        if display.kind == 0 {
+            display = field(r, &entries, "overlay")
+            result.overlay = display.kind == 10
+        }
+        result.show = display.kind == 10
+        entries.clear()
+        children(r, display, &mut entries)
+        let nested = field(r, &entries, "decoration")
+        if nested.kind == 10 {
+            entries.clear()
+            children(r, nested, &mut entries)
+        }
+        result.fallback = false
+        result.key = field_text(r, field(r, &entries, "translation_key"))
+        result.parameters = field(r, &entries, "parameters")
+        result.style = field(r, &entries, "style")
+        break
+    }
+    r.end = body
+    r.at = pos
+    result
+}
+
+fn wild_style(r: &mut Reader, style: Field) {
+    if style.kind != 10 { return }
+    var attrs: Fields = []
+    children(r, style, &mut attrs)
+    for i in 0..attrs.len() {
+        let f = attrs[i]
+        let key = field_key(r, f)
+        let text = wild_equal(key, "color") || wild_equal(key, "font") || wild_equal(key, "insertion")
+        let toggle = wild_equal(key, "bold") || wild_equal(key, "italic") || wild_equal(key, "underlined") ||
+            wild_equal(key, "strikethrough") || wild_equal(key, "obfuscated")
+        if text && f.kind == 8 && utf8.valid(field_text(r, f)) {
+            r.out.extend(",\"")
+            r.out.extend(key)
+            r.out.extend("\":\"")
+            wire.put_escaped(r.out, field_text(r, f))
+            r.out.push(b'"')
+        } else if toggle && f.kind >= 1 && f.kind <= 4 {
+            var value = false
+            for j in f.value..f.stop { if r.bytes[j] != 0 { value = true } }
+            r.out.extend(",\"")
+            r.out.extend(key)
+            if value { r.out.extend("\":true") } else { r.out.extend("\":false") }
+        }
+    }
+}
+
+fn wild_decorate(r: &mut Reader, display: &WildChatType, chat: &WildMessage) {
+    if display.key.len() == 0 || !utf8.valid(display.key) {
+        wild_content(r, chat)
+        return
+    }
+    r.out.extend("{\"translate\":\"")
+    wire.put_escaped(r.out, display.key)
+    r.out.extend("\",\"with\":[")
+    let params = display.parameters
+    if display.fallback {
+        wild_component(r.out, chat.sender)
+        r.out.push(b',')
+        wild_content(r, chat)
+    } else if params.kind == 9 {
+        let pos = r.at
+        let end = r.end
+        r.at = params.value
+        r.end = params.stop
+        let kind = byte(r)
+        let size = int32(r)
+        if size < 0 || size > 256 || size != 0 && kind != 8 { r.bad = true }
+        if !r.bad {
+            for i in 0..size as usize {
+                let key = nbt_string(r)
+                if i > 0 { r.out.push(b',') }
+                if wild_equal(key, "sender") { wild_component(r.out, chat.sender) } else if wild_equal(key, "content") { wild_content(r, chat) } else { wild_component(r.out, chat.target) }
+                if r.out.len() > 786432 || r.bad { r.bad = true; break }
+            }
+        }
+        r.at = pos
+        r.end = end
+    }
+    r.out.push(b']')
+    wild_style(r, display.style)
+    r.out.push(b'}')
+}

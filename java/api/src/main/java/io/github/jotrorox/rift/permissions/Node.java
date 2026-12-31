@@ -324,13 +324,13 @@ public record Node(Payload payload, ContextSet contexts, OptionalLong expiresAt,
     /**
      * Arbitrary key/value metadata.
      *
-     * @param key 1 to 64 bytes of {@code [a-z0-9_.:-]}
+     * @param key 1 to 256 bytes without ASCII spaces or control characters
      * @param value at most 1024 bytes without control characters
      */
     public record Meta(String key, String value) implements Payload {
         public Meta {
             Names.text("meta value", value, Names.MAX_META_VALUE);
-            key = Names.key("meta key", key);
+            key = Names.metaKey(key);
         }
 
         @Override

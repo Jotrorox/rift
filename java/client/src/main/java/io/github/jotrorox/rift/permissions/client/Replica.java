@@ -143,11 +143,12 @@ public final class Replica {
             }
             boolean gap = event.revision() != revision + 1;
             revision = event.revision();
-            if (gap) {
+            if (gap || event.subjectsTruncated()) {
                 return new UpdateOutcome.Gap(uuids());
             }
             List<UUID> refetch = new ArrayList<>();
-            for (UUID uuid : event.changed()) {
+            // Group edits can affect a default-group user with no explicit store row.
+            for (UUID uuid : event.groups().isEmpty() ? event.changed() : uuids()) {
                 Slot slot = subjects.get(uuid);
                 if (slot != null && slot.subject().revision() < event.revision()) {
                     refetch.add(uuid);

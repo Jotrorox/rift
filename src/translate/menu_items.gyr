@@ -1,0 +1,27 @@
+// Display-only items have no inventory record to restore, but their IDs
+// must follow the same successive registry changes as a translated stack.
+// Stop at the first pre-flattening version, whose wire ID includes damage.
+use presentation.catalog
+
+pub fn menu_item(protocol: i32, newest: i32) -> Option<(i32, i32)> {
+    if protocol < 335 || protocol > 779 { return None }
+    var id = newest
+    var source: i32 = 778
+    var scratch: [u8; 1] = [0]
+    var out: [u8; >..] = []
+    let steps = itinerary(source, protocol)
+    for target in &steps {
+        if target == 340 {
+            let (base, data) = flatten_data(id)
+            if base <= 0 { return None }
+            return Some((base, data))
+        }
+        if let Some(native) = catalog.remap_item(source, target, id) { id = native } else {
+            let r = reader(&mut scratch, source, target, &mut out)
+            id = inventory_item_id(&r, id)
+        }
+        if id <= 0 || catalog.item_name(target, id).is_none() { return None }
+        source = target
+    }
+    if source == protocol { Some((id, 0)) } else { None }
+}

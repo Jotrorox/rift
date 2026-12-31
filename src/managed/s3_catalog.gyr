@@ -1,0 +1,116 @@
+// The bucket is authoritative in S3-only mode. Keep only verified metadata
+// in memory, including snapshots whose game no longer has a process slot.
+use config
+use hal.host.Errno
+use mem
+use os.file
+use s3
+use str
+
+struct RemoteSnapshot { game: [u8; ..32], snapshot: Snapshot, bytes: u64 }
+const REMOTE_LIMIT: usize = 8192
+static var PRIMARY: [RemoteSnapshot; ..REMOTE_LIMIT] = []
+static var READING: [Snapshot; ..KEEP_MAX] = []
+static var DISCOVERING: bool = false
+
+fn cached_primary(i: usize) {
+    CATALOG[i].clear()
+    REMOTE_CATALOG[i].objects.clear()
+    for entry in PRIMARY {
+        if !str.eq(&entry.game, backup_name(i)) { continue }
+        CATALOG[i].push(entry.snapshot)
+        REMOTE_CATALOG[i].objects.push(s3.Object { id: entry.snapshot.id, bytes: entry.bytes })
+    }
+    REFRESHED[i] = CATALOG[i].len() != 0
+}
+
+async fn primary_summary(i: usize, entry: s3.Object) -> Result<Snapshot, Errno> {
+    let _ = repository(i, true)?
+    var path: [u8; ..1024] = []
+    var stream = make_archive(i, &mut path)?
+    let loaded = await download_archive(i, entry.id, &mut stream)
+    let result = if loaded.is_ok() && file.size(&stream).unwrap_or(0) == entry.bytes {
+        metadata(backup_name(i), entry.id, &stream)
+    } else { Err(DAMAGED) }
+    let _ = file.close(stream)
+    file.remove(&path)?
+    result
+}
+
+// Replace a game's cache on one executor turn. Failed refreshes keep the
+// last good catalog visible with refreshed=false.
+async fn cache_primary(i: usize) -> Result<(), Errno> {
+    READING.clear()
+    let objects = &REMOTE_CATALOG[i].objects
+    for j in 0..objects.len().min(BACKUP.keep) {
+        let entry = objects[j]
+        let summary = (await primary_summary(i, entry))?
+        READING.push(summary)
+    }
+    let game = backup_name(i)
+    var old: usize = 0
+    for entry in PRIMARY { if str.eq(&entry.game, game) { old += 1 } }
+    if PRIMARY.len() - old + READING.len() > REMOTE_LIMIT { return Err(TOO_LARGE) }
+    var next: usize = 0
+    for j in 0..PRIMARY.len() {
+        if str.eq(&PRIMARY[j].game, game) { continue }
+        if next != j { PRIMARY[next] = PRIMARY[j] }
+        next += 1
+    }
+    while PRIMARY.len() > next { let _ = PRIMARY.pop() }
+    CATALOG[i].clear()
+    for j, snapshot in READING {
+        var entry = RemoteSnapshot { game: [], snapshot: snapshot, bytes: objects[j].bytes }
+        entry.game.extend(game)
+        PRIMARY.push(entry)
+        CATALOG[i].push(snapshot)
+    }
+    Ok(())
+}
+
+async fn discover_primary(rows: &mut mem.Buffer<s3.Manifest>) -> Result<(), Errno> {
+    if let Err(e) = await s3.manifests(&S3, rows) { return Err(cloud_error(MAX, "S3 repository listing failed", e)) }
+    // A successful complete listing also establishes which slots are empty.
+    for i in 0..config.NBACKENDS { REFRESHED[i] = true }
+    var previous: [u8; ..32] = []
+    for j in 0..mem.len(rows) {
+        if CLOSING || HALT_BACKUPS { return Err(STOPPED) }
+        let entry = mem.values(rows)[j]
+        let game = match listed_game(&entry.folder[0..entry.len]) { Some(v) => v, None => continue }
+        if str.eq(game, &previous) { continue }
+        previous.clear()
+        previous.extend(game)
+        var i = resolve_instance(game).unwrap_or(MAX)
+        if i >= config.NBACKENDS || !str.eq(game, backup_name(i)) ||
+            !owns(i) && !distributed(i) && !delegated(i) { i = MAX }
+        OWNER = i
+        if i == MAX { ORPHAN_NAME = previous; BACKUP_ERRORS[i] = []; CATALOG[i].clear() }
+        if (await refresh_cloud(i, 0)).is_err() {
+            if BACKUP_ERRORS[i].len() == 0 { backup_error(i, "cannot verify S3 catalog") }
+            continue
+        }
+        if i < MAX && CATALOG[i].len() > 0 { DUE[i] = CATALOG[i][0].id + BACKUP.interval as u64 }
+    }
+    Ok(())
+}
+
+// Do not block game startup on object storage. The normal worker holds
+// the repository reservation until staging recovery and discovery finish.
+async fn open_primary() {
+    DISCOVERING = true
+    JOB = Job.Refresh
+    OWNER = MAX
+    var rows = mem.empty<s3.Manifest>()
+    var result = await clear_spool()
+    if result.is_ok() { result = await discover_primary(&mut rows) }
+    let _ = mem.release(rows)
+    if result.is_err() && !CLOSING {
+        for i in 0..config.NBACKENDS {
+            if owns(i) || delegated(i) { backup_error(i, "cannot reopen S3 catalog or staging directory, retry with backup NAME refresh") }
+        }
+    }
+    ORPHAN_NAME.clear()
+    OWNER = config.NONE
+    JOB = Job.Idle
+    DISCOVERING = false
+}

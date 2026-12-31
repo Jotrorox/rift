@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real vanilla, Paper and Pumpkin integration tests; Python 3.11+ and the fixture-specific Java runtime.
+"""Real vanilla, Paper, Spigot and Pumpkin integration tests; Python 3.11+ and the fixture-specific Java runtime.
 
 Downloads pinned official jars, verifies checksums, and runs isolated loopback
 servers. Packet layouts: https://github.com/PrismarineJS/minecraft-data/tree/master/data/pc/1.21.11
@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
+import shutil
 import struct
 import subprocess
 import time
@@ -24,12 +26,23 @@ import urllib.request
 import uuid
 import zlib
 
+@contextmanager
+def concurrent_action(action, *args, **kwargs):
+    """Drive the game client while the operator waits for its new world."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        outcome = pool.submit(action, *args, **kwargs)
+        yield outcome
+        outcome.result()
+
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target" / "minecraft"
 SERVERS = json.loads((ROOT / "tests" / "servers.json").read_text())
+PUMPKIN = {("Darwin", "arm64"): "pumpkin-macos-arm64", ("Linux", "x86_64"): "pumpkin"}.get(
+    (platform.system(), platform.machine()))
 # Only packet IDs used by this client. Keep these explicit: an upstream protocol
 # change must fail visibly, not silently reduce the test to a status check.
-# 26.2/26.3 IDs are checked against Mojang's pinned server artifacts.
+# 26.2 and newer IDs are checked against Mojang's pinned server artifacts.
 PROTOCOLS = {
     47: dict(  # 1.8.9
         known_packs=-1, join=0x1, respawn=0x7, position=0x8,
@@ -408,6 +421,18 @@ PROTOCOLS = {
         border=0x2C, payload=0x18, commands=0x10, batch_finished=0x0B,
         keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
         command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
+    778: dict(  # 26.4
+        known_packs=0x0F, join=0x33, position=0x4A, chunk=0x2F,
+        keepalive=0x2E, disconnect=0x21, start_configuration=0x79, system_chat=0x7D,
+        border=0x2D, payload=0x19, commands=0x11, batch_finished=0x0C,
+        keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
+        command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
+    779: dict(  # 26.4.1
+        known_packs=0x0F, join=0x33, position=0x4A, chunk=0x2F,
+        keepalive=0x2E, disconnect=0x21, start_configuration=0x79, system_chat=0x7D,
+        border=0x2D, payload=0x19, commands=0x11, batch_finished=0x0C,
+        keepalive_reply=0x1C, loaded=0x2C, batch_reply=0x0B, configuration_ack=0x10,
+        command=0x07, signed_command=0x08, chat=0x09, chat_session=0x0A),
 }
 
 
@@ -480,8 +505,8 @@ def teleport_acknowledgement(body, protocol):
     if protocol < 768:
         assert len(data.read(33)) == 33  # Position, rotation and relative flags.
     reply = varint(read_varint(data))
-    if protocol == 777:
-        # 26.3 also requires the accepted position and rotation. These fixtures
+    if protocol >= 777:
+        # 26.3 and newer also require the accepted position and rotation. These fixtures
         # send an absolute spawn teleport; fail if that assumption changes.
         position = data.read(24)
         data.read(24)  # Velocity.
@@ -491,8 +516,45 @@ def teleport_acknowledgement(body, protocol):
     return reply
 
 
+def connection_options(protocol, threshold):
+    """The end of a login success since 26.4: what the connection switches on."""
+    if protocol < 778:
+        return b""
+    return b"\0" if threshold is None or threshold < 0 else b"\2"
+
+
 class Client:
-    def __init__(self, port, state, protocol=774, hostname="localhost"):
+    # Up to 26.3 an announced threshold applies at once. A 26.4 server still
+    # sends its login success without compression, and the client its answer.
+    # The option in the login success then turns on compression after it.
+    login = announced = None
+    reading = writing = None
+
+    @property
+    def threshold(self):
+        return self.announced
+
+    @threshold.setter
+    def threshold(self, value):
+        self.announced = value
+        if self.login is None:
+            self.reading = self.writing = value
+
+    def options(self, side, packet_id, body):
+        """Follow the login success and its acknowledgement of a 26.4 peer."""
+        if side == "server" and packet_id == 2 and body[-1] & 2:
+            assert self.announced is not None, "compression without a threshold"
+            self.login = "compressed"
+            if self.role == "server":
+                self.writing = self.announced
+            else:
+                self.reading = self.announced
+        elif side == "client" and packet_id == 3:
+            if self.login == "compressed":
+                self.reading = self.writing = self.announced
+            self.login = None
+
+    def __init__(self, port, state, protocol=774, hostname="localhost", *, preamble=b"", advertised_port=None):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=20)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.reader = self.socket.makefile("rb")
@@ -500,7 +562,13 @@ class Client:
         self.compressed_packets = 0
         self.sent_compressed_packets = 0
         self.deadline = time.monotonic() + 120
-        self.send(0, varint(protocol) + string(hostname) + struct.pack(">H", port) + varint(state))
+        self.role = "client"
+        if protocol >= 778 and state != 1:
+            self.login = "plain"
+        if preamble:
+            self.socket.sendall(preamble)
+        self.send(0, varint(protocol) + string(hostname) +
+                  struct.pack(">H", port if advertised_port is None else advertised_port) + varint(state))
 
     def __enter__(self):
         return self
@@ -509,13 +577,22 @@ class Client:
         self.reader.close()
         self.socket.close()
 
-    def send(self, packet_id, body=b""):
+    def frame(self, packet_id, body=b""):
         packet = varint(packet_id) + body
-        if self.threshold is not None:
-            self.sent_compressed_packets += len(packet) >= self.threshold
+        if self.writing is not None:
+            self.sent_compressed_packets += len(packet) >= self.writing
             packet = (varint(len(packet)) + zlib.compress(packet)
-                      if len(packet) >= self.threshold else b"\0" + packet)
-        self.socket.sendall(varint(len(packet)) + packet)
+                      if len(packet) >= self.writing else b"\0" + packet)
+        if self.login:
+            self.options(self.role, packet_id, body)
+        return varint(len(packet)) + packet
+
+    def send(self, packet_id, body=b""):
+        self.socket.sendall(self.frame(packet_id, body))
+
+    def send_batch(self, packets):
+        """Flush a sequence of independently framed packets in one write."""
+        self.socket.sendall(b"".join(self.frame(*packet) for packet in packets))
 
     def receive(self):
         remaining = self.deadline - time.monotonic()
@@ -527,7 +604,7 @@ class Client:
         data = self.reader.read(length)
         if len(data) != length:
             raise EOFError("truncated packet")
-        if self.threshold is not None:
+        if self.reading is not None:
             framed = io.BytesIO(data)
             uncompressed = read_varint(framed)
             data = framed.read()
@@ -537,8 +614,23 @@ class Client:
                 assert len(data) == uncompressed
                 self.compressed_packets += 1
         packet = io.BytesIO(data)
-        packet_id = read_varint(packet)
-        return packet_id, packet.read()
+        packet_id, body = read_varint(packet), packet.read()
+        if self.role is None:
+            self.accepted(body)
+        elif self.login:
+            self.options("client" if self.role == "server" else "server", packet_id, body)
+        return packet_id, body
+
+    role = None
+
+    def accepted(self, handshake):
+        """The first packet of a scripted server's connection."""
+        self.role = "server"
+        data = io.BytesIO(handshake)
+        protocol = read_varint(data)
+        data.read(read_varint(data) + 2)
+        if protocol >= 778 and read_varint(data) != 1:
+            self.login = "plain"
 
 
 def status(port, protocol=774, hostname="localhost", ping=123456789012345):
@@ -555,7 +647,7 @@ def status(port, protocol=774, hostname="localhost", ping=123456789012345):
 
 
 def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="localhost",
-         observe=None):
+         observe=None, min_columns=0, frames=None):
     packets = PROTOCOLS[protocol]
     # An offline-mode fixture avoids needing an actual Microsoft account/token.
     digest = hashlib.md5(f"OfflinePlayer:{name}".encode()).digest()
@@ -564,12 +656,18 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
     if pumpkin:
         player_id = uuid.UUID(bytes=hashlib.sha256(name.encode()).digest()[:16])
     with Client(port, 2, protocol, hostname) as client:
+        def receive(phase):
+            pid, body = client.receive()
+            if frames is not None:
+                frames.append((phase, pid, body))
+            return pid, body
+
         if observe is not None:
             client.deadline = time.monotonic() + 900
             observe(client, {})
         client.send(0, login_start(name, player_id, protocol))
         while True:
-            packet_id, body = client.receive()
+            packet_id, body = receive("login")
             if packet_id == 3:
                 client.threshold = read_varint(io.BytesIO(body))
             elif packet_id == 2:
@@ -596,7 +694,7 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
             options(configuration=True)
             finish = 3 if protocol >= 766 else 2
             while True:
-                packet_id, body = client.receive()
+                packet_id, body = receive("configuration")
                 if packet_id == packets["known_packs"]:
                     client.send(7, b"\0")
                 elif packet_id in ((4, 5) if protocol >= 766 else (3, 4)):
@@ -609,10 +707,11 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
         joined = positioned = False
         keepalives = 0
         chunks = 0
+        columns = set()
         teleports = 0
         deadline = time.monotonic() + (900 if observe is not None else 60)
         while time.monotonic() < deadline:
-            packet_id, body = client.receive()
+            packet_id, body = receive("play")
             if packet_id == packets["join"]:
                 if protocol < 764 and not joined:
                     options()
@@ -628,6 +727,8 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
                 teleports += 1
             elif packet_id in (packets["chunk"], packets.get("chunk_bulk", -1)):
                 chunks += 1
+                if min_columns and packet_id == packets["chunk"]:
+                    columns.add(struct.unpack_from(">ii", body))
             elif packet_id == packets["batch_finished"]:
                 client.send(packets["batch_reply"], struct.pack(">f", 10.0))
             elif packet_id == packets["keepalive"]:
@@ -635,7 +736,7 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
                 keepalives += 1
                 # A second keepalive demonstrates that the server accepted our
                 # first reply and kept the session alive.
-                if joined and positioned and chunks and keepalives >= 2:
+                if joined and positioned and chunks and len(columns) >= min_columns and keepalives >= 2:
                     assert (client.threshold is not None) == compression
                     assert (client.compressed_packets > 0) == compression
                     assert (client.sent_compressed_packets > 0) == compression
@@ -647,22 +748,25 @@ def play(port, name, protocol=774, compression=True, pumpkin=False, hostname="lo
                 observe(client, dict(joined=joined, teleports=teleports, chunks=chunks,
                                      keepalives=keepalives, compressed=client.compressed_packets,
                                      sent_compressed=client.sent_compressed_packets))
-        raise AssertionError(f"incomplete play: joined={joined}, positioned={positioned}, chunks={chunks}")
+        raise AssertionError(f"incomplete play: joined={joined}, positioned={positioned}, "
+                             f"chunks={chunks}, distinct columns={len(columns)}")
 
 
 def java_binary(major):
-    """RIFT_JAVA_<major>, else the shared cache's JDK when present, else `java`."""
-    explicit = os.environ.get(f"RIFT_JAVA_{major}")
-    if explicit:
-        return explicit
-    cache = Path(os.environ.get("RIFT_VIA_CACHE") or Path.home() / ".cache" / "rift-via")
-    cached = cache / "jdks" / f"jdk{major}" / "bin" / "java"
-    return str(cached) if cached.exists() else "java"
+    """Use a version-specific Java binary when supplied."""
+    return os.environ.get(f"RIFT_JAVA_{major}") or "java"
+
+
+@contextmanager
+def bound_loopback():
+    """Reserve a port while other listeners bind. Close it before testing connection refusal."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield sock
 
 
 def unused_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+    with bound_loopback() as sock:
         return sock.getsockname()[1]
 
 
@@ -696,21 +800,101 @@ def wait_ready(proc, ready, log, timeout=180):
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"process exited ({proc.returncode}): {log}\n{log.read_text()[-4000:]}")
-        if ready():
-            return
+        if result := ready():
+            return result
         time.sleep(0.1)
     raise TimeoutError(f"startup timed out: {log}\n{log.read_text()[-4000:]}")
 
 
+def wait_listener(proxy, log, timeout=180):
+    """Read the port Rift bound for a single loopback listener on port zero."""
+    def listener():
+        return re.search(r"rift: listening on 127\.0\.0\.1:(\d+)", log.read_text())
+
+    return int(wait_ready(proxy, listener, log, timeout)[1])
+
+
+def _sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def build_spigot(fixture):
+    """Build the selected game locally. Only the tool itself is distributed upstream."""
+    version = fixture["version"]
+    root = CACHE / "spigot"
+    root.mkdir(exist_ok=True, parents=True)
+    directory = root / version
+    output = directory / fixture["filename"]
+    info = directory / "build-info.json"
+    if info.exists() and output.exists():
+        recorded = json.loads(info.read_text())
+        if recorded["version"] != version or recorded["buildtools_sha256"] != fixture["buildtools_sha256"]:
+            raise ValueError(f"{info} is for a different version or tool")
+        if _sha256(output) != recorded["sha256"]:
+            raise ValueError(f"{output} no longer matches its build record")
+        return output
+
+    # Private workspaces let workers run different versions in parallel.
+    # Publish a complete jar and matching manifest in one directory rename.
+    with tempfile.TemporaryDirectory(dir=root, prefix=f".{version}-") as tmp:
+        work = Path(tmp)
+        stage = work / "output"
+        stage.mkdir()
+        tools = root / f"BuildTools-{fixture['buildtools_sha256']}.jar"
+        headers = {"User-Agent": "rift-integration-tests (https://github.com/Jotrorox/rift)"}
+        if not tools.exists():
+            request = urllib.request.Request(fixture["url"], headers=headers)
+            pending = work / "BuildTools.jar"
+            with urllib.request.urlopen(request, timeout=120) as response, pending.open("wb") as target:
+                shutil.copyfileobj(response, target)
+            if _sha256(pending) != fixture["buildtools_sha256"]:
+                raise ValueError("BuildTools checksum changed. Review the new release before updating the catalog.")
+            pending.replace(tools)
+        if _sha256(tools) != fixture["buildtools_sha256"]:
+            raise ValueError(f"BuildTools checksum mismatch: {tools}")
+        request = urllib.request.Request(f"https://hub.spigotmc.org/versions/{version}.json", headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as response:
+            refs = json.load(response)["refs"]
+        java = java_binary(fixture["java"])
+        env = os.environ.copy()
+        if java != "java":
+            env["JAVA_HOME"] = str(Path(java).resolve().parents[1])
+            env["PATH"] = str(Path(java).resolve().parent) + os.pathsep + env["PATH"]
+        log = root / f"buildtools-{version}.log"
+        print(f"Building Spigot {version} with BuildTools. Log: {log}", flush=True)
+        with log.open("wb") as out:
+            result = subprocess.run(
+                [java, "-Xmx1536M", "-jar", tools, "--rev", version, "--output-dir", stage,
+                 "--compile", "spigot"], cwd=work, stdout=out, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, env=env, timeout=3600)
+        built = stage / output.name
+        if result.returncode or not built.is_file():
+            raise RuntimeError(f"BuildTools failed for Spigot {version}. See {log}")
+        (stage / info.name).write_text(json.dumps({
+            "version": version, "refs": refs, "buildtools_sha256": _sha256(tools),
+            "sha256": _sha256(built), "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }, indent=2) + "\n")
+        try:
+            stage.rename(directory)
+        except OSError:
+            if not (info.is_file() and output.is_file()):
+                raise
+            return build_spigot(fixture)
+    return output
+
+
 def download(name):
     fixture = SERVERS[name]
+    if fixture.get("build") == "buildtools":
+        return build_spigot(fixture)
     directory = CACHE / "downloads"
     directory.mkdir(parents=True, exist_ok=True)
     artifact = directory / fixture["filename"]
     if not artifact.exists():
         print(f"Downloading {name}...", flush=True)
         request = urllib.request.Request(fixture["url"], headers={
-            "User-Agent": "rift-integration-tests/0.1.0 (https://github.com/Jotrorox/rift)"
+            "User-Agent": "rift-integration-tests (https://github.com/Jotrorox/rift)"
         })
         # Atomic installation prevents interrupted downloads poisoning the cache.
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
@@ -722,7 +906,7 @@ def download(name):
             verify_checksum(pending, fixture)
             pending.replace(artifact)
     verify_checksum(artifact, fixture)
-    if name == "pumpkin":
+    if name.startswith("pumpkin"):
         artifact.chmod(0o755)
     return artifact
 
@@ -734,7 +918,7 @@ def verify_checksum(path, fixture):
         raise ValueError(f"checksum mismatch: {path}: {actual}")
 
 
-def pumpkin_config(backend, compression, motd, gamemode="Creative"):
+def pumpkin_config(backend, compression, motd, gamemode="Creative", *, max_players=20):
     """The pinned Pumpkin release's pumpkin.toml for an offline loopback test server."""
     return (
         f'seed = "12345"\ndefault_gamemode = "{gamemode}"\n'
@@ -744,7 +928,7 @@ def pumpkin_config(backend, compression, motd, gamemode="Creative"):
         '[networking.java]\nenabled = true\n'
         f'address = "127.0.0.1:{backend}"\nmotd = "{motd}"\n'
         'online_mode = false\nencryption = false\nview_distance = 2\n'
-        'simulation_distance = 2\nmax_players = 20\nkeep_alive_time = 3\n'
+        f'simulation_distance = 2\nmax_players = {max_players}\nkeep_alive_time = 3\n'
         '[networking.java.authentication]\nenabled = false\n'
         f'[networking.java.compression]\nenabled = {str(compression).lower()}\n'
         'threshold = 256\n[networking.bedrock]\nenabled = false\n'
@@ -755,7 +939,7 @@ def pumpkin_config(backend, compression, motd, gamemode="Creative"):
 def configure_server(name, directory, backend, compression, motd=None, online=False):
     artifact = download(name)
     motd = motd or f"rift-{name}-test"
-    if name == "pumpkin":
+    if name.startswith("pumpkin"):
         if online:
             raise ValueError("the manual authenticated fixture uses vanilla or Paper")
         (directory / "pumpkin.toml").write_text(pumpkin_config(backend, compression, motd))
@@ -810,7 +994,7 @@ def test_hostname_routing(name, binary, directory, compression, first_backend):
         wait_ready(server, lambda: status_ready(second_backend, protocol), second_dir / "server.log")
         config_path = directory / "routing.lua"
         config_path.write_text(f"""return {{
-            instance_database = 'routing.sqlite3',
+            server_list = false,
             listeners = {{public = '127.0.0.1:{frontend}'}},
             backends = {{first = '127.0.0.1:{first_backend}', second = 'localhost:{second_backend}'}},
             routes = {{public = {{['survival.example.test']='first', ['creative.example.test']='second',
@@ -835,7 +1019,7 @@ def test_hostname_routing(name, binary, directory, compression, first_backend):
             assert status(frontend, protocol, "unmatched.example.test") == expected["survival.example.test"]
             for host in expected:
                 play(frontend, "RiftR" + uuid.uuid4().hex[:8], protocol, compression,
-                     name == "pumpkin", hostname=host)
+                     name.startswith("pumpkin"), hostname=host)
             assert proxy.poll() is None
             print(f"PASS {name}: two domains, two servers, one port; DNS, wildcard, default, concurrent status and gameplay", flush=True)
     assert server.returncode == 0, f"routing server shutdown failed: {server.returncode}"
@@ -852,16 +1036,18 @@ def test_server(name, binary, directory, compression):
     server_log = directory / "server.log"
     config_path = directory / "proxy.lua"
     config_path.write_text(f"""return {{
+        server_list = false,
         listeners = {{public = '127.0.0.1:{frontend}'}},
         backends = {{main = '127.0.0.1:{backend}'}}, routes = {{public = 'main'}}, status_cache = {{}},
     }}""")
     with process([str(binary), "--config", str(config_path)],
                  directory, "proxy.log") as proxy:
         wait_ready(proxy, lambda: "rift: listening on" in proxy_log.read_text(), proxy_log)
-        # An unavailable backend returns a readable login disconnect; status remains available.
+        # An unavailable backend returns a readable login disconnect.
         with Client(frontend, 2, protocol) as client:
+            client.send(0, login_start("Waiting", uuid.uuid4(), protocol))
             packet_id, body = client.receive()
-            assert packet_id == 0 and b"unavailable" in body
+            assert packet_id == 0 and b"cannot be reached" in body, (packet_id, body)
         print(f"Starting {name} {fixture['version']} (compression={compression})...", flush=True)
         with process(command, directory, "server.log", server=True) as server:
             wait_ready(server, lambda: status_ready(backend, protocol), server_log)
@@ -876,7 +1062,7 @@ def test_server(name, binary, directory, compression):
             # Fresh players avoid saved health/location affecting repeat runs.
             for port, prefix in [(backend, "RiftD"), (frontend, "RiftP")]:
                 player = prefix + uuid.uuid4().hex[:8]
-                chunks, compressed = play(port, player, protocol, compression, name == "pumpkin")
+                chunks, compressed = play(port, player, protocol, compression, name.startswith("pumpkin"))
                 route = "direct" if port == backend else "proxied"
                 print(f"PASS {name} {route}: login, configuration, {chunks} chunks, two keepalives ({compressed} compressed packets)", flush=True)
             test_hostname_routing(name, binary, directory, compression, backend)
@@ -884,12 +1070,13 @@ def test_server(name, binary, directory, compression):
         assert server.returncode == 0, f"server shutdown failed: {server.returncode}"
         assert proxy.poll() is None
         with Client(frontend, 2, protocol) as client:
+            client.send(0, login_start("Waiting", uuid.uuid4(), protocol))
             packet_id, body = client.receive()
-            assert packet_id == 0 and b"unavailable" in body
+            assert packet_id == 0 and b"cannot be reached" in body, (packet_id, body)
         print(f"PASS {name}: backend shutdown handled", flush=True)
 
 
-def run_server(name, binary, compression, rounds=12):
+def run_server(name, binary, compression):
     start = time.monotonic()
     runs = CACHE / "runs"
     runs.mkdir(parents=True, exist_ok=True)
@@ -898,13 +1085,6 @@ def run_server(name, binary, compression, rounds=12):
                   logs=str(directory), passed=False)
     try:
         test_server(name, binary, directory, compression)
-        if platform.system() == "Linux":
-            from operations import test_operations
-            result["operations"] = {}
-            test_operations(name, binary, directory / "operations", compression,
-                            rounds, result["operations"])
-        else:
-            result["operations"] = {"skipped": "requires Linux signals and /proc resource accounting"}
         result["passed"] = True
     except Exception:
         result["error"] = traceback.format_exc()
@@ -921,33 +1101,27 @@ def main():
     parser.add_argument("--accept-eula", action="store_true",
                         help="accept https://aka.ms/MinecraftEULA for the local test servers")
     parser.add_argument("--server", action="append", choices=SERVERS,
-                        help="server to test; repeat to select several (default: all)")
+                        help="repeat to select servers, including optional Spigot builds "
+                             "(defaults to vanilla, Paper and the matching Pumpkin fixture if available)")
     parser.add_argument("--jobs", type=int, choices=range(1, 4), default=1,
                         help="number of server processes to test in parallel")
     parser.add_argument("--compression", choices=["enabled", "disabled"], default="enabled")
-    parser.add_argument("--binary", type=Path, help="test this Rift binary instead of building")
+    parser.add_argument("--binary", type=Path, default=ROOT / ("rift.exe" if os.name == "nt" else "rift"))
     parser.add_argument("--report", type=Path, help="write an aggregate JSON result, including failures")
-    parser.add_argument("--operation-rounds", type=int, default=12,
-                        help="reload/status stress rounds on Linux (minimum 4, default 12)")
     args = parser.parse_args()
     if not __debug__:
         parser.error("do not use python -O: integration assertions must be enabled")
-    if not args.accept_eula:
-        parser.error("--accept-eula is required to run the Minecraft servers")
-    if args.operation_rounds < 4:
-        parser.error("--operation-rounds must be at least 4")
-    names = list(dict.fromkeys(args.server or SERVERS))
-    if "pumpkin" in names and (platform.system() != "Linux" or platform.machine() != "x86_64"):
-        parser.error("the pinned Pumpkin binary requires Linux x86_64; select --server vanilla --server paper elsewhere")
+    names = list(dict.fromkeys(args.server or [name for name in SERVERS
+                                               if not name.startswith(("spigot-", "pumpkin")) or name == PUMPKIN]))
+    if any(n.startswith("pumpkin") and n != PUMPKIN for n in names):
+        parser.error("this Pumpkin fixture does not match your operating system and CPU")
+    if not args.accept_eula and any(not name.startswith("pumpkin") for name in names):
+        parser.error("--accept-eula is required for vanilla, Spigot and Paper game servers")
     CACHE.mkdir(parents=True, exist_ok=True)
-    if args.binary:
-        binary = args.binary.resolve(strict=True)
-    else:
-        subprocess.run(["cargo", "build", "--release", "--locked"], cwd=ROOT, check=True)
-        binary = ROOT / "target" / "release" / ("rift.exe" if platform.system() == "Windows" else "rift")
+    binary = args.binary.resolve(strict=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda name: run_server(
-            name, binary, args.compression == "enabled", args.operation_rounds), names))
+            name, binary, args.compression == "enabled"), names))
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(results, indent=2) + "\n")

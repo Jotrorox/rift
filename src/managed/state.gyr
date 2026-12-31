@@ -1,0 +1,374 @@
+// Service registrations survive controller restarts. The adjacent lock is
+// independent of the snapshot inode, which is replaced on every commit.
+// A command records its intent before the worker can act on it.
+use cluster
+use config
+use database
+use encoding.json
+use fmt
+use logger
+use hal.host.Errno
+use hal.timer
+use lua
+use os
+use os.dir
+use os.file
+use os.path
+use os.sys
+use str
+use wire
+
+// Even if every slot is mid-removal, each record fits a JSON-escaped
+// path (960 bytes before escaping) and the bounded registration fields.
+const MAX_STATE: usize = MAX * 2560
+static var STATE_BYTES: [u8; MAX_STATE + 1] = [0; MAX_STATE + 1]
+static var STATE_NODES: [json.Node; MAX * 40 + 16] = [json.NODE; MAX * 40 + 16]
+static var STATE: [u8; ..1024] = []
+static var STATE_REVISION: u64 = 0
+static var NEXT_STATE: [u8; ..1024] = []
+static var STARTUP: u8 = 0
+static var DONE: bool = false
+static var PLACEMENTS_DIRTY: bool = false
+
+struct Registration { known: bool, active: bool, disabled: bool, paused: bool, dev: bool, removing: bool }
+const UNSET: Registration = Registration { known: false, active: false, disabled: false, paused: false, dev: false, removing: false }
+static var SAVED: [Registration; MAX] = [UNSET; MAX]
+static var SAVED_PLACEMENT: [u64; MAX] = [0; MAX]
+static var SAVED_SERIALS: [u64; MAX] = [0; MAX]
+static var LEGACY_HOSTS: [bool; MAX] = [false; MAX]
+static var SAVED_ENDPOINT: [bool; MAX] = [false; MAX]
+
+enum Change { Current, Start, Stop, Resume, Pause, Dev, Active, Add, Remove, Purge }
+
+fn change_at(i: usize, target: usize, change: Change) -> Registration {
+    let s = &SERVERS[i]
+    var r = Registration { known: true, active: s.active, disabled: s.disabled, paused: s.paused, dev: s.dev, removing: s.removing }
+    if i == target {
+        match change {
+            Change.Current | Change.Dev | Change.Active => {}
+            Change.Start => { r.disabled = false }
+            Change.Stop => { r.disabled = true }
+            Change.Resume => { r.paused = false }
+            Change.Pause => { r.paused = true }
+            Change.Add => { r.active = true; r.disabled = false }
+            Change.Remove => {
+                r.active = false
+                r.disabled = true
+                r.removing = LIVE[i].policy.storage == Storage.Disposable
+            }
+            Change.Purge => { r.removing = false }
+        }
+    }
+    if group_base(i) == target && i == pause_slot(LIVE[i].group) {
+        if change == Change.Resume { r.paused = false }
+        if change == Change.Pause { r.paused = true }
+        if change == Change.Dev { r.dev = true }
+        if change == Change.Active { r.dev = false }
+    }
+    if group_base(i) == target && r.active {
+        if change == Change.Resume { r.disabled = false }
+        if change == Change.Pause { r.disabled = true }
+    }
+    r
+}
+
+fn persist(target: usize, change: Change, advance: bool = true, placement: bool = false) -> bool {
+    if advance && STATE_REVISION >= 0xfffffffffffffffe { return false }
+    let revision = if advance { STATE_REVISION + 1 } else { STATE_REVISION }
+    if STATE.len() == 0 && !database.enabled() { STATE_REVISION = revision; return true }
+    if !cluster.persistent() && target < MAX && LIVE[target].group.slots == 0 { return true }
+    var out: [u8; >..] = []
+    out.extend("{\"version\":2,\"slots\":[")
+    var count: usize = 0
+    for i in 0..config.NBACKENDS {
+        let d = &LIVE[i]
+        if !owns(i) || d.group.slots == 0 && !cluster.persistent() { continue }
+        if count > 0 { out.push(b',') }
+        count += 1
+        let r = change_at(i, target, change)
+        if r.dev { out.extend("{\"dev\":true,") } else { out.push(b'{') }
+        let group = group_name(i)
+        let label = if SERIALS[i] == 0 { config.BACKENDS[i].name } else { d.name }
+        fmt.push(&mut out, "\"name\":\"{}\",\"group\":\"{}\",\"port\":{},", &label, &group, config.BACKENDS[i].addr.port)
+        fmt.push(&mut out, "\"slot\":\"{}\",\"instance_id\":{},", &config.BACKENDS[i].name, SERIALS[i])
+        if distributed(i) && d.group.slots > 0 {
+            fmt.push(&mut out, "\"stride\":{},", d.group.slots)
+            if RECOVERED_THROUGH[d.group.first] >= EXPANDED_BASE { out.extend("\"expanded\":true,") }
+        }
+        fmt.push(&mut out, "\"active\":{},\"disabled\":{},\"paused\":{},\"removing\":{}", r.active, r.disabled, r.paused, r.removing)
+        if distributed(i) { fmt.push(&mut out, ",\"owner\":\"{}\",\"placement\":{}", &LIVE[i].place.owner, PLACEMENT_REVISION[i]) }
+        if r.removing {
+            out.extend(",\"pending_directory\":\"")
+            wire.put_escaped(&mut out, &d.directory)
+            out.push(b'"')
+        }
+        out.push(b'}')
+    }
+    fmt.push(&mut out, "],\"slot_count\":{},\"schedule\":{},\"revision\":{}}}\n", count, SCHEDULE, revision)
+    if out.len() > MAX_STATE { return false }
+    if database.enabled() {
+        // Only a placement already committed through Raft can advance
+        // without a local SQL commit. Any later full image includes it.
+        if database.write(database.Component.Managed, &out) {
+            PLACEMENTS_DIRTY = false
+        } else {
+            if !placement || !database.recovering() { return false }
+            PLACEMENTS_DIRTY = true
+        }
+    } else if let Err(e) = file.write_atomic_mode(&STATE, &out, 0x180) {
+        logger.error(fmt.text(n = 1024, "cannot save managed_state: {}", os.strerror(e)).bytes())
+        return false
+    }
+    STATE_REVISION = revision
+    true
+}
+
+fn read_record(v: json.Value) -> bool {
+    let label = json.get(v, "name").as_str().unwrap_or("")
+    let i = config.backend_slot(json.get(v, "slot").as_str().unwrap_or("")).unwrap_or(config.NONE)
+    if i == config.NONE || SAVED[i].known { return false }
+    let g = NEXT[i].group
+    let group = json.get(v, "group")
+    if NEXT[i].name.len() == 0 || g.slots == 0 && !json.eq(group, "") ||
+        g.slots > 0 && !json.eq(group, &config.BACKENDS[g.first].name) { return false }
+    let serial = match json.get(v, "instance_id").as_u64() { Some(v) => v, None => return false }
+    let expected = match projected_name(i, g, serial) { Some(v) => v, None => return false }
+    if !str.eq(&expected, label) { return false }
+    SAVED_SERIALS[i] = serial
+    if g.slots > 0 && NEXT[i].place.owner.len() > 0 {
+        let stride = json.get(v, "stride")
+        let expanded = json.get(v, "expanded")
+        if stride.exists() && (stride.as_u64().unwrap_or(0) == 0 || stride.as_u64().unwrap_or(0) > MAX as u64) ||
+            expanded.exists() && expanded.as_bool().is_none() { return false }
+        if expanded.as_bool().unwrap_or(false) || g.scale && stride.as_u64() != Some(g.slots as u64) {
+            LEGACY_HOSTS[g.first] = true
+        }
+    }
+    let version = json.get(v, "placement")
+    let owner = json.get(v, "owner")
+    if version.exists() && version.as_u64().is_none() || owner.exists() && !owner.is_string() { return false }
+    let revision = version.as_u64().unwrap_or(0)
+    let peer = owner.as_str().unwrap_or("")
+    let port = json.get(v, "port").as_u16().unwrap_or(0)
+    var endpoint = i
+    if revision == 0 {
+        let home = &STAGED_ENDPOINTS[i]
+        if home.home.len() != 0 && !NEXT_EXPORT[i] || !config.equal(peer, &home.home) ||
+            port != (if home.home.len() != 0 { home.addr.port } else { config.BACKENDS[i].addr.port }) { return false }
+    } else if g.slots == 0 {
+        endpoint = config.NONE
+        for host in &STAGED_ENDPOINTS[i].hosts {
+            if config.equal(peer, &host.peer) && port as usize == host.first { endpoint = i; break }
+        }
+    } else {
+        endpoint = config.NONE
+        for j in g.first..g.first + g.slots {
+            let home = &STAGED_ENDPOINTS[j]
+            if NEXT_EXPORT[j] && config.equal(peer, &home.home) && port == home.addr.port { endpoint = j; break }
+        }
+    }
+    if endpoint == config.NONE || SAVED_ENDPOINT[endpoint] { return false }
+    SAVED_ENDPOINT[endpoint] = true
+    SAVED_PLACEMENT[i] = revision
+    let active = match json.get(v, "active").as_bool() { Some(b) => b, None => return false }
+    let disabled = match json.get(v, "disabled").as_bool() { Some(b) => b, None => return false }
+    let paused = match json.get(v, "paused").as_bool() { Some(b) => b, None => return false }
+    let removing = match json.get(v, "removing").as_bool() { Some(b) => b, None => return false }
+    let mode = json.get(v, "dev")
+    if mode.exists() && mode.as_bool().is_none() { return false }
+    let dev = mode.as_bool().unwrap_or(false)
+    if g.slots == 0 && (!active || paused || dev || removing) || g.slots > 0 && (active || removing) && serial == 0 { return false }
+    if removing {
+        let folder = match directory_for(i, &NEXT[i], label) { Some(v) => v, None => return false }
+        if active || !disabled || NEXT[i].policy.storage != Storage.Disposable ||
+            !json.eq(json.get(v, "pending_directory"), &folder) { return false }
+    }
+    SAVED[i] = Registration { known: true, active: active, disabled: disabled, paused: paused, dev: dev, removing: removing }
+    true
+}
+
+fn load_state(name: &[u8]) -> bool {
+    STATE_REVISION = 0
+    SAVED = [UNSET; MAX]
+    SAVED_SERIALS = [0; MAX]
+    LEGACY_HOSTS = [false; MAX]
+    SAVED_PLACEMENT = [0; MAX]
+    SAVED_ENDPOINT = [false; MAX]
+    if database.enabled() {
+        let n = match database.read_into(database.Component.Managed, &mut STATE_BYTES[0..MAX_STATE]) {
+            Some(n) => n, None => return false,
+        }
+        return n == 0 || parse_state(&STATE_BYTES[0..n])
+    }
+    if name.len() == 0 || absent(name) { return true }
+    var f = match regular(name, sys.O_RDONLY) { Ok(f) => f, Err(_) => return false }
+    let n = file.read_all(&mut f, &mut STATE_BYTES).unwrap_or(0)
+    let _ = file.close(f)
+    if n == 0 || n > MAX_STATE { return false }
+    parse_state(&STATE_BYTES[0..n])
+}
+
+fn parse_state(data: &[u8]) -> bool {
+    let obj = match json.parse(data, &mut STATE_NODES) { Ok(v) => v, Err(_) => return false }
+    STATE_REVISION = obj.get("revision").as_u64().unwrap_or(0)
+    if STATE_REVISION == 0 || STATE_REVISION == 0xffffffffffffffff { return false }
+    let entries = obj.get("slots")
+    let schedule_ = obj.get("schedule")
+    if schedule_.exists() && schedule_.as_u32().is_none() { return false }
+    let mode = schedule_.as_u32().unwrap_or(0)
+    if mode > EVACUATING as u32 { return false }
+    if STARTUP == 0 { SCHEDULE = mode as u8 }
+    if obj.get("version").as_u32() != Some(2) || !entries.is_array() { return false }
+    var it = entries.iter()
+    var count: u32 = 0
+    while let Some(record) = it.next() {
+        if !read_record(record) { return false }
+        count += 1
+    }
+    for i in 0..config.NBACKENDS {
+        if (SAVED[i].paused || SAVED[i].dev) && !valid_pause_slot(i, NEXT[i].group) { return false }
+    }
+    obj.get("slot_count").as_u32() == Some(count) && distinct_serials()
+}
+
+// Old layouts can use a different stride, but they can never assign a
+// generation to two ports. Check both file/SQL and Raft recovery images.
+fn distinct_serials() -> bool {
+    for i in 0..config.NBACKENDS {
+        if !SAVED[i].known || SAVED_SERIALS[i] == 0 { continue }
+        for j in NEXT[i].group.first..i {
+            if SAVED[j].known && SAVED_SERIALS[j] == SAVED_SERIALS[i] { return false }
+        }
+    }
+    true
+}
+
+// Stage file or SQL settings before validating managed directories. Opening
+// the database, including any standby wait, is the last configuration step.
+fn check_state(m: &mut lua.VM, t: lua.HostValue) -> Result<(), lua.Error> {
+    let setting = value(m, t, "managed_state", "")?
+    NEXT_STATE = []
+    if setting.len() > 0 { NEXT_STATE = resolved(&setting)? }
+    read_database(m, t)?
+    // Only a file-backed configuration supplies a name for the implicit
+    // sidecar. In-memory configurations must not share a working-directory
+    // file called ".managed.json".
+    if config.PATH.len() != 0 && NEXT_STATE.len() == 0 && missing(lua.get_field(m, t, "database")?) {
+        for i in 0..config.NBACKENDS {
+            if NEXT[i].name.len() == 0 || NEXT[i].group.slots == 0 { continue }
+            var name: [u8; >..] = []
+            name.extend(path.basename(&config.PATH))
+            name.extend(".managed.json")
+            NEXT_STATE = resolved(&name)?
+            break
+        }
+    }
+    if CONFIGURED && !str.eq(&NEXT_STATE, &STATE) && !config.require_restart(config.RESTART_MANAGED) {
+        return Err(invalid("changing managed_state requires a restart", ""))
+    }
+    Ok(())
+}
+
+fn acquire() -> Result<file.File, Errno> {
+    dir.create_all(path.dirname(&STATE))?
+    // resolved() limits STATE to 960 bytes, leaving room for the suffix.
+    var label = STATE
+    label.extend(".lock")
+    let f = regular(&label, sys.O_CREAT | sys.O_RDWR)?
+    if file.try_lock(&f).unwrap_or(false) { return Ok(f) }
+    let _ = file.close(f)
+    Err(Errno { code: sys.EAGAIN })
+}
+
+fn recover() -> bool {
+    if !load_state(&STATE) {
+        fmt.eprintln("rift: cannot restore managed_state")
+        return false
+    }
+    let local_revision = STATE_REVISION
+    RECOVERED_THROUGH = [0; MAX]
+    if !recover_registry() || !distinct_serials() {
+        fmt.eprintln("rift: cannot restore managed_state from cluster")
+        return false
+    }
+    if excess_group() != config.NONE {
+        fmt.eprintln("rift: saved registrations exceed scaling.max_instances")
+        return false
+    }
+    var changed = STATE_REVISION == 0
+    for i in 0..config.NBACKENDS {
+        let g = LIVE[i].group
+        if g.slots == 0 { continue }
+        if !cluster.persistent() && LEGACY_HOSTS[g.first] {
+            RECOVERED_THROUGH[g.first] = RECOVERED_THROUGH[g.first].max(EXPANDED_BASE)
+        }
+        // The registry has already supplied the last observed generation
+        // of a remote owner, even when that owner has not restarted yet.
+        let id = if owns(i) && SAVED[i].known { SAVED_SERIALS[i] } else { SERIALS[i] }
+        RECOVERED_THROUGH[g.first] = RECOVERED_THROUGH[g.first].max(id)
+    }
+    // A former stride can only move a name to a higher-numbered slot.
+    // Restore in reverse so a dormant placeholder never shadows its owner.
+    for offset in 0..config.NBACKENDS {
+        let i = config.NBACKENDS - 1 - offset
+        let r = SAVED[i]
+        let expected = owns(i) && (LIVE[i].group.slots != 0 || cluster.persistent())
+        if r.known != expected || r.known && SAVED_PLACEMENT[i] != PLACEMENT_REVISION[i] { changed = true }
+        if !r.known || !expected || SAVED_PLACEMENT[i] != PLACEMENT_REVISION[i] { continue }
+        if !bind_instance(i, SAVED_SERIALS[i], false) {
+            fmt.eprintln("rift: invalid saved instance identity for {}", &config.BACKENDS[i].name)
+            return false
+        }
+        // A kept world may still be listening when removal was saved.
+        // claim() must authenticate and stop it before any cleanup starts.
+        if r.removing && (!may_remove(i) || !port_free(i) &&
+            (LIVE[i].policy.keep_ms == 0 || !owner_present(i).unwrap_or(false) || session(i).is_none())) {
+            fmt.eprintln("rift: cannot safely finish retiring {}", &LIVE[i].name)
+            return false
+        }
+        let s = &mut SERVERS[i]
+        s.active = r.active
+        s.disabled = r.disabled
+        s.paused = r.paused
+        s.dev = r.dev
+        s.removing = r.removing
+        s.start = r.active && !r.disabled && (LIVE[i].group.scale || LIVE[i].policy.autostart)
+        registration_drain(i, r.active)
+    }
+    if STATE.len() == 0 && !database.enabled() && STATE_REVISION == 0 && SCHEDULE == AVAILABLE {
+        var relevant = false
+        for i in 0..config.NBACKENDS { if owns(i) { relevant = true; break } }
+        if !relevant { return true }
+    }
+    if !within_budget() {
+        fmt.eprintln("rift: saved registrations exceed cluster.services.capacity")
+        return false
+    }
+    // A restart is not a state change. Materialize a newer cluster image
+    // locally at the same revision, and leave an up-to-date store untouched.
+    if !changed && local_revision == STATE_REVISION { return true }
+    persist(config.NONE, Change.Current, changed)
+}
+
+pub async fn ready() -> bool {
+    while STARTUP == 0 { await timer.after(5.ms()) }
+    STARTUP == 1
+}
+
+pub async fn run() {
+    if database.enabled() {
+        if recover() { await run_workers() }
+    } else if STATE.len() == 0 {
+        if !cluster.persistent() || recover() { await run_workers() }
+    } else {
+        match acquire() {
+            Ok(lock) => {
+                if recover() { await run_workers() }
+                let _ = file.close(lock)
+            }
+            Err(e) => fmt.eprintln("rift: cannot exclusively lock managed_state: {}", os.strerror(e)),
+        }
+    }
+    if STARTUP == 0 { STARTUP = 2 }
+    DONE = true
+}

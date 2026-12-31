@@ -1,0 +1,112 @@
+use str
+use translate
+use wire
+
+#[test]
+fn nether_input_controls() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    check(&mut down, false, &[14, 7, 1], &[14, 7, 1, 0])
+    check(&mut down, false, &[27, 21, 0, 0], &[28, 21, 0, 0])
+    check(&mut down, false, &[14, 7, 0, 1], &[14, 7, 0, 1, 1])
+    check(&mut down, false, &[27, 21, 1, 0], &[28, 21, 1, 0])
+    check(&mut down, false, &[14, 7, 1], &[14, 7, 1, 0])
+    check(&mut up, false, &[14, 7, 1, 1], &[14, 7, 1])
+    reject(&mut up, false, &[14, 7, 1])
+    reject(&mut down, false, &[14, 7, 3])
+    check(&mut up, true, &[50, 7, 63, 64, 0, 0, 62, 128, 0, 0], &[49, 7, 63, 64, 0, 0, 62, 128, 0, 0])
+    check(&mut up, false, &[26, 2], &[25, 2, 63, 64, 0, 0, 62, 128, 0, 0])
+    check(&mut down, false, &[25, 7, 4, 3, 2, 1, 8, 7, 6, 5], &[26, 2])
+    reject(&mut down, false, &[25, 7])
+    check(&mut up, false, &[15, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1], &[])
+    var old: [u8; >..] = []
+    var modern: [u8; >..] = []
+    old.extend(&[39, 0, 0, 0, 0, 0, 0, 0, 0])
+    modern.extend(&[40, 0, 0, 0, 0, 0, 0, 0, 0])
+    wire.put_string(&mut modern, "minecraft:empty")
+    wire.put_string(&mut old, "rift:entry")
+    wire.put_string(&mut old, "rift:pool")
+    wire.put_string(&mut old, "minecraft:stone")
+    modern.extend(&old[9..old.len()])
+    wire.put_string(&mut modern, "rollable")
+    check(&mut up, false, &modern, &old)
+    check(&mut down, false, &old, &modern)
+}
+
+#[test]
+fn nether_windows_and_map_colors() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    check(&mut down, true, &[46, 2, 20, 2, 123, 125], &[47, 2, 7, 2, 123, 125])
+    check(&mut up, true, &[47, 2, 20, 2, 123, 125], &[46, 2, 21, 2, 123, 125])
+    check(&mut down, true, &[46, 2, 12, 2, 123, 125], &[47, 2, 12, 2, 123, 125])
+    check(&mut up, true, &[47, 2, 12, 2, 123, 125], &[46, 2, 12, 2, 123, 125])
+    check(&mut down, true, &[21, 2, 0, 4, 0, 11], &[22, 2, 0, 4, 0, 8])
+    check(&mut down, true, &[21, 3, 0, 4, 0, 11], &[22, 3, 0, 4, 0, 11])
+    check(&mut down, true, &[21, 2, 0, 6, 0, 28], &[22, 2, 0, 6, 0, 27])
+    check(&mut up, true, &[22, 2, 0, 6, 0, 27], &[21, 2, 0, 6, 0, 28])
+    check(&mut down, false, &[10, 2], &[10, 2])
+    check(&mut down, true, &[21, 2, 0, 4, 0, 11], &[22, 2, 0, 4, 0, 11])
+    check(&mut down, true, &[38, 1, 0, 1, 1, 0, 4, 1, 3, 0, 4, 207, 208, 235, 255],
+        &[39, 1, 0, 1, 1, 0, 4, 1, 3, 0, 4, 207, 112, 95, 47])
+}
+
+#[test]
+fn nether_equipment_recipes_and_stats() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    check(&mut up, true, &[71, 8, 1, 1, 12, 1, 0], &[71, 8, 1, 1, 14, 1, 0])
+    var out: [u8; >..] = []
+    var cuts: [usize; >..] = []
+    translate.batch(&mut down, &[71, 8, 129, 1, 14, 1, 0, 3, 0], true, translate.PLAY, &mut out, &mut cuts).unwrap()
+    assert(cuts.len() == 1 && cuts[0] == 7)
+    assert(str.eq(&out, &[71, 8, 1, 1, 12, 1, 0, 71, 8, 3, 0]))
+    reject(&mut down, true, &[71, 8, 129, 0])
+    reject(&mut down, true, &[71, 8, 129, 0, 1, 0])
+    check(&mut down, true, &[6, 3, 8, 19, 8, 8, 20, 4, 1, 14, 2], &[7, 2, 8, 19, 4, 1, 12, 2])
+    check(&mut up, true, &[7, 2, 8, 19, 4, 1, 12, 2], &[6, 2, 8, 20, 4, 1, 14, 2])
+    check(&mut down, true, &[15, 0, 0, 0, 1, 0, 0, 0, 3, 1, 23, 45, 73],
+        &[16, 0, 0, 0, 1, 0, 0, 0, 3, 1, 23, 45, 72])
+    check(&mut up, true, &[81, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0], &[80, 16, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    var newer: [u8; >..] = []
+    var older: [u8; >..] = []
+    newer.extend(&[90, 2])
+    wire.put_string(&mut newer, "minecraft:smithing")
+    wire.put_string(&mut newer, "rift:upgrade")
+    for i in 0..3 {
+        if i < 2 { newer.push(1) }
+        item(&mut newer, 14)
+    }
+    older.extend(&[91, 1])
+    wire.put_string(&mut older, "minecraft:crafting_special_repairitem")
+    wire.put_string(&mut older, "rift:repair")
+    newer.extend(&older[2..older.len()])
+    check(&mut down, true, &newer, &older)
+    reject(&mut down, true, &newer[0..newer.len() - 3])
+}
+
+#[test]
+fn nether_global_and_arrow_metadata() {
+    var up = translate.new(735, 578)
+    var down = translate.new(578, 735)
+    var lightning: [u8; >..] = []
+    lightning.extend(&[2, 42, 1])
+    for i in 0..24 { lightning.push(i as u8) }
+    var out: [u8; >..] = []
+    translate.rewrite(&mut up, &lightning, true, translate.PLAY, &mut out).unwrap()
+    assert(out.len() == 55 && out[0] == 0 && out[1] == 42 && out[18] == 41)
+    check(&mut down, true, &out, &lightning)
+    reject(&mut up, true, &[2, 9, 2])
+    var arrow: [u8; >..] = []
+    arrow.extend(&[0, 15])
+    for _i in 0..16 { arrow.push(0) }
+    arrow.push(2)
+    for _i in 0..36 { arrow.push(0) }
+    check(&mut up, true, &arrow, &arrow)
+    check(&mut down, true, &arrow, &arrow)
+    check(&mut up, true, &[68, 15, 8, 12, 0, 9, 0, 1, 255], &[68, 15, 8, 0, 1, 255])
+    check(&mut down, true, &[68, 15, 8, 0, 1, 255], &[68, 15, 9, 0, 1, 255])
+    check(&mut down, true, &[55, 1, 15], &[56, 1, 15])
+    check(&mut down, true, &[68, 15, 8, 0, 1, 255], &[68, 15, 8, 0, 1, 255])
+}

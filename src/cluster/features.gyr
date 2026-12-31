@@ -1,0 +1,166 @@
+// Capabilities are scoped to one authenticated route. A process using the
+// previous wire protocol answers an unknown RPC with OK + zero. It can
+// continue to replicate the old log until every allocation can read the
+// new entries. Only the committed feature set changes the state machine.
+use bus
+use bytes
+use fmt
+use logger
+use quic
+use quic.peers
+use raft
+use str
+
+const CAPABILITIES_RPC: u8 = 25
+const ENABLE_FEATURES: u8 = 31
+const QUEUE_FEATURE: u64 = 1
+const STREAM_FEATURE: u64 = 2
+const REPLACE_FEATURE: u64 = 4
+const INTEGRITY_FEATURE: u64 = 8
+const TRANSFER_FEATURE: u64 = 16
+const CONFIG_REPORT_FEATURE: u64 = 32
+const PAYLOAD_FEATURE: u64 = 64
+const PERMISSIONS_FEATURE: u64 = 128
+const WORLD_METADATA_FEATURE: u64 = 256
+const GRACE_FEATURE: u64 = 512
+const REPLICATED_FEATURES: u64 = QUEUE_FEATURE | STREAM_FEATURE | REPLACE_FEATURE | INTEGRITY_FEATURE | PAYLOAD_FEATURE | PERMISSIONS_FEATURE | GRACE_FEATURE
+const SUPPORTED: u64 = REPLICATED_FEATURES | TRANSFER_FEATURE | CONFIG_REPORT_FEATURE | WORLD_METADATA_FEATURE
+const PROTOCOL: u8 = 7
+const RELEASE: [u8] = comptime io.read_bytes("VERSION")
+const ADVERT_BYTES: usize = 18 + 64
+
+struct Capabilities { version: u8, supported: u64, required: u64, release: [u8; ..64] }
+const UNKNOWN: Capabilities = Capabilities { version: 0, supported: 0, required: 0, release: [] }
+const LEGACY: Capabilities = Capabilities { version: 6, supported: 0, required: 0, release: "legacy" }
+static var INBOUND_CAPS: [Capabilities; bus.PEERS] = [UNKNOWN; bus.PEERS]
+static var OUTBOUND_CAPS: [Capabilities; bus.PEERS] = [UNKNOWN; bus.PEERS]
+static var ENABLED: u64 = 0
+static var ENABLING_TERM: u64 = 0
+static var ENABLING_INDEX: u64 = 0
+
+fn feature(mask: u64) -> bool { ENABLED & mask == mask }
+
+pub fn expanded_permissions() -> bool { feature(PERMISSIONS_FEATURE) }
+
+// A learner may have been started from a newer queue layout than the
+// one in the original identity. Its first outgoing connection to an
+// upgraded member tells it which proof to accept on the reverse route.
+fn modern_proof() -> bool {
+    if !LIVE.queues { return false }
+    if feature(QUEUE_FEATURE) { return true }
+    if !allocated(LIVE.id) {
+        for i in 0..LIVE.members.len() {
+            if OUTBOUND_CAPS[i].required & QUEUE_FEATURE != 0 { return true }
+        }
+    }
+    false
+}
+
+fn peer_supports(peer: usize, mask: u64) -> bool {
+    outbound_ready(peer) && OUTBOUND_CAPS[peer].supported & mask == mask
+}
+
+fn advertise() -> [u8; ADVERT_BYTES] {
+    var msg: [u8; ADVERT_BYTES] = [0; ADVERT_BYTES]
+    msg[0] = PROTOCOL
+    bytes.set_u64be(&mut msg, 1, SUPPORTED)
+    bytes.set_u64be(&mut msg, 9, ENABLED)
+    let release = str.trim(&RELEASE)
+    msg[17] = release.len().min(64) as u8
+    for i in 0..msg[17] as usize { msg[18 + i] = release[i] }
+    msg
+}
+
+fn capabilities(msg: &[u8]) -> Option<Capabilities> {
+    if msg.len() != ADVERT_BYTES || msg[0] < 7 { return None }
+    let supported = bytes.get_u64be(msg, 1)
+    let required = bytes.get_u64be(msg, 9)
+    if required & supported != required || required & SUPPORTED != required ||
+        supported & ENABLED != ENABLED { return None }
+    if msg[17] == 0 || msg[17] > 64 { return None }
+    let release = &msg[18..18 + msg[17] as usize]
+    for c in release { if c < 33 || c > 126 { return None } }
+    var result = Capabilities { version: msg[0], supported: supported, required: required, release: [] }
+    result.release.extend(release)
+    Some(result)
+}
+
+async fn answer_capabilities(peer: usize, s: &mut quic.Stream, msg: &[u8]) -> bool {
+    let offered = match capabilities(msg) { Some(c) => c, None => return false }
+    INBOUND_CAPS[peer] = offered
+    let response = advertise()
+    (await peers.respond(s, peers.OK, &response, RPC_TIMEOUT)).is_ok()
+}
+
+async fn negotiate(peer: usize, route: &mut peers.Route) -> bool {
+    let kind = peers.Kind { code: CAPABILITIES_RPC, class: peers.Class.Control }
+    let request = advertise()
+    var buf: [u8; ADVERT_BYTES + 1] = [0; ADVERT_BYTES + 1]
+    let n = (await peers.call(route, kind, &request, &mut buf, RPC_TIMEOUT)).unwrap_or(0)
+    if !current_route(peer) || buf[0] != peers.OK { return false }
+    if n == 2 && buf[1] == 0 && ENABLED == 0 {
+        OUTBOUND_CAPS[peer] = LEGACY
+        return true
+    }
+    if n != buf.len() { return false }
+    OUTBOUND_CAPS[peer] = match capabilities(&buf[1..n]) { Some(c) => c, None => return false }
+    true
+}
+
+// Do not rely on a majority here. A learner or witness must also be able
+// to restore a new snapshot. Silence (including an offline allocation)
+// and one-way links fail closed. Match both directions to avoid using a
+// previous process's stale advertisement during a rolling restart.
+fn common_features() -> u64 {
+    var common = REPLICATED_FEATURES
+    for i in 0..LIVE.members.len() {
+        let id = LIVE.members[i].id
+        if !allocated(id) { continue }
+        if !outbound_ready(i) || !LINKS[i].inbound { return ENABLED }
+        common = common & OUTBOUND_CAPS[i].supported & INBOUND_CAPS[i].supported
+    }
+    common | ENABLED
+}
+
+fn submit_features(node: &mut raft.Node) {
+    if ENABLED == REPLICATED_FEATURES || !active_leader() || raft.leader(node) != LIVE.id ||
+        TERM != raft.term(node) || EDIT.term != 0 || (ENABLING_TERM == TERM && ENABLING_INDEX > APPLIED) { return }
+    let allowed = common_features()
+    if allowed == ENABLED { return }
+    var data: [u8; 9] = [0; 9]
+    data[0] = ENABLE_FEATURES
+    bytes.set_u64be(&mut data, 1, allowed)
+    if let Ok(index) = submit_log(node, &data) {
+        ENABLING_TERM = TERM
+        ENABLING_INDEX = index
+    }
+}
+
+fn enable_features(mask: u64) -> Result<(), bytes.Error> {
+    if mask & REPLICATED_FEATURES != mask || mask & ENABLED != ENABLED { return Err(bytes.Error.Tag) }
+    if mask != ENABLED {
+        ENABLED = mask
+        logger.info(fmt.text(n = 96, "cluster activated feature mask {}", mask).bytes())
+    }
+    Ok(())
+}
+
+fn apply_features(r: &mut bytes.Reader) -> Result<(), bytes.Error> {
+    let mask = r.read_u64be()?
+    if !r.is_done() { return Err(bytes.Error.Tag) }
+    enable_features(mask)?
+    COMPACT_NOW = true
+    Ok(())
+}
+
+fn capability_json(out: &mut [u8; >..], id: usize) {
+    if id == 0 || retired(id) { return }
+    if id == LIVE.id {
+        fmt.push(out, ",\"protocol\":{},\"supported_features\":{},\"release\":", PROTOCOL, SUPPORTED)
+        quoted(out, str.trim(&RELEASE))
+    } else {
+        let c = &OUTBOUND_CAPS[route_index(id)]
+        fmt.push(out, ",\"protocol\":{},\"supported_features\":{},\"release\":", c.version, c.supported)
+        quoted(out, &c.release)
+    }
+}

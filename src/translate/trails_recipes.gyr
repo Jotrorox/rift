@@ -1,0 +1,147 @@
+use wire
+use str
+
+fn trails_ingredient(r: &mut Reader) {
+    for _i in 0..count(r) {
+        trails_item(r)
+        if r.bad { return }
+    }
+}
+
+fn trails_recipes(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let kind = trails_key(string(r))
+        let _ = string(r) // Recipe ID.
+        if r.bad { return }
+        let shaped = wire.equal(kind, "crafting_shaped")
+        if shaped || wire.equal(kind, "crafting_shapeless") {
+            var cells: usize = 0
+            if shaped {
+                let width = count(r)
+                let height = count(r)
+                if width == 0 || height == 0 || width > (r.end - r.at) / height {
+                    r.bad = true
+                    return
+                }
+                cells = width * height
+            }
+            let _ = string(r)
+            let _ = vint(r)
+            if !shaped { cells = count(r) }
+            for _j in 0..cells {
+                trails_ingredient(r)
+                if r.bad { return }
+            }
+            trails_item(r)
+            if shaped { let _ = flag(r) }
+        } else if wire.equal(kind, "smelting") || wire.equal(kind, "blasting") || wire.equal(kind, "smoking") || wire.equal(kind, "campfire_cooking") {
+            let _ = string(r)
+            let _ = vint(r)
+            trails_ingredient(r)
+            trails_item(r)
+            skip(r, 4)
+            let _ = vint(r)
+        } else if wire.equal(kind, "stonecutting") {
+            let _ = string(r)
+            trails_ingredient(r)
+            trails_item(r)
+        } else if wire.equal(kind, "smithing_transform") || wire.equal(kind, "smithing_trim") {
+            for _j in 0..3 { trails_ingredient(r) }
+            if wire.equal(kind, "smithing_transform") { trails_item(r) }
+        } else if str.starts_with(kind, "crafting_special_") || wire.equal(kind, "crafting_decorated_pot") {
+            let _ = vint(r)
+        } else {
+            // Recipes have no byte length. An unknown serializer cannot
+            // safely be skipped to find the start of the next recipe.
+            r.bad = true
+            return
+        }
+        if r.bad { return }
+    }
+}
+
+fn trails_names(r: &mut Reader) {
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if r.bad { return }
+    }
+}
+
+struct TrailsCriterion { pos: usize, len: usize }
+
+// Since 764, advancements describe their criteria by requirements alone.
+// Reconstruct the old flat map in first-use order without duplicating a
+// name that participates in more than one requirement group.
+fn trails_requirements(r: &mut Reader) {
+    if r.source == 763 {
+        let start = r.at
+        trails_names(r)
+        replace(r, start, &[])
+        for _i in 0..count(r) {
+            trails_names(r)
+            if r.bad { return }
+        }
+        return
+    }
+    let start = r.at
+    var names: [TrailsCriterion; >..] = []
+    var slots: [u16; 2048] = [0; 2048]
+    for _i in 0..count(r) {
+        for _j in 0..count(r) {
+            let key = string(r)
+            if r.bad { return }
+            var hash: usize = 0
+            for b in key { hash = (hash * 31 + b as usize) & 2047 }
+            loop {
+                let ref_ = slots[hash]
+                if ref_ == 0 {
+                    if names.len() >= 1024 { r.bad = true; return }
+                    names.push(TrailsCriterion { pos: r.at - key.len(), len: key.len() })
+                    slots[hash] = names.len() as u16
+                    break
+                }
+                let span = names[(ref_ - 1) as usize]
+                if wire.equal(key, &r.bytes[span.pos..span.pos + span.len]) { break }
+                hash = (hash + 1) & 2047
+            }
+        }
+        if r.bad { return }
+    }
+    if r.bad { return }
+    flush_to(r, start)
+    wire.put_varint(r.out, names.len() as i32)
+    for i in 0..names.len() {
+        let span = names[i]
+        wire.put_string(r.out, &r.bytes[span.pos..span.pos + span.len])
+    }
+}
+
+fn trails_advancements(r: &mut Reader) {
+    let _ = flag(r)
+    for _i in 0..count(r) {
+        let _ = string(r)
+        if flag(r) { let _ = string(r) }
+        if flag(r) {
+            let _ = string(r, 262144)
+            let _ = string(r, 262144)
+            trails_item(r)
+            let _ = vint(r)
+            if int32(r) & 1 != 0 { let _ = string(r) }
+            skip(r, 8)
+        }
+        if r.bad { return }
+        trails_requirements(r)
+        let _ = flag(r)
+        if r.bad { return }
+    }
+    trails_names(r) // Removed advancements.
+    for _i in 0..count(r) {
+        let _ = string(r)
+        for _j in 0..count(r) {
+            let _ = string(r)
+            if flag(r) { skip(r, 8) }
+            if r.bad { return }
+        }
+        if r.bad { return }
+    }
+}

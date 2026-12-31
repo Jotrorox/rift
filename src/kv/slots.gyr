@@ -1,0 +1,55 @@
+// Slot zero is the main script. Slots 1..OWNERS hold committed private
+// stores. Higher slots are short-lived candidates indexed by worker.
+// Take and replace are synchronous. No task may suspend with a slot out.
+use mem
+
+static var CONTENTS: Option<mem.Rows<u8>> = None
+static var OFFSETS: Option<mem.Rows<u32>> = None
+
+fn exchange<T>(slots: &mut mem.Rows<T>, i: usize, payload: &mut mem.Buffer<T>) {
+    while mem.count(slots) <= i { mem.add_row(slots).unwrap() }
+    mem.swap_row(slots, i, payload)
+}
+
+fn swap(slot: usize, image: &mut Image) {
+    let owned = CONTENTS
+    CONTENTS = None
+    var rows = match owned { Some(r) => r, None => mem.rows<u8>() }
+    exchange(&mut rows, 2 * slot, &mut image.data)
+    exchange(&mut rows, 2 * slot + 1, &mut image.pages)
+    CONTENTS = Some(rows)
+    let indexed = OFFSETS
+    OFFSETS = None
+    var offsets = match indexed { Some(r) => r, None => mem.rows<u32>() }
+    exchange(&mut offsets, slot, &mut image.offsets)
+    OFFSETS = Some(offsets)
+}
+
+// Even rows hold store contents, odd rows hold cached snapshot references.
+// Keep these live through compactions until a mutation invalidates them.
+pub fn cached_refs(out: &mut [u8; >..]) {
+    let owned = CONTENTS
+    CONTENTS = None
+    if let Some(rows) = owned {
+        for i in 0..mem.count(&rows) / 2 { out.extend(mem.row(&rows, 2 * i + 1)) }
+        CONTENTS = Some(rows)
+    }
+}
+
+pub fn take(slot: usize) -> Image {
+    var image = empty()
+    swap(slot, &mut image)
+    image
+}
+
+pub fn replace(slot: usize, var image: Image) {
+    swap(slot, &mut image)
+    release(image)
+}
+
+pub fn copy(s: &Image, dst: &mut Image) -> bool {
+    mem.clear(&mut dst.data)
+    mem.clear(&mut dst.pages)
+    mem.clear(&mut dst.offsets)
+    mem.try_extend(&mut dst.data, data(s)).is_ok() && mem.try_extend(&mut dst.offsets, mem.values(&s.offsets)).is_ok()
+}

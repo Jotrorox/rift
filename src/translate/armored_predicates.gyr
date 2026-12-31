@@ -1,0 +1,126 @@
+// Adventure mode predicates. Validate a whole list before writing it.
+// A range, NBT test or unknown key stays in the round-trip data when
+// the older textual syntax cannot represent it exactly.
+use str
+use wire
+
+fn armored_predicate_up(r: &mut Reader, raw: &[u8], emit: bool) -> bool {
+    if raw.len() == 0 || raw.len() > 4096 || str.find(raw, b'{').is_some() { return false }
+    let cut = str.find(raw, b'[').unwrap_or(raw.len())
+    let name = str.trim(&raw[0..cut])
+    if name.len() == 0 { return false }
+    if name[0] == b'#' {
+        if name.len() == 1 { return false }
+        let tag = &name[1..name.len()]
+        if emit {
+            r.out.extend(&[1, 0])
+            if str.find(tag, b':').is_some() { wire.put_string(r.out, tag) } else {
+                wire.put_varint(r.out, 10 + tag.len() as i32)
+                r.out.extend("minecraft:")
+                r.out.extend(tag)
+            }
+        }
+    } else {
+        let id = armored_block_by_name(name)
+        if id < 0 { return false }
+        if emit { r.out.extend(&[1, 2]); wire.put_varint(r.out, id) }
+    }
+    if cut == raw.len() {
+        if emit { r.out.extend(&[0, 0]) }
+        return true
+    }
+    let end = raw.len() - 1
+    if raw[end] != b']' { return false }
+    var n: u8 = 0
+    let pos = r.out.len()
+    if emit { r.out.extend(&[1, 0]) }
+    var at = cut + 1
+    while at < end {
+        let stop = str.find_from(raw, b',', at).unwrap_or(end)
+        let pair = &raw[at..stop]
+        let eq = match str.find(pair, b'=') { Some(v) => v, None => return false }
+        let key = str.trim(&pair[0..eq])
+        let value = str.trim(&pair[eq + 1..pair.len()])
+        if key.len() == 0 || value.len() == 0 || n >= 127 { return false }
+        if emit {
+            wire.put_string(r.out, key)
+            r.out.push(1)
+            wire.put_string(r.out, value)
+        }
+        n += 1
+        at = stop + 1
+    }
+    if emit { r.out[pos + 1] = n; r.out.push(0) }
+    true
+}
+
+fn armored_predicates_up(r: &mut Reader, f: Field, b: &mut ArmoredBuilder, hidden: i32, destroy: bool) -> bool {
+    let n = armored_list_count(r, f, 8)
+    if n < 0 || n > 256 { return false }
+    for pass in 0..2 {
+        if pass == 1 {
+            if !armored_add(r, b, if destroy { 11 } else { 10 }) { return true }
+            wire.put_varint(r.out, n)
+        }
+        var at = f.value + 5
+        for _i in 0..n as usize {
+            if f.stop - at < 2 { return false }
+            let len = ((r.bytes[at] as usize) << 8) | r.bytes[at + 1] as usize
+            at += 2
+            if len > f.stop - at || !armored_predicate_up(r, &r.bytes[at..at + len], pass == 1) { return false }
+            at += len
+        }
+    }
+    r.out.push(if hidden & (if destroy { 8 } else { 16 }) == 0 { 1 } else { 0 })
+    true
+}
+
+fn armored_predicate_down(r: &mut Reader, emit: bool) -> bool {
+    if !flag(r) { return false }
+    var name: [u8; ..4096] = []
+    let size = vint(r)
+    if size == 0 {
+        let tag = string(r)
+        if tag.len() == 0 || tag.len() >= 4096 { return false }
+        name.push(b'#')
+        name.extend(tag)
+    } else if size == 2 {
+        let block = vint(r)
+        if block < 0 || block as usize >= ARMORED_BLOCKS.len() { return false }
+        name.extend("minecraft:")
+        name.extend(ARMORED_BLOCKS[block as usize])
+    } else { return false }
+    if flag(r) {
+        let n = count(r)
+        if n > 127 || name.len() > 4094 { return false }
+        name.push(b'[')
+        for i in 0..n {
+            let key = string(r)
+            if !flag(r) { return false }
+            let value = string(r)
+            if key.len() == 0 || value.len() == 0 || name.len() + key.len() + value.len() + 3 > 4096 { return false }
+            if i != 0 { name.push(b',') }
+            name.extend(key)
+            name.push(b'=')
+            name.extend(value)
+        }
+        name.push(b']')
+    }
+    if flag(r) || r.bad { return false }
+    if emit && !wire.mutf(r.out, &name) { r.bad = true; return false }
+    true
+}
+
+fn armored_predicates_down(r: &mut Reader, hidden: &mut i32, destroy: bool) -> bool {
+    let n = count(r)
+    if n > 256 { return false }
+    let at = r.at
+    for _i in 0..n { if !armored_predicate_down(r, false) { return false } }
+    r.at = at
+    tag_name(r.out, 9, if destroy { "CanDestroy" } else { "CanPlaceOn" })
+    r.out.push(8)
+    put_bits(r.out, n as u32)
+    for _i in 0..n { if !armored_predicate_down(r, true) { return false } }
+    if !flag(r) { hidden |= if destroy { 8 } else { 16 } }
+    true
+}

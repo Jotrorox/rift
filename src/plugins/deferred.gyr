@@ -1,0 +1,72 @@
+// Each deferred ticket identifies an existing player request. Retaining
+// its reservation lets cancellation, restart and timeout invalidate the
+// ticket without a second registry or a task per outstanding decision.
+use component_io as ipc
+use exec.event
+
+const MAX_DEFERRED: usize = 4096
+
+fn held(state: Status) -> bool {
+    state == Status.Deferring || state == Status.Deferred || state == Status.Resolved
+}
+
+// Include both the slot and its generation for a constant-time lookup.
+// Keep the handle exactly representable by LuaJIT's numeric type.
+fn ticket_for(k: usize) -> u64 {
+    let q = &REQUESTS[k]
+    let span = SLOTS as u64
+    let generation = q.serial % (9007199254740991 / span)
+    generation * span + (k - first(q.owner) + 1) as u64
+}
+
+fn defer_hook(i: usize) -> bool {
+    if !available(i) { return handle_reply(i, 0, "component is not active") }
+    let missing = "defer requires an undecided player hook"
+    if BOXES[i].active == 0 { return handle_reply(i, 0, missing) }
+    let slot = BOXES[i].active - 1
+    let q = &mut REQUESTS[slot]
+    if q.state != Status.Active || q.caller == 0 || q.tag != ipc.CALL { return handle_reply(i, 0, missing) }
+    match q.kind as usize {
+        ipc.LOGIN | ipc.INITIAL | ipc.TRANSFER | ipc.CHAT | ipc.COMMAND | ipc.KICK => {}
+        _ => return handle_reply(i, 0, missing),
+    }
+    if BOXES[i].deferred >= MAX_DEFERRED { return handle_reply(i, 0, "too many deferred decisions") }
+    if (q.deadline -% event.now()) as i32 <= 0 { return handle_reply(i, 0, "decision deadline elapsed") }
+    q.state = Status.Deferring
+    BOXES[i].deferred += 1
+    event.wake_set(q.caller)
+    handle_reply(i, ticket_for(slot), "")
+}
+
+fn valid_resolution(kind: usize, action: u8) -> bool {
+    match action {
+        ipc.CONTINUE | ipc.DENY => true,
+        ipc.SERVER => kind == ipc.INITIAL || kind == ipc.KICK || kind == ipc.COMMAND,
+        ipc.MESSAGE | ipc.QUEUE | ipc.LEAVE_QUEUE => kind == ipc.COMMAND,
+        _ => false,
+    }
+}
+
+fn resolve_hook(i: usize, r: &mut ipc.Reader) -> bool {
+    let ticket = ipc.read_wide(&RX[i], r)
+    let d = match read_decision(i, r) {
+        Some(decision) => decision,
+        None => return reply(i, false, 0, "invalid or oversized decision"),
+    }
+    if !available(i) || ticket == 0 { return result(i, false) }
+    let k = first(i) + ((ticket - 1) % (SLOTS as u64)) as usize
+    let q = &mut REQUESTS[k]
+    if q.owner != i || (q.state != Status.Deferring && q.state != Status.Deferred) ||
+        ticket_for(k) != ticket || (q.deadline -% event.now()) as i32 <= 0 { return result(i, false) }
+    if !valid_resolution(q.kind as usize, d.action) {
+        return reply(i, false, 0, "decision is invalid for this hook")
+    }
+    // A guest may resolve immediately (for example after a job queue
+    // error). Wait for that callback to return successfully before
+    // committing its answer. A trap must still fail closed.
+    if q.state == Status.Deferring {
+        set_answer(k, d)
+        q.state = Status.Resolved
+    } else { deliver(k, d) }
+    result(i, true)
+}

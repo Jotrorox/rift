@@ -1,353 +1,763 @@
-# Plugins
+# Lua and WebAssembly plugins
 
-A plugin is code that receives Rift's events and calls Rift's host API. Every
-plugin uses the same contract, [`wit/rift-plugin.wit`](../wit/rift-plugin.wit)
-(`rift:plugin@0.3.0`): one event schema, one set of answers, one host API. What
-differs is where the code runs:
+Choose how each plugin runs in `rift.lua`.
 
-| Mode | What it is | Trust | Configured with |
-| --- | --- | --- | --- |
-| **script** | `rift.lua`, its modules and script-mode plugin folders, in the sandboxed configuration VM | Sandboxed: instruction and memory budgets, no I/O | `rift.on`, `rift.command`, `rift.config.plugins`, and `rift.plugin` for a folder without a persistent manifest |
-| **persistent** | A plugin folder on disk with a `plugin.toml`, running in its own long-lived Lua state or WebAssembly instance on its own OS thread | Trusted: runs with Rift's process privileges | `rift.plugin(name, config)` |
-| **remote** | A service on the [message bus](messaging.md) that answers `login`, `initial_server`, `before_transfer` and `kick`, and calls the `players` interface as [`rift.players.*`](messaging-subjects.md#player-api) | Whatever the service is; Rift only reads its replies and checks its login's grants | `rift.config.plugins.decisions`, `messaging.principals` |
+* A [Lua folder plugin](#lua-folder-plugins) shares the configuration
+  interpreter and its modules. The interpreter is part of Rift.
+* A WebAssembly component runs in a separate `rift-component` process.
+  Install the runner next to `rift` when using WebAssembly.
+* A [trusted LuaJIT plugin](plugins-lua.md) runs in its own LuaJIT 2.1
+  process. Releases include the `rift-luajit` executable.
+  Trusted plugins can perform ordinary OS and file operations.
 
-Persistent plugins have two engines: [Lua](plugins-lua.md) (LuaJIT, the same
-`rift` API as `rift.lua`) and WebAssembly components written in
-[Rust](plugins-rust.md), [C](plugins-c.md), [Go](plugins-go.md) or any language
-that targets WASI 0.2. The [examples](../examples/plugins) implement one
-plugin, `hello`, in all four languages with identical behavior.
+The two persistent runtimes share the same supervisor, per-plugin store,
+operator commands, [recovery policies](#operations-and-recovery) and
+[capability settings](#filesystem-environment-and-network).
 
-## Find the right page
+## Player identity
 
-| You want to | Read |
-| --- | --- |
-| Write policy in `rift.lua`: callbacks, commands, queues | [Hooks in `rift.lua`](extensions.md) |
-| Let a bus service decide logins | [Decisions answered over the message bus](remote-decisions.md) |
-| Know the events and their answers | [Plugin events and commands](plugin-events.md) |
-| Message, kick or transfer players | [Online players API](players-api.md) |
-| Style text, ship messages in each player's language | [Styled text](text.md), [plugin messages](text.md#plugin-messages) |
-| Store data, schedule work, call HTTP | [Host services](host-services.md) |
-| Write a persistent plugin | [Lua](plugins-lua.md), [Rust](plugins-rust.md), [C](plugins-c.md), [Go](plugins-go.md) |
-| Operate plugins: restarts, reloads, logs | [Running plugins](plugin-operations.md) |
+Player commands and the hooks `login`, `initial-server`, `before-transfer`,
+`command`, `suggest`, `join`, `after-transfer`, `disconnect`, `chat` and
+`kick` require `authentication.online_mode = true`. Configure forwarding
+as in the [online example](../examples/online.lua). A persistent plugin
+with an empty hook list also requires online mode. Rift rejects an invalid
+registration without retrying it. A rejected reload leaves the previous
+plugin running.
 
-## Enable a plugin
+Without online mode, register non-player hooks explicitly. Route, status,
+HTTP, timers, messages and events remain available. Both `rift check`
+and `rift check --strict` warn when persistent plugins are configured
+offline. Changing online mode requires a proxy restart, which also
+reinitializes every persistent plugin.
 
-Copy the plugin folder into `plugins/` beside `rift.lua` and name it in the
-configuration:
+For local tests only, set `authentication = {allow_offline_hooks = true}`.
+All game listeners must be on loopback. This allows unverified identities
+to reach player hooks and commands. The local examples below use this
+setting. Changing it on reload replaces persistent plugin processes.
+
+## Guest SDKs
+
+Each example builds against the [same WIT interface](../wit/rift-plugin.wit)
+and runs in the Gyr component runner. These toolchains are optional.
+
+| Language | Example | End-to-end test |
+| --- | --- | --- |
+| [C](plugins-c.md) | [Transform player text in a worker](../examples/plugins/c/upper.c) | `make sdk-c` |
+| [Go](plugins-go.md) | [Commands and storage](../examples/plugins/go/main.go) and [login policy](../examples/plugins/go/policy/main.go) | `make sdk-go` |
+| [Rust](plugins-rust.md) | [Admission, chat and a menu](../examples/plugins/rust/src/lib.rs) | `make sdk-rust` |
+
+## Lua folder plugins
+
+Rift resolves imports relative to the main configuration file. A minimal
+directory can contain the following files.
+
+```text
+rift.lua
+lua/
+  settings.lua
+plugins/
+  welcome/
+    init.lua
+    lua/
+      welcome/
+        greeting.lua
+```
+
+In `rift.lua`, load only the plugins you want to run.
 
 ```lua
--- rift.lua
-rift.plugin("hello-lua", { deny = "Mallory" })
-rift.plugin("relaxoban", { database_env = "RELAXOBAN_DSN" })
-rift.plugin("greeting") -- a script-mode folder
+local rift = require("rift")
+local settings = require("settings")
+local welcome = rift.plugin("welcome")
+welcome.enable(settings.greeting)
+
+return {
+    authentication = { allow_offline_hooks = true },
+    listeners = { public = "127.0.0.1:25565" },
+    backends = { lobby = "127.0.0.1:25566" },
+    routes = { public = "lobby" },
+}
 ```
 
-`rift.plugin(name, config?)` looks at `plugins/<name>/`:
+The settings module `lua/settings.lua` returns a table.
 
-- With a `plugin.toml` that is persistent (the default mode), the plugin is
-  **recorded, not run**: its code never executes in the configuration VM, not
-  even during `rift check`. `config` (an optional table) is encoded as JSON, at
-  most 64 KiB, and passed to the plugin's `init`. The call returns `true`.
-  Naming the same persistent plugin twice is an error.
-- With a `plugin.toml` that says `mode = "script"`, or with only an `init.lua`,
-  `init.lua` runs inside the configuration VM with the plugin name and `config`
-  as `...` ([folder-based plugins](lua.md#folder-based-plugins)). Its result is
-  cached and returned.
-
-Plugin names are 1–128 letters, digits, `_` or `-`, and a manifest's `name`
-must match its folder. Persistent plugins are kept in `rift.plugin()` call
-order, which is their [dispatch order](plugin-events.md#dispatch-order).
-
-## `plugin.toml`
-
-Parsing is strict: unknown keys, keys that do not apply to the selected mode or
-engine, and out-of-range values are errors, reported by `rift check`. The file
-is at most 64 KiB.
-
-```toml
-name = "relaxoban"          # must match the folder plugins/relaxoban
-version = "0.3.1"           # 1–64 letters, digits, '.', '_', '+' or '-'
-api = "0.3"                 # the rift:plugin track this Rift implements
-min_api = "0.3.0"           # optional: the lowest 0.3.x the plugin runs on
-mode = "persistent"         # or "script"; default "persistent"
-engine = "wasm"             # "lua" or "wasm"; required for persistent plugins
-entry = "relaxoban.wasm"    # default "init.lua" for Lua; required for WebAssembly
-hot_reload = false          # call reload(config) instead of restarting on a config change
-cluster = true              # optional: works with one instance per cluster peer ("aware" also works)
-
-[deadlines]                 # milliseconds
-login = 2000                # any hook that is awaited (see the event table)
-init = 30000                # default 30 000, at most 300 000
-reload = 5000               # default 5 000, at most 60 000
-shutdown = 10000            # grace period; default 10 000, at most 60 000
-work = 30000                # one background job; default 30 000, at most 300 000
-
-[failure]
-on_timeout = "deny"         # "deny" or "continue"; default depends on the hook
-on_failure = "deny"         # "deny" or "continue"; default "deny"
-restart = "on-failure"      # "never", "on-failure" or "always"; default "on-failure"
-
-[capabilities]
-filesystem = ["data"]       # "data", "host" or absolute paths; default ["data"]
-network = true              # default true
-env = ["RELAXOBAN_DSN"]     # omit to inherit Rift's environment minus its own secrets; [] for none
-
-[background]                # workers for rift.background / the background interface
-workers = 2                 # 0..=16; default 1 when the table is present, else none
-entry = "worker.lua"        # engine = "lua" only: the worker script; default "worker.lua"
-
-[lua]                       # engine = "lua" only
-ffi = false                 # LuaJIT's FFI; default false
-native_modules = false      # require() of C modules; default false
-memory_limit_mb = 256       # 0..=65536; default 256, 0 is unlimited
-jit = true                  # false: interpret everything so deadlines interrupt every loop
+```lua
+return { greeting = "Welcome" }
 ```
 
-| Key | Default | Notes |
-| --- | --- | --- |
-| `name`, `version`, `api` | required | `api` must be `"0.3"`, for every engine. A manifest that says `"0.2"` is refused with a pointer to [Moving from 0.2](#moving-from-02), one that says `"0.1"` to [Moving from 0.1](#moving-from-01) as well. |
-| `min_api` | none | An exact version of the track, such as `"0.3.1"`, for a plugin that calls something a later 0.3 release added. An older Rift refuses to load the plugin instead of failing at the first call. Everything in 0.3.0, menus included, needs none. `meta.api` returns the version of the running host. |
-| `mode` | `"persistent"` | A `"script"` manifest may contain only `name`, `version` and `api`; the folder's `init.lua` runs in the sandbox. |
-| `engine` | required | An engine missing from this build is a warning in `rift check`, an error in `rift check --strict`, and refused at startup and reload. |
-| `entry` | `init.lua` (Lua) | A relative path of at most 256 bytes inside the folder, without `..`, not inside `data/` and without hidden (dot) components. |
-| `hot_reload` | `false` | See [reloads](plugin-operations.md#reloads). |
-| `cluster` | not declared | `true` or `"aware"` declares that the plugin works in a [cluster](#plugins-in-a-cluster); `false` is the same as leaving it out. Allowed in `"script"` manifests too. |
-| `[deadlines]` | per hook | Keys are `init`, `reload`, `shutdown`, `work` and the awaited hooks of the [event table](plugin-events.md#all-events). Awaited hooks allow 1–10 000 ms, `http` up to 60 000. Observers have no deadline and are rejected here. |
-| `[failure]` | | `on_timeout` overrides the per-hook default for every hook ([deadlines and failures](plugin-events.md#deadlines-and-failures), [restarts](plugin-operations.md#failures-and-restarts)). |
-| `[background]` | no workers | See [background work](plugin-events.md#background-work). |
-| `[lua]` | `memory_limit_mb = 256` | See [the JIT and deadlines](plugins-lua.md#the-jit-and-deadlines). |
-| `[wasm]` | `memory_limit_mb = 256` | `engine = "wasm"` only: per-instance limits; see [WebAssembly plugins](#webassembly-plugins). |
+The plugin helper `plugins/welcome/lua/welcome/greeting.lua` returns a
+function.
 
-### Capabilities
-
-`[capabilities]` defaults to `filesystem = ["data"]`, `network = true` and all
-of `env` except
-[Rift's own secrets](hardening.md#secrets-in-environment-variables).
-WebAssembly enforces all three grants; Lua does not:
-
-| Grant | Meaning | In a Lua plugin |
-| --- | --- | --- |
-| `filesystem`: `data` | `plugins/<name>/data/`, created on start, read-write | Advisory: Lua `io` sees what Rift sees |
-| `filesystem`: `host` | The configuration directory, read-only | Advisory |
-| `filesystem`: an absolute path | Read-write. For WebAssembly it may not contain or lie inside `local/plugincache` or `plugins/` | Advisory |
-| `network` | Network access | Gates only `rift.http.request` |
-| `env` | The visible environment variables | Gates only `os.getenv` |
-
-`rift check` prints each plugin with its mode and capabilities, and marks the
-grants Lua does not enforce, so the trust each plugin gets is visible before
-anything starts.
-
-## `messages.toml`
-
-A plugin folder, persistent or script mode, may hold a `messages.toml` beside
-its `plugin.toml` or `init.lua`: the plugin's own messages, in each player's
-language, which the operator can reword by qualified key (`party:invited`).
-Rift reads and checks it with the configuration, without running plugin code,
-and `rift check` prints its message and language counts. A changed file
-applies on the next reload without restarting the plugin. The `hello`
-examples ship one. See [plugin messages](text.md#plugin-messages).
-
-## Host API
-
-Every engine exposes the same host API; the
-[Lua guide](plugins-lua.md#host-api) and the SDK guides map it to each
-language. The WIT spells names with hyphens (`set-language`), Lua with
-underscores (`set_language`).
-
-| Interface | Functions | Notes |
-| --- | --- | --- |
-| `players` | `list(server?)`, `get(target)`, `names(prefix?)`, `message`, `action-bar`, `title`, `tab-list`, `boss-bar`, `dialog`, `clear-dialog`, `menu`, `update-menu`, `close-menu`, `kick`, `transfer`, `broadcast`, `lookup`, `search`, `set-language` | See [Online players API](players-api.md). `target` is a name, a UUID or a connection id. Actions return whether the player was online and take [`text`](plugin-events.md#text). A `title-spec` has an optional title and subtitle (at least one) and times in ticks. `list` and `get` return a `player-info`, the [player table](players-api.md#player-tables). `lookup`, `search` and `set-language` are [the player directory](plugin-events.md#the-player-directory-and-languages). `menu`, `update-menu` and `close-menu` show [inventory menus](menus.md), whose events come back through the `menu` hook. |
-| `store` | `get`, `set`, `delete`, `increment`, `list(namespace, prefix)` | The durable [store](host-services.md#persistent-state) the configuration script uses too. Namespaces are private: `plugin.<name>.<namespace>`, which the script's `rift.store` cannot read or write. Each plugin has its own quota, 4096 entries and 1 MiB unless [`extensions.storage.quota`](host-services.md#limits-and-quotas) sets another. |
-| `permissions` | `has`, `set`, `add-group(uuid, group, expires-at?)`, `remove-group`, `groups`, `list-groups`, `meta`, `set-meta` | Rift's [permission store](permissions-lua.md#persistent-plugins): user nodes, group memberships (until `expires-at` Unix seconds when given, for a rank that runs out) and meta values with contexts and expiry, checked in the player's current contexts. |
-| `bus` | `publish`, `request(subject, payload, timeout_ms)`, `subscribe(subject, queue_group?)`, `unsubscribe`, `stream-publish` | Messages arrive through the `message` hook. At most 256 subscriptions; requests wait at most 60 s. |
-| `servers` | `create`, `remove`, `start`, `stop`, `download`, `control(operation, payload_json)` | The same `rift.control.*` operations as the bus, awaiting the reply (at most 60 s). |
-| `timers` | `every(ms)`, `after(ms)`, `cancel(handle)` | Ticks arrive through the `timer` hook. At least 10 ms; at most 1024 timers. |
-| `log` | `log(level, message)` | Rift's log, prefixed with the plugin name, and the plugin's [log tail](plugin-operations.md#logs). Control characters are replaced. |
-| `background` | `defer()`, `resolve(ticket, decision)`, `run(payload)`, `is-worker()` | [Background work](plugin-events.md#background-work). |
-| `meta` | `name`, `version`, `data-dir`, `config-dir`, `clock`, `time`, `api` | `data-dir` and `config-dir` are guest paths (`/data`, `/host` for WebAssembly). `api` is the contract version of the host, such as `0.3.0`. |
-| `text` | `render(text, language?)`, `plain`, `to-legacy`, `to-mini` | What [`rift.text`](text.md#rifttext-in-lua) does in Lua. Each converts [`text`](plugin-events.md#text) with markup, legacy codes and [messages](text.md#plugin-messages) resolved, the plugin's own by unqualified key, in `language` (a tag such as `de` or `de_de`) or the default, and returns compact JSON, the words, `§` codes or markup. An invalid text or language is the error. It works in `init`, `reload` and background workers, so `init` can check a template from the configuration. |
-
-Calls that wait (bus requests, server operations, store writes) block only the
-plugin's own thread. Persistent plugins get no per-call budgets beyond their
-deadlines.
-
-## Plugins in a cluster
-
-In a [cluster](clustering.md) of several proxies every peer loads every
-plugin and runs its own instance. Session events (login, chat, commands,
-joins) arrive on the peer that holds the session, so plugin code sees each of
-them once. What differs from a single Rift:
-
-- **In-memory state is per peer.** A counter, cache or list a plugin keeps in
-  memory holds only what its own peer saw. Keep network-wide state in the
-  [store](host-services.md#persistent-state), which the cluster replicates,
-  or on the bus.
-- **Jobs.** `rift.every` jobs (in the configuration script and Lua plugins)
-  run on the leader only by default (`scope = "cluster"`); `scope = "peer"`
-  runs them everywhere. `rift.timers.*` and the WebAssembly `timers`
-  interface tick on every peer: the contract has no scoped timer yet, so a
-  WebAssembly job that must run once takes a lease instead.
-- **Work that must run once** takes a lease: `rift.cluster.lease(name,
-  ttl_ms)` returns a fencing token on at most one peer at a time ([leases in
-  a cluster](host-services.md#leases-in-a-cluster)). The leases are
-  available to the configuration script and Lua plugins; WebAssembly plugins
-  cannot reach them yet.
-
-A plugin whose author checked these points declares it in `plugin.toml`:
-
-```toml
-cluster = true
+```lua
+return function(prefix, name)
+    return prefix .. ", " .. name .. "!"
+end
 ```
 
-Every plugin loads with or without the declaration, so existing plugins keep
-working. In a cluster, persistent plugins without it are flagged: `rift check`
-warns about each one, and the plugin status in `rift admin plugins list`,
-`GET /api/plugins` (`cluster_warning`) and the dashboard's Plugins view says
-"not declared cluster-aware". The flag is advice for the operator, not a
-refusal. A single Rift never shows it.
+The entry point `plugins/welcome/init.lua` can register callbacks directly
+or return an API to the caller. This example registers a callback and a
+command when the configuration calls `enable`.
 
-## Trust model
+```lua
+local rift = require("rift")
+local greeting = require("welcome.greeting")
+local players = require("rift.players")
 
-Persistent plugins are trusted code, like a Velocity or BungeeCord plugin jar.
-Install only plugins you would run as Rift's user.
+return {
+    enable = function(prefix)
+        rift.on("join", function(p)
+            players.message(p.uuid, greeting(prefix, p.name))
+        end)
+        rift.command("online", function()
+            return tostring(players.count()) .. " online"
+        end)
+    end,
+}
+```
 
-> [!WARNING]
-> A persistent Lua plugin can open any file Rift can, run programs through
-> `io.popen` and use the network. With `lua.ffi = true` or
-> `lua.native_modules = true` it runs native code in Rift's address space and
-> can crash or corrupt the proxy.
+`rift.plugin("welcome")` runs `plugins/welcome/init.lua` once per Lua
+generation. A plugin name has 1 to 128 ASCII letters, digits, underscores
+or hyphens. A dotted module name such as `welcome.greeting` maps to
+`lua/welcome/greeting.lua` or `lua/welcome/greeting/init.lua`. The loader
+tries the configuration directory first, then each loaded plugin's
+`lua/` directory in registration order. A module or plugin receives its
+name as `...`. Returning no value yields `true`. A returned `false` from
+a regular module requests a fresh load on the next import.
 
-- **WebAssembly isolates memory, not privilege.** A WebAssembly plugin cannot
-  touch Rift's memory, and a trap ends only its own instance. No grant lets it
-  change code Rift runs: `host` is read-only, absolute grants may not cover the
-  compiled component cache or `plugins/`, and Rift loads a compiled component
-  only when it carries an HMAC under a per-install secret
-  (`local/plugincache/key`, mode 0600, created on first use).
-- **A plugin can do everything its capabilities allow.** With full WASI
-  (`filesystem = ["host"]`, `network = true`, the whole environment) it can
-  read `rift.sqlite3` and the configuration with its secrets, fill the disk
-  through `data`, read every secret in the environment (Rift's own token
-  variables only when the manifest names them in `env`), or open ports.
-- **Every plugin can use the whole host API**: kick players, change
-  permissions, publish on the bus and start servers.
-- **Manifests restrict capabilities.** `filesystem = ["data"]`,
-  `network = false` and `env = []` (or a list of names) confine a WebAssembly
-  plugin to its own folder. The defaults are permissive. Lua honors `env` and
-  `network` for the Rift API only: it can write anywhere Rift can, the
-  component cache included, and `io.popen` starts programs with Rift's full
-  environment.
-- **Rift never downloads or auto-enables plugins.** A plugin runs only when its
-  folder is on disk and the configuration names it.
+Modules and plugins share globals and a module cache. Choose namespaced
+module names to avoid collisions. Only already loaded modules are available
+to running callbacks. The loader rejects cycles, paths that resolve outside
+the configuration directory, more than 16 nested imports, more than 64
+imported files and more than 1 MiB of imported source. The main file and
+individual imports are limited to 256 KiB each.
 
-## Why configuration code stays sandboxed
+Use [Lua configuration and callbacks](lua.md) for all hooks, command
+metadata, player operations, permissions, timers, messages and reload
+behavior. Install Lua plugins you trust with access to those APIs.
 
-`rift.lua` can be edited over HTTP by anyone holding a `config` token, through
-the [web dashboard](http.md) and `PUT /api/config`, and it is evaluated on
-every validation, save, reload and `rift check`. If configuration code could
-open files, load native libraries or keep state in the proxy, a token meant for
-editing routes would be a remote shell inside the proxy process.
+## Install a Wasm component
 
-So code that arrives through the configuration path never runs trusted. The
-script, its modules and script-mode plugin folders run in the restricted VM of
-[Lua configuration](lua.md#the-lua-environment), with a fresh state per
-callback, an instruction budget, a memory limit and a 50 ms deadline.
+Build the companion from the repository root with the same Gyr compiler
+as the proxy. The two executables must be siblings.
 
-Trusted code reaches Rift only when an operator copies a plugin folder into
-`plugins/` on the proxy host and the configuration names it. The configuration
-can enable, configure, reorder or remove an installed plugin, but cannot
-install or change one: the plugin folders are not part of the configuration
-source the web API edits.
+```sh
+make OUT=build build
+```
 
-> [!WARNING]
-> The sandbox does not make `config` a harmless grant. A `config` token can
-> also define [managed server](managed-servers.md) commands, which Rift runs as
-> processes, so grant it only to operators you would trust with a shell on the
-> host. Keep `plugins/` outside `template_storage` and every managed server
-> directory, so that `files` access cannot write plugin code either.
+The runner uses [Rift's WIT contract](../wit/rift-plugin.wit), package
+`rift:plugin@0.3.0`, and the Gyr WebAssembly Component Model implementation.
+A guest exports the complete `handler` interface and imports only the
+services it needs. Package the guest as a Wasm component. Rift embeds the
+trusted WIT at build time.
 
-## WebAssembly plugins
+Place the component below the configuration directory and declare it in
+`rift.lua`. The following example loads the
+[integration fixture](../components/tests/guard.wasm) when copied to
+`plugins/guard.wasm`. The fixture deliberately denies seven-character
+names and traps on nine-character names. Use it only on a test deployment.
 
-A WebAssembly plugin is a component built for `wasm32-wasip2` against world
-`plugin`. Rift runs it on Wasmtime, one instance per plugin on the plugin's
-thread (plus one per [background worker](plugin-events.md#background-work)).
-It links Rift's interfaces plus WASI 0.2, and `[capabilities]` decides which
-directories, network access and environment variables the instance sees.
+```lua
+return {
+    authentication = { allow_offline_hooks = true },
+    listeners = { public = "127.0.0.1:25565" },
+    backends = { lobby = "127.0.0.1:25566" },
+    routes = { public = "lobby" },
+    permissions = {
+        users = { Steve = { permissions = { ["guard.use"] = true } } },
+    },
+    components = {
+        guard = {
+            path = "plugins/guard.wasm",
+            config_json = "{}",
+            http = true,
+            allow = {
+                "players.message", "players.get", "players.names", "players.action-bar",
+                "players.menu", "players.dialog", "text.plain", "permissions.has", "timers.after", "log.log",
+                "bus.subscribe", "store.increment", "store.list", "store.get",
+                "store.set", "store.delete",
+            },
+        },
+    },
+}
+```
 
-The guides for [Rust](plugins-rust.md), [C](plugins-c.md) and
-[Go](plugins-go.md) cover building one.
-[The WebAssembly examples](../examples/plugins/README.md) describe the engine's
-limits (`[wasm]`), deadline interrupts, captured output and compilation cache.
+Run `./rift check rift.lua` before starting. The check links and
+initializes each component, validates its command registrations and shuts
+down the candidate. It does not fire timers, publish store changes, send
+player actions or open a listener. With this fixture, Steve can run
+`/greet` or its alias `/wave` to receive a reply. Completing `/wave to gu`
+offers `guard`. A ping to `guard.test` uses the guest's server-list reply.
 
-## Contract rules
+The fixture checks the exact inputs used by the integration tests. To try
+the screens, connect to `localhost` with a protocol 774 client. Run
+`/greet menu` and press the number key 7 while hovering over the stone in
+the third slot. For `/greet dialog`, check **Ready?** and click **Confirm**.
+Other input can deliberately trap this test guest.
 
-The WIT keeps guests in C and Go pleasant:
+A string entry such as `guard = "plugins/guard.wasm"` uses the defaults.
+A table accepts the following keys.
 
-- WASI 0.2 without `async`, `stream` or `future`.
-- No `resource` types: host-managed things are `u64` handles.
-- Plain records, variants and lists; configuration and free-form payloads are
-  JSON strings.
-- Every hook is an export with a default in each SDK.
-- Guests build against world `plugin`, which includes the WASI CLI imports;
-  world `core` is the same without WASI.
-
-Additions keep compiled components loading. Wasmtime matches interface versions
-on the `0.3` track, so a component built against `0.3.0` links against every
-later `0.3` host. An addition may bring new host functions, types and
-interfaces, but never changes an existing type or adds a case to an existing
-enum or variant, since exports are checked exactly.
-
-A host function a component calls needs a host that has it: such a plugin names
-the release in [`min_api`](#plugintoml), for example `min_api = "0.3.1"` for
-something 0.3.1 adds. Breaking changes move to the next minor version until
-1.0. A new hook is one, because a component exports exactly what `handler`
-lists. A Rift hosts one track: a 0.3 host loads only `api = "0.3"` plugins.
-
-## Moving from 0.2
-
-`rift:plugin@0.3.0` is 0.2.1 plus [inventory menus](menus.md): the
-`menu-event` record, `players.menu`, `update-menu` and `close-menu`, and the
-`menu` hook in `handler`. Nothing else changed, so the move needs no change in
-a plugin's source. Rift hosts with this contract load only `api = "0.3"`
-plugins, for every engine; a 0.2 manifest is refused with a pointer here, and
-a component built against 0.2 does not link.
-
-| Plugin | What changes |
+| Key | Meaning |
 | --- | --- |
-| `rift.lua` | Nothing |
-| Persistent Lua | `api = "0.3"` in `plugin.toml` |
-| WebAssembly | `api = "0.3"` in `plugin.toml`, the 0.3.0 SDK and a rebuild. Every SDK gives the `menu` hook a default, as it does for the other hooks |
+| `path` | Relative path to a regular `.wasm` file under the configuration directory, or `plugins/NAME/init.lua` with `trusted = true`. Entry files can be up to 16 MiB |
+| `version` | Optional label of up to 64 ASCII letters, digits or `-._+` used in inventory and events |
+| `config_json` | A UTF-8 JSON string of up to 64 KiB, default `"{}"`. Rift sends all bytes to the primary, background initializers and hot reloads |
+| `http` | Expose the guest's registered HTTP hook on `/ext` and `/api/plugins/NAME` to authorized operators. Defaults to `false` |
+| `background` | `false` by default. Set `true` for one worker or choose [worker count and queue capacity](#background-jobs) in a table |
+| `cluster` | Set `true` or `"aware"` when the plugin supports a separate instance on each peer. The default is `false` |
+| `allow` | Optional list of exact `interface.function` import names and [server control grants](#server-controls). Omitting it enables the default set. An empty table permits none |
+| `env` | Array of up to 16 environment variable names to pass through the plugin API |
+| `network` | Up to 16 exact HTTP method and URL pairs, or `true` for unrestricted host access |
+| `filesystem` | Up to 16 live [WASI directory grants](#filesystem-environment-and-network). Empty by default |
+| `hot_reload` | With `true`, send settings-only changes to `reload` on a running primary. Running background workers keep their startup settings |
+| `restart` | `"never"` (default), `"on-failure"` or `"always"` |
+| `restart_ms`, `restart_max_ms`, `restart_reset_ms` | Initial delay, maximum delay and stable run duration before resetting the delay. Defaults are 1000, 60000 and 60000 ms. Each accepts 1–600000 ms |
+| `timeout_ms` | Default runtime exchange limit of 1000 ms, configurable from 1 through 300000 ms |
+| `deadlines` | Table of individual deadlines in milliseconds, described below |
+| `on_failure`, `on_timeout` | `"deny"` by default. Choose `"continue"` to pass a failed or timed out decision to the remaining handlers |
+| `memory_limit_mb` | Per instance, default 256 MiB. Wasm accepts 0 through 4096. Zero allows the full 4 GiB wasm32 address space. The guest’s own memory maximum can be lower. See [LuaJIT heap limits](plugins-lua.md#trust-and-capabilities) for Lua |
+| `trusted`, `ffi`, `native_modules`, `jit` | [LuaJIT-specific settings](plugins-lua.md#trust-and-capabilities) |
 
-`min_api` starts again on the new track: a manifest that names a 0.2 version
-is refused, and a plugin that shows menus needs none, because every 0.3 host
-has them. The `text` interface, which needed `min_api = "0.2.1"`, is part of
-0.3.0.
+A component name uses 1 to 32 lowercase ASCII letters, digits, underscores
+or hyphens and starts with a letter or digit. Install up to 32 persistent plugins
+and up to 64 plugins total, including Lua folder plugins. Lua and Wasm command names and
+aliases must be unique. Unsupported imports, missing exports and unknown
+or duplicate allowlist entries fail validation. Prefer an explicit allowlist
+when installing third-party code.
 
-## Moving from 0.1
+The default set excludes permission edits (`permissions.set`,
+`permissions.add-group`, `permissions.remove-group`, `permissions.set-meta`),
+all `servers` calls, `bus.request` and `bus.stream-publish`. To enable any of
+them, list every import the component uses, including its ordinary imports.
+The two directory imports also require explicit grants. Grant only the
+capabilities the installed plugin needs.
 
-`rift:plugin@0.2.0` is 0.1.5 without its duplicates, plus background work, the
-player directory, languages, command aliases and the console. A 0.1 plugin
-takes this table and then [Moving from 0.2](#moving-from-02): today's Rift
-refuses a 0.1 manifest with a pointer to both sections, and a component built
-against 0.1 does not link.
+When clustering is enabled, Rift warns about each persistent plugin
+that has no cluster awareness declaration. The inventory includes
+`cluster_warning`. Declaring awareness clears the warning. It does
+not change placement. Use leader timers or leases when only one peer
+should perform an action.
 
-| 0.1 | 0.2 |
+## Filesystem, environment and network
+
+Run `rift check` to review each persistent plugin's runtime and grants.
+The report omits local paths, route URLs and environment values.
+The default Wasm environment is empty and has no filesystem preopens.
+To expose files, create a regular `plugins/NAME` directory under the
+configuration directory. Put settings in its `config` subdirectory.
+Rift creates `data` on demand. A component using just the directory
+imports and logging can declare the following entry in `components`.
+
+```lua
+files = {
+    path = "plugins/files/plugin.wasm",
+    allow = {"meta.data-dir", "meta.config-dir", "log.log"},
+    env = {"RIFT_FIXTURE_LABEL"},
+    network = {"GET https://example.org/rules.json"},
+}
+```
+
+* `meta.config-dir` grants a read-only WASI snapshot at `/config`.
+* `meta.data-dir` grants `/data`. The primary publishes file changes on
+  activation and after successful requests. A background process has a
+  read-only snapshot. `rift check` validates the initializer's output
+  paths and sizes without publishing its writes.
+* Each snapshot holds up to 256 entries and 4 MiB total, with a 1 MiB
+  per-file limit. Names must be portable UTF-8. Symbolic links and special
+  files are rejected. Keep data local to the plugin. Avoid editing a file
+  while it is running. Rift checks the full set of changed files before
+  publishing, then checks each destination again before modifying it.
+  A conflict stops the worker. Each file replacement is atomic. An I/O
+  error during publication can leave earlier files in the batch updated.
+* `env` names may use up to 63 ASCII letters, digits or underscores. Rift
+  sends selected values over the private pipe after starting the runtime.
+  Imports, paths, routes and environment values share the 65,535-byte
+  startup frame. Rift sends `config_json` separately. Avoid granting
+  access to administrative tokens.
+* `network` authorizes exact outbound requests from WASI HTTP and
+  `rift.http.request` in LuaJIT. Include the method, path and any query.
+  Use HTTPS, or HTTP to loopback for local services. Rift checks the
+  method and URL for every request. It does not follow redirects.
+  Requests and responses allow up to 32 KiB of body data and 32 headers.
+  Host, connection and framing headers are controlled by Rift. Only an
+  active instance can send a request. The caller's deadline still applies.
+
+### Live host access
+
+A Wasm component can opt into live WASI preopens. For example,
+`filesystem = {"data", "/srv/rift/uploads"}` makes both directories
+available to the primary and every worker. Choose each grant carefully.
+
+| Grant | WASI path | Access |
+| --- | --- | --- |
+| `"data"` | `/data` | Read and write the plugin's own data directory directly, replacing its snapshot |
+| `"host"` | `/host` | Read the entire Rift configuration directory, including any secrets and other plugins' files |
+| An existing absolute directory | The supplied path | Read and write this directory and its descendants. It must stay outside the plugin installation and cannot contain the configuration root |
+
+Live preopens reflect concurrent changes. They permit reads during
+initialization and writes only after activation. Writes are immediately
+visible and cannot be rolled back if a later call fails. Avoid sharing a
+writable directory with untrusted processes. Rift rejects parent traversal
+and symbolic links under a preopen.
+
+`network = true` allows arbitrary HTTP and HTTPS destinations through
+the request API. For Wasm it also enables real WASI DNS, TCP and UDP
+sockets, including listening for incoming connections. This exposes
+private services reachable from the proxy. Use exact routes when a
+plugin needs only a few HTTP operations. The default WASI socket
+environment stays isolated from the host network.
+
+Files and environment variables stay local to each peer. Use the private
+store for small values that need replication.
+
+## Component lifecycle and services
+
+Each component has one persistent primary process and can opt into a
+pool of background processes. Each runs `rift-component` with a cleared
+environment and private pipes. The runner serializes calls to each
+instance. A Wasm invocation has at most five million instructions and 4096
+host callbacks. Growing linear memory also uses this budget, at one unit
+per 64 new bytes plus one per byte moved. A single call requesting 320 MiB
+of growth will exhaust its budget even with a larger memory limit.
+With the default one-second exchange deadline the runner
+allows 900 ms for guest execution and imports. The proxy allows
+five seconds for initialization and one second per subsequent exchange
+by default. A deployment with distributed configuration or durable cluster
+storage allows at least 5.5 seconds by default for replicated operations.
+
+Each persistent plugin can queue 1024 calls in addition to its active
+callback and deferred decisions. A full queue drops observers and applies
+`on_timeout` immediately to player decisions. Other plugins continue
+accepting work. Rift reserves additional space for close notifications
+from all open menus. Player calls wait up to one
+second by default. Status and completion queries have a 250 ms deadline.
+A call's deadline includes the time spent waiting in its queue. Set
+`deadlines = {login = 1500, command = 500, work = 3000}` to override
+individual limits. The keys `route`, `login`, `initial_server`,
+`before_transfer`, `chat`, `command`, `kick`, `status`, `suggest`, `reload`
+and `shutdown` accept 1–10000 ms. The keys `http` and `init` accept
+1–60000 ms. The `work` deadline accepts 1–300000 ms and defaults to
+30000 ms. The proxy checks player, server and UI arguments before acting
+on them.
+
+The guest's `init` returns the commands and hooks to register. Register
+only events the guest needs. An empty hook list enables ordinary events.
+Chat, kick, HTTP and generic events require explicit registration.
+
+| Group | Exports |
 | --- | --- |
-| `api = "0.1"` | `api = "0.2"`; rebuild WebAssembly components against the 0.2 SDK |
-| `message`/`message-json`, `action-bar`/`-json`, `kick`/`-json`, `broadcast`/`-json` | one function each, taking `text` (`plain` or `json`) |
-| `title` and `title-json`, `title-spec` and `title-json-spec` | `title` with a `title-spec` of optional `text` title and subtitle |
-| `action` (export `handler`) and `decision` (export `decisions`) | `decision`, with `deny(text)` and `message(text)` |
-| exports `styled` (`rich-suggestion`, `rich-status-override`) | `suggestion.tooltip` and `status-override.motd`, `version`, `sample` are `text` |
-| exports `dialogs`, `decisions`, `styled`, `chat`; worlds `plugin-chat`, `core-chat`, `optional*`, `base` | everything is in `handler`; worlds `plugin` and `core` |
-| exporting `chat` registers for chat | list the `chat` hook; `kick` is a hook for components too |
-| `players.visible-to(target)`, `players.locale(target)` | fields of `player-info`, with `ip`, `properties` and `language` |
-| `permissions.add-group(uuid, group)` | `add-group(uuid, group, expires-at?)` |
-| `command-spec { name, permission, suggest }` | plus `aliases` and `console` |
-| `context` | plus `language` and `console` |
+| Routing and admission | `route`, `status`, `login`, `initial-server` |
+| Session | `join`, `before-transfer`, `after-transfer`, `disconnect`, `kick` |
+| Player input | `command`, `suggest`, `chat`, `menu`, `dialog` |
+| Operator extensions | `command` with console enabled, `http` |
+| Background notifications | `message`, `timer`, `event` |
+| Background jobs | `work-init`, `work`, `job-done` |
+| Lifecycle | `init`, `reload`, `shutdown` |
 
-Persistent Lua plugins only change `api` in their manifest: the `rift` API
-kept its functions and gained the new ones ([Lua](plugins-lua.md)).
-`ctx.api_version` and `rift.api_version` are now always 3.
+Join, after-transfer and disconnect callbacks receive a snapshot of the
+session in their plugin's queue. The player's session can continue or
+close while a plugin handles the notification.
 
-The configuration script's `extensions.api_version` (1, 2 or 3) no longer
-selects anything: every script has the whole API. The field is still accepted
-and ignored, so existing configurations load unchanged.
+A component command or alias starts with a lowercase ASCII letter or digit
+and can also contain hyphens and underscores. Each name is at most 32 bytes.
+A command may have up to 16 aliases. All plugins share the same 64-name
+limit and the same reserved names as [Lua commands](lua.md#player-commands).
+Rift checks permissions before calling `command` or `suggest`. Both callbacks
+receive the canonical command name even for an alias.
+
+Use `fixed`, `players` or `servers` for standard completion. A `dynamic`
+registration requires the `suggest` hook. It receives the argument text,
+the current word and the one-based argument position. Each list can contain
+up to 1,024 entries of 1 to 256 UTF-8 bytes each, with no control characters.
+Rift filters by prefix ignoring ASCII case and sends up to 100 matches
+after removing exact duplicates. Fixed entries are sorted by name.
+Dynamic entries keep the callback's order.
+
+Optional tooltips can be literal strings of 1 to 256 UTF-8 bytes or text
+components of up to 32 KiB of JSON. Rift renders them in the player's
+language. If the reply exceeds the client's frame limit, Rift sends the
+matching entries without tooltips.
+
+A component that registers `chat` receives messages and unhandled commands on their way to
+the backend. Built-ins and registered commands bypass this hook.
+
+The `status` hook receives a ping with the selected backend when available,
+the public online count, capacity and maintenance state. Return `none` to
+continue or supply a patch to answer locally. Missing fields inherit the
+selected [server-list settings](server-list.md) or Rift defaults. The
+[Lua status limits](lua.md#server-list-responses) apply to components too.
+
+The `event` export receives local producer notifications. Filter on the
+`subject` field before parsing `payload-json`. For example,
+`rift.events.players` carries a player's join, switch and leave events,
+and `rift.events.plugins` carries plugin lifecycle changes. These callbacks
+need no subscription. Broker publications, remote deliveries and replay
+cannot inject local events. Use `message` for subscribed data. The queue
+holds 128 notices of up to 20 KiB of payload each. A slow observer may
+miss notices. The operator inventory reports `event_drops`. Rift discards
+pending events for retired observers.
+
+Lua decisions run before component hooks. A Lua login redirect still passes
+through the component admission checks. A component returning `continue`
+leaves the decision to the remaining handlers. Text decisions are limited
+to 1024 encoded bytes. A command may reply, transfer, queue or leave a
+queue. A registered command consumes the input even on `continue`. Client
+UI responses return to the component that opened the screen.
+
+| Import interface | Available functions |
+| --- | --- |
+| `players` | `get`, `list`, `names`, `lookup`, `search`, `set-language`, `message`, `kick`, `transfer`, `broadcast`, `action-bar`, `title`, `tab-list`, `boss-bar`, `menu`, `update-menu`, `close-menu`, `dialog`, `clear-dialog` |
+| `permissions` | `has`, `meta`, `groups`, `list-groups`, `set`, `add-group`, `remove-group`, `set-meta` |
+| `store` | `get`, `set`, `delete`, `increment`, `list` |
+| `bus` | `publish`, `subscribe`, `unsubscribe`, `request`, `stream-publish` |
+| `servers` | `create`, `remove`, `start`, `stop`, `download`, `control` |
+| `timers` | `after`, `every`, `cancel` |
+| `text` | `render`, `plain`, `to-legacy`, `to-mini` |
+| `meta` | `name`, `version`, `api`, `clock`, `time`, `data-dir`, `config-dir` |
+| `log` | `log` |
+| `background` | `run`, `is-worker`, `defer`, `resolve` |
+
+`meta.version()` returns the Rift release. `meta.api()` identifies the WIT
+contract. See [text conversion](text.md) for MiniMessage output.
+
+Only an active primary can edit permissions or manage servers. Permission
+changes use the [configured permission store](permissions.md) and identify
+the component in the audit log. Any serving proxy can submit a replicated
+edit. The component receives a successful result after local application.
+Check the change log before retrying a request with an uncertain outcome.
+The JSON `servers.control` interface accepts specific
+[operations and grants](#server-controls).
+
+`bus.request` waits for the first binary reply from a separate responder.
+Specify 1 through 60000 ms. The callback or job deadline still applies,
+and Rift reserves at least 100 ms for returning to the guest. For long
+waits, use a background worker with a sufficient `deadlines.work` budget.
+A primary cannot wait on its own subscription. The [network API](messaging-subjects.md#network-api)
+is the only built-in service available through this import. For both
+`bus.request` and `bus.publish`, a restricted import list must also grant
+`players.get` for `rift.network.player`, `players.list` for
+`rift.network.players` or `players.transfer` for `rift.network.connect`.
+
+An active component with `bus.publish` can report
+[server state](messaging-subjects.md#server-state) for any registered
+local backend. Include the backend name in the JSON `server` field. This
+can change the game's own drain flag. The default imports include
+`bus.publish`, so use an explicit allowlist that omits it if the plugin
+should have no such authority.
+
+`bus.stream-publish` requires exactly one matching [stream](messaging.md#retained-streams).
+It returns the committed sequence. Check the stream before retrying a
+timeout as a write may already have committed.
+
+Call `bus.subscribe` from `init` or from a running plugin that registered
+the `message` hook. Each plugin may hold 256 subscriptions and 1024
+timers. Unsubscribing or cancelling releases a slot immediately. Wasm
+repeating timers have a minimum interval of 10 ms. At capacity, a Wasm
+timer returns an inactive handle and a LuaJIT timer raises an error. Ordinary private pipe frames hold up to 65,535 bytes.
+Menu definitions and patches can carry up to 256 KiB of JSON in a
+separate payload. Filter large player lists by server. The directory supplies
+joined identities and connection details, including the `visible-to` node
+for hidden players. Check that node before sharing a name with another
+player. `players.get` and `players.list` include authenticated profile
+properties with their optional signatures. Offline profiles have none.
+
+The directory includes online players on connected peers. The sending
+peer resolves [plugin messages](text.md#plugin-catalogs) in each
+recipient's language. The session owner encodes the resulting components
+in the client's protocol. Menu and dialog events return to the component
+that opened the screen, even if the session owner has no copy of that
+component. Restarting a component retires the screens it opened.
+
+Use `players.lookup` with a name or UUID for a remembered player, including
+one who has left. `players.search` takes a case-insensitive name prefix
+and a limit of 1 through 100. Results put the most recent records first.
+Grant these imports only to components you trust with player history,
+including last IP addresses. With tracking disabled, lookup returns
+`none`, search returns no records and language changes return `false`.
+
+`players.set-language` saves a preference by name or UUID. Tags support
+up to 32 ASCII letters, digits, hyphens and underscores. Pass `none` to
+use the client locale again. `player-info.locale` keeps the reported
+client locale, while `player-info.language` and `context.language` carry
+the effective choice. The [Rust example](plugins-rust.md) demonstrates
+both settings. Only an active primary instance may change preferences.
+
+The proxy mediates private store calls from primary and background
+processes. Initialization stages writes and checks the original state before
+activation. A corrupt store fails startup without overwriting its contents.
+
+- A standalone proxy with an [instance database](database.md) keeps private
+  stores in that database, including them in database copies and standby
+  takeover. This also applies when the main Lua store is in memory or a file.
+  On first activation, an existing `.rift-NAME.store` file is imported if
+  the database has no store for that name. Rift leaves the old file untouched.
+  Once an owner has SQL data, its database copy takes precedence.
+- Without an instance database, a standalone proxy writes `.rift-NAME.store`
+  beside the configuration. Protect these files and include them in backups.
+- A [persistent cluster](shared-data.md) replicates private stores across
+  peers. Use a cluster backup to retain them.
+
+Each store defaults to 4,096 records and 1 MiB. You can raise either limit
+up to 1,048,576 records or 1 GiB per owner. Configure defaults and per-plugin
+overrides in [storage.quota](host-services.md#persistent-state).
+Keys and fully qualified namespaces use 1 to 128 UTF-8 bytes, including
+the automatically added `plugin.NAME.` prefix on namespaces. Values are
+binary-safe and may contain up to 65,536 bytes. Increment uses signed
+decimal integers between −9,007,199,254,740,991 and 9,007,199,254,740,991.
+List returns matching keys in byte order. Narrow the prefix for large
+results so they fit the guest's memory and callback deadline. Wasm list
+results must also fit the 64 MiB I/O limit, including list descriptors.
+
+On a [persistent cluster](shared-data.md#confirming-changes), wait for
+all voters, learners and witnesses to upgrade and connect before deploying
+a plugin that needs larger stores. The leader activates extended storage
+automatically once all members support it.
+
+## Server controls
+
+An active primary with `servers.control` can submit an operation and a
+JSON object of up to 8 KiB. Inventory calls return JSON. Lifecycle calls
+return the same text receipt as the operator command. A refused operation
+returns an error. For a console or HTTP call the authenticated operator
+also needs the corresponding admin rights. For example, `nodes` needs
+the plugin's `servers.control` grant and the operator's `servers`
+permission. The operator's `read` permission suffices for `status`.
+
+| Operation | Fields | Additional `allow` entries |
+| --- | --- | --- |
+| `servers`, `groups`, `templates`, `nodes` | None | None |
+| `status` | Optional [filter and page settings](messaging-subjects.md#control-subjects) | `players.list` for connection rows and paging. Otherwise `connections` is null |
+| `create`, `group-start`, `group-stop` | `group`, optional `peer` | `servers.create`, `servers.start` or `servers.stop` respectively |
+| `start`, `stop`, `remove` | `name` | The matching direct grant, such as `servers.start` |
+| `restart` | `name` | `servers.start` and `servers.stop` |
+| `download`, `sync` | `template` and optional boolean `refresh`, or `source` for sync | `servers.download` |
+| `drain` | `backend`, boolean `enabled` | `servers.drain` |
+| `maintenance` | Boolean `enabled` | `servers.maintenance` |
+| `transfer` | `backend`, either `target` or numeric `connection_id` | `players.transfer` |
+| `reload` | None | `servers.reload` |
+| `plugins` | `action` defaults to `list`. Supply `name` for `status`, `logs` or `restart` | None for list or status. Use `servers.plugin-logs` for logs or `servers.plugin-restart` for restart |
+| `cluster` | `command` defaults to `status`. Optional `args` contains individual strings | None for status or members. Use `players.list` for players and `servers.cluster` for membership, verification or leadership changes |
+
+Use `allow = {"servers.control", "servers.drain"}` to let a plugin
+inspect the fleet and drain a backend. An operator invoking both calls
+needs `servers` and `drain` permissions. The action grants apply inside
+`servers.control`. Guests use the existing import for all these operations.
+The direct create, start, stop, remove and download imports still need
+only their respective grants.
+
+Maintenance, drain, transfer, reload and plugin restart return `true`
+when accepted. A queued transfer, reload or restart can invoke hooks on
+the calling plugin. The host returns the receipt first so the plugin can
+finish its callback. Check status or watch events to confirm completion.
+
+## Operator commands and HTTP
+
+Set `command-spec.console` to allow a command and its aliases through
+`rift admin plugins run COMMAND [args]`. The operator needs the `execute`
+grant. The command context has `console = true`, the authenticated actor
+in `name`, a zero connection ID and an empty UUID. The canonical command
+and arguments are populated. Player permission nodes apply to in-game
+invocations. Return `continue`, `message` or `deny` for a console call.
+
+For HTTP, list the `http` hook in the guest registration and set
+`components.NAME.http = true` in the configuration. Two routes can call
+that hook. Both pass the method, path, raw query without `?`, UTF-8 body
+and a `context-json` object with the operator's `actor` name and the
+installed `plugin` ID.
+
+| Route | Grant | Path and headers | Request and response limits |
+| --- | --- | --- | --- |
+| `/api/plugins/NAME/path` on admin or web | `http` | Suffix `/path`, empty header list | GET or POST, 32 KiB each, plain text or JSON response |
+| `/ext` and `/ext/...` on web | `extensions` | Full path, filtered lowercase header pairs | Any method, 256 KiB each, UTF-8 response with a valid MIME type |
+
+Only [web extensions](http.md#web-extensions) receive an `operator` object
+and network status in `context-json`. Check for that object when deciding
+which routes to serve. A named request can have a suffix starting with
+`/ext`. Return `none` for unrecognized paths. This gives a 404 for a named
+request and passes a web extension request to the next registered plugin.
+Rift tries the configuration's `on_http` first, then enabled plugins in list
+order. Returning a response, even a 404, stops the chain.
+
+For the test guest, `rift admin plugins run wave hello` returns `hello`.
+Use `rift admin plugins http GET guard /ctx` to see the caller context
+and `rift admin plugins http GET guard /events` to see the latest local
+player event. Restarting the instance resets its in-memory event record.
+With a web listener, `GET /ext/wasm/context` shows the additional web
+context when earlier handlers decline.
+
+## Background jobs
+
+Set `components.NAME.background = true` to launch a separate instance for
+work that can finish after the current hook returns. Include
+`"background.run"` in the import allowlist when the component uses it.
+Rift runs `work-init` with the same configuration JSON during startup,
+validation and component restart. A failed initialization rejects startup.
+
+Set `background = {workers = 4, capacity = 128}` to run a pool. Choose
+1–16 processes and 1–1024 waiting jobs. The defaults are one process
+and 1024 waiting jobs. Each worker may run one additional job. Completed
+results wait separately for the primary to process them. A backlog of
+1024 results pauses workers until the primary catches up. A full
+queue, a disabled pool or a pool with no running workers returns an
+error to the submitter. Each outstanding payload consumes memory, so
+choose a lower capacity for large jobs.
+
+The primary calls `background.run(bytes)` with up to 4 MiB of binary
+data. A successful submission returns a handle scoped to that component.
+Workers pick up queued jobs in submission order and call `work`. Jobs
+can finish out of order when several workers run. The primary receives
+the handle and the result through `job-done`, serialized with other
+callbacks. Output can be up to 4 MiB, including an application error.
+
+Workers have separate memory. A worker can check `background.is-worker()`
+and use permitted logging, metadata, text conversion and permission
+queries. Active jobs can use the owner's private store and authorized
+network and bus requests. Player actions, permission edits, subscriptions,
+timers and further job submissions belong to the primary.
+
+A trap or missed deadline stops the affected worker and reports an error
+for its current job. Other workers continue. Accepted jobs keep their
+place in the queue while a worker is restarting. If every worker stops
+and no retries remain, the primary receives errors for the queued jobs
+and continues serving other callbacks. With `restart = "never"`,
+use `plugins restart NAME` to restart the primary and pool. An unchanged
+plugin keeps its workers and pending jobs on reload. A replacement discards
+pending work and cannot receive old completions.
+
+The [job fixture](../components/tests/jobs.wasm) illustrates the callback
+sequence. For a test deployment, give it `http = true`, `background = true`
+and an allowlist containing `background.run`, `background.is-worker` and
+`players.message`. The last import tests that worker code cannot send
+player messages. POST a short text body to `/api/plugins/jobs/work`.
+The response carries the handle. Read `/api/plugins/jobs/id` and
+`/api/plugins/jobs/result` for the latest completion.
+
+## Deferred decisions
+
+The primary can call `background.defer()` once during `login`,
+`initial-server`, `before-transfer`, `chat`, a player's `command`, or
+`kick`. Keep the ticket and return a valid decision such as `continue`.
+Rift ignores that return value while the ticket is outstanding. Each
+component may hold up to 4096 tickets. Timers work with or without a job
+worker. A timeout, restart, replacement or shutdown invalidates the ticket.
+Reloads that keep the same plugin instance preserve its pending decisions.
+
+Call `background.resolve(ticket, decision)` on the same primary, for
+example from `timer` or `job-done`. If submitting a job fails, resolve
+immediately from the original hook. The decision must be valid for the
+original event. A successful answer consumes the ticket. Duplicate, stale
+or expired tickets return `false`. A guest trap, restart or missed
+deadline fails the request closed by default. The hook deadline includes
+time spent in the request queue. The [Go example](plugins-go.md) demonstrates
+how to pair job handles with decision tickets.
+
+## Operations and recovery
+
+Reload `rift.lua` to add or remove a persistent plugin or replace its
+executable. On reload, Rift reserves changed HTTP and metrics listeners
+before starting replacement plugins. A busy port leaves the old plugins
+and their stores untouched. The proxy validates registrations and aliases
+before switching dispatch. Existing players can use the new commands. A
+failed candidate leaves the previous registrations available. Unchanged
+instances keep their state, subscriptions, timers and pending jobs.
+
+A settings change normally starts a fresh process. With `hot_reload = true`
+only a change to `config_json` calls the current primary's `reload` hook.
+Each background worker keeps the settings it received at startup. A worker
+started after the reload commits receives the new settings. Pass values
+that must change immediately in the job payload, or restart the plugin to
+refresh every worker.
+Validate settings before mutating live state. Rift can reject a reload but
+cannot undo an external effect performed by trusted code. An executable
+change, a changed import grant or changed worker options starts a new
+process. Rift fingerprints files by content. For a plugin directory it
+includes required modules and configuration files, excluding `data/`,
+`messages.toml` and dot files. Request a configuration reload after
+changing files that the configuration watcher does not track.
+
+A trap, missed worker deadline or unexpected child exit affects only that
+plugin. Failure handling applies to its registered decisions. Status
+requests fall back to the ordinary response and completions return no
+suggestions. Set `restart` to control automatic recovery.
+
+| Policy | Runtime failure | Restart initialization fails |
+| --- | --- | --- |
+| `never` | Wait for an operator | Wait for an operator |
+| `on-failure` | Restart automatically | Stop retrying |
+| `always` | Restart automatically | Retry with backoff |
+
+A new or replacement worker must initialize successfully before it can
+join the live set. Invalid registrations and changed executables require a
+configuration reload. Automatic retry starts after `restart_ms`, doubles to
+`restart_max_ms`, and resets after a run of `restart_reset_ms`. Manual
+restart bypasses the delay. The supervisor checks file fingerprints and
+the existing hooks, aliases, permissions and completions on restart. It
+preserves the private store, resets guest memory and timers, closes that
+plugin's screens and drops its pending screen actions. The operator service
+serializes restarts with configuration changes.
+
+```sh
+rift admin plugins
+rift admin plugins status guard
+rift admin plugins logs guard
+rift admin plugins restart guard
+```
+
+The authenticated `GET /api/plugins` endpoint lists registrations, timers
+and worker status. Use `POST /api/command` with `plugins status NAME` to see
+hooks, commands and grants, `plugins logs NAME` for the latest 200 diagnostic
+lines and `plugins restart NAME` to restart a process. Log lines include
+Wasm stdout and stderr plus explicit plugin logs. Rift keeps up to 300
+encoded bytes per line in memory. Treat log access as sensitive.
+The lifecycle feed `rift.events.plugins` reports `started`, `reloaded`,
+`restart_requested`, `restarting`, `failed` and `stopped`. Each message
+carries `plugin`, `version` and `restarts`. A request includes the actor and
+a failure includes the reason.
+
+The Prometheus endpoint reports `rift_plugin_up` and
+`rift_plugin_restarts_total` by plugin. Inspect `rift_plugin_calls_total`
+by plugin, hook and outcome. Waited calls report `ok`, `error` or
+`timeout`. Observer admission reports `queued` or `dropped`. The
+`rift_plugin_call_seconds` histogram includes queue and deferred decision
+time for waited calls and measures `work` and `job-done` separately.
+
+## Test and regenerate the fixtures
+
+Run the tests with the built executables together. All checked-in
+components are ready to use and need no SDK or external WebAssembly runtime.
+
+```sh
+python3 tests/script_gyr.py --binary ./rift
+python3 tests/script_gyr_components.py --binary ./rift
+python3 tests/plugins_persistent.py --binary ./rift
+```
+
+For a quick check on any supported host, pass `--smoke` to the second
+command. It starts the worker, checks a status response and login decisions,
+runs a command and shuts the proxy down through the operator API.
+
+After changing the [guard](../components/tests/guard.wat),
+[job](../components/tests/jobs.wat) or [host](../components/tests/host.wat)
+fixture, regenerate the binaries with
+`wasm-tools` from the repository root.
+
+```sh
+mkdir -p build/jobs-wit
+cp -R wit/. build/jobs-wit/
+cp components/tests/http.wit build/jobs-wit/deps/
+cat >> build/jobs-wit/rift-plugin.wit <<'WIT'
+world networked {
+  include core;
+  import wasi:http/types@0.2.12;
+  import wasi:http/outgoing-handler@0.2.12;
+}
+WIT
+wasm-tools component embed wit components/tests/guard.wat -w core -o build/guard-core.wasm
+wasm-tools component embed build/jobs-wit components/tests/jobs.wat -w networked -o build/jobs-core.wasm
+wasm-tools component embed wit components/tests/host.wat -w plugin -o build/host-core.wasm
+for guest in guard jobs host
+do
+    wasm-tools component new "build/$guest-core.wasm" | wasm-tools strip -a -o "components/tests/$guest.wasm"
+    wasm-tools validate "components/tests/$guest.wasm"
+done
+```

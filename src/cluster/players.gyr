@@ -1,0 +1,590 @@
+// A full snapshot replaces one peer's rows atomically. Gaps during a
+// disconnect are repaired on the next authenticated session. Actions
+// address the original session ID as well as the UUID.
+use auth
+use bus
+use bytes
+use config
+use control
+use managed
+use mem
+use os.sys
+use permissions
+use players
+use presentation
+use str
+use str.utf8
+use wire
+
+pub struct Remote {
+    pub name: [u8; ..16], pub uuid: [u8; 16], pub backend: [u8; ..32],
+    pub peer: usize, pub protocol: i32, pub ip: [u8; ..47], pub port: u16,
+    pub id: u64, pub locale: [u8; ..32], restriction: usize, revision: u64,
+    pub online: bool, slot: usize, extra: usize, rank: bool,
+}
+
+const EMPTY: Remote = Remote { name: [], uuid: [0; 16], backend: [], peer: 0, protocol: 0, ip: [], port: 0, id: 0,
+    locale: [], restriction: 0, revision: 0, online: false, slot: 0, extra: 0, rank: false }
+
+// Keep an authenticated snapshot in its compact wire representation, so
+// e.g. a public player never reserves a 256-byte restriction. Locations
+// carry four separate hash chains. The first matching server entry holds
+// the number of sessions on it. Links are local to one peer's snapshot.
+const BY_NAME: usize = 0
+const BY_UUID: usize = 1
+const BY_CONNECTION: usize = 2
+const BY_SERVER: usize = 3
+struct Location { offset: u32, heads: [u16; 4], next: [u16; 4], total: u16, visible: u16 }
+const OUTSIDE: Location = Location { offset: 0, heads: [0; 4], next: [0; 4], total: 0, visible: 0 }
+static var DIRECTORY: Option<mem.Rows<u8>> = None
+static var LOCATIONS: Option<mem.Rows<Location>> = None
+static var REMOTE_BASE: [usize; bus.PEERS + 1] = [0; bus.PEERS + 1]
+static var LAST_ROUTE: usize = 0
+static var PRIVATE_ROWS: usize = 0
+static var PRIVATE_BY_PEER: [usize; bus.PEERS] = [0; bus.PEERS]
+static var REMOTE_COUNTS: [usize; bus.PEERS] = [0; bus.PEERS]
+static var REMOTE_REVISION: [u64; bus.PEERS] = [0; bus.PEERS]
+static var PLAYER_EPOCH: u64 = 0
+static var REMOTE_EPOCH: [u64; bus.PEERS] = [0; bus.PEERS]
+
+fn take_directory() -> mem.Rows<u8> {
+    let owned = DIRECTORY
+    DIRECTORY = None
+    match owned { Some(rows) => rows, None => mem.rows<u8>() }
+}
+
+fn take_locations() -> mem.Rows<Location> {
+    let owned = LOCATIONS
+    LOCATIONS = None
+    match owned { Some(rows) => rows, None => mem.rows<Location>() }
+}
+
+fn start_directory() {
+    var seed: [u8; 8] = [0; 8]
+    sys.random(&mut seed)
+    PLAYER_EPOCH = bytes.get_u64be(&seed, 0).max(1)
+}
+
+// Accepted sockets, player hooks and admin records use the same number.
+// Keep it representable exactly by JSON clients. The compact epoch tag is
+// for diagnostics only. A peer action still checks the full 64-bit epoch.
+pub fn connection_id(sequence: u64) -> u64 {
+    let mask: u64 = (1 << 37) - 1
+    let counter = (sequence.max(1) - 1) % mask + 1
+    if LIVE.name.len() == 0 { return counter }
+    ((local_allocation() as u64) << 45) | ((PLAYER_EPOCH & 255) << 37) | counter
+}
+
+pub fn player_epoch(peer: usize) -> u64 {
+    if peer == bus.LOCAL { PLAYER_EPOCH } else if peer < bus.PEERS { REMOTE_EPOCH[peer] } else { 0 }
+}
+
+pub fn count() -> usize { REMOTE_BASE[bus.PEERS] }
+pub fn restricted_rows() -> bool { return PRIVATE_ROWS != 0 }
+
+// The dense public index is the concatenation of the peers' snapshots.
+// Sequential readers usually remain in the same peer for many rows.
+fn directory_peer(index: usize) -> usize {
+    if index >= REMOTE_BASE[LAST_ROUTE] && index < REMOTE_BASE[LAST_ROUTE + 1] { return LAST_ROUTE }
+    var low: usize = 0
+    var high = bus.PEERS
+    while low < high {
+        let middle = (low + high) / 2
+        if index < REMOTE_BASE[middle + 1] { high = middle } else { low = middle + 1 }
+    }
+    LAST_ROUTE = low
+    low
+}
+
+pub fn remote(index: usize) -> Option<Remote> {
+    if index >= count() { return None }
+    let peer = directory_peer(index)
+    let locations = take_locations()
+    let offset = mem.row(&locations, peer)[index - REMOTE_BASE[peer]].offset as usize
+    LOCATIONS = Some(locations)
+    let rows = take_directory()
+    let body = mem.row(&rows, peer)
+    // decode_player already validated the frame. Copy just this row's
+    // display fields, without turning a mapped slice into an owned reader.
+    var player = EMPTY
+    player.peer = peer
+    player.revision = REMOTE_REVISION[peer]
+    player.id = bytes.get_u64be(body, offset)
+    player.protocol = bytes.get_i32be(body, offset + 8)
+    player.port = bytes.get_u16be(body, offset + 12)
+    for j in 0..16 { player.uuid[j] = body[offset + 14 + j] }
+    player.name.extend(row_key(body, offset, BY_NAME))
+    player.backend.extend(row_key(body, offset, BY_SERVER))
+    let ip = offset + 34 + player.name.len() + player.backend.len()
+    player.ip.extend(directory_string(body, ip))
+    let locale = ip + 2 + player.ip.len()
+    player.locale.extend(directory_string(body, locale))
+    let hidden = locale + 2 + player.locale.len()
+    let flags = body[hidden]
+    var cursor = hidden + 1
+    if flags & bus.LIST_PRIVATE != 0 {
+        player.restriction = cursor
+        cursor += 2 + bytes.get_u16be(body, cursor) as usize
+    }
+    if flags & bus.LIST_DETAILS != 0 {
+        player.slot = bytes.get_u16be(body, cursor) as usize
+        player.extra = cursor + 2
+        player.online = flags & bus.LIST_ONLINE != 0
+        player.rank = flags & bus.LIST_RANK != 0
+    }
+    DIRECTORY = Some(rows)
+    Some(player)
+}
+
+// Decode host information only for callers that ask for player details.
+// Tab filtering, counts and completion stay on the compact lookup path.
+pub struct Details {
+    pub since: u64, pub language: [u8; ..32], pub host: [u8; ..255], pub listener: [u8; ..32],
+}
+
+pub fn details(row: &Remote) -> Details {
+    var d = Details { since: 0, language: row.locale, host: [], listener: [] }
+    if row.extra == 0 || row.revision != REMOTE_REVISION[row.peer] { return d }
+    let rows = take_directory()
+    let body = mem.row(&rows, row.peer)
+    d.since = bytes.get_u64be(body, row.extra)
+    let pref = directory_string(body, row.extra + 8)
+    if pref.len() > 0 { d.language.clear(); d.language.extend(pref) }
+    let host = row.extra + 10 + pref.len()
+    d.host.extend(directory_string(body, host))
+    d.listener.extend(directory_string(body, host + 2 + d.host.len()))
+    DIRECTORY = Some(rows)
+    d
+}
+
+pub fn remote_rank(index: usize) -> Option<permissions.TabName> {
+    let row = match remote(index) { Some(p) => p, None => return None }
+    if !row.rank { return None }
+    let rows = take_directory()
+    let body = mem.row(&rows, row.peer)
+    var at = row.extra + 8
+    for _i in 0..3 { at += 2 + bytes.get_u16be(body, at) as usize }
+    var rank = permissions.TabName { prefix: [], suffix: [], group: [], weight: bytes.get_i32be(body, at) }
+    rank.prefix.extend(directory_string(body, at + 4))
+    rank.suffix.extend(directory_string(body, at + 6 + rank.prefix.len()))
+    rank.group.extend(directory_string(body, at + 8 + rank.prefix.len() + rank.suffix.len()))
+    DIRECTORY = Some(rows)
+    Some(rank)
+}
+
+pub fn remote_rule(row: &Remote) -> [u8; ..256] {
+    var rule: [u8; ..256] = []
+    if row.restriction == 0 || row.revision != REMOTE_REVISION[row.peer] { return rule }
+    let rows = take_directory()
+    let body = mem.row(&rows, row.peer)
+    rule.extend(directory_string(body, row.restriction))
+    DIRECTORY = Some(rows)
+    rule
+}
+
+pub fn remote_visible(row: &Remote, viewer: &[u8], server: &[u8]) -> bool {
+    if !access_ready() || row.revision != REMOTE_REVISION[row.peer] { return false }
+    if row.restriction == 0 { return true }
+    let key = remote_rule(row)
+    viewer.len() != 0 && key.len() != 0 && permissions.has(viewer, &key, server)
+}
+
+// Every offset and string length was checked by decode_player before
+// publication. Connection ID and UUID are first, then name and server.
+fn directory_string(body: &[u8], at: usize) -> &[u8] {
+    &body[at + 2..at + 2 + bytes.get_u16be(body, at) as usize]
+}
+
+fn row_key(body: &[u8], offset: usize, kind: usize) -> &[u8] {
+    if kind == BY_CONNECTION { return &body[offset..offset + 8] }
+    if kind == BY_UUID { return &body[offset + 14..offset + 30] }
+    let at = if kind == BY_NAME { offset + 30 } else { offset + 32 + bytes.get_u16be(body, offset + 30) as usize }
+    directory_string(body, at)
+}
+
+fn key_hash(kind: usize, key: &[u8]) -> usize {
+    if kind != BY_NAME { return str.hash(key) as usize }
+    var folded: [u8; ..16] = []
+    for c in key { folded.push(str.lower(c)) }
+    str.hash(&folded) as usize
+}
+
+fn find_entry(body: &[u8], entries: &[Location], kind: usize, key: &[u8], hash: usize) -> usize {
+    var link = entries[hash % entries.len()].heads[kind]
+    while link != 0 {
+        let i = link as usize - 1
+        let s = row_key(body, entries[i].offset as usize, kind)
+        if kind == BY_NAME {
+            if str.eq_ignore_case(s, key) { return i }
+        } else if wire.equal(s, key) { return i }
+        link = entries[i].next[kind]
+    }
+    entries.len()
+}
+
+fn index_players(body: &[u8], entries: &mut [Location]) {
+    for i in 0..entries.len() {
+        for kind in 0..4 {
+            let key = row_key(body, entries[i].offset as usize, kind)
+            let hash = key_hash(kind, key)
+            if kind == BY_SERVER {
+                let previous = find_entry(body, entries, kind, key, hash)
+                if previous < entries.len() {
+                    entries[previous].total += 1
+                    entries[previous].visible += entries[i].visible
+                    continue
+                }
+                entries[i].total = 1
+            }
+            let at = hash % entries.len()
+            let head = entries[at].heads[kind]
+            entries[i].next[kind] = head
+            entries[at].heads[kind] = (i + 1) as u16
+        }
+    }
+}
+
+fn indexed_counts(kind: usize, key: &[u8], public: bool, totals: &mut [usize]) -> usize {
+    if count() == 0 { return 0 }
+    let rows = take_directory()
+    let locations = take_locations()
+    let hash = key_hash(kind, key)
+    var result: usize = 0
+    for peer in 0..mem.count(&locations) {
+        if REMOTE_COUNTS[peer] == 0 { continue }
+        let entries = mem.row(&locations, peer)
+        let i = find_entry(mem.row(&rows, peer), entries, kind, key, hash)
+        if i == entries.len() { continue }
+        if kind == BY_SERVER {
+            let n = if public { entries[i].visible as usize } else { entries[i].total as usize }
+            result += n
+            if peer < totals.len() { totals[peer] += n }
+        } else {
+            result = REMOTE_BASE[peer] + i + 1
+            break
+        }
+    }
+    LOCATIONS = Some(locations)
+    DIRECTORY = Some(rows)
+    result
+}
+
+fn indexed(kind: usize, key: &[u8], public: bool = false) -> usize {
+    var discard: [usize; ..1] = []
+    indexed_counts(kind, key, public, &mut discard)
+}
+
+// Group broadcasts can add several instance counts into the same peer
+// totals without scanning every player, even on a saturated mesh.
+pub fn add_player_counts(backend: &[u8], totals: &mut [usize; bus.PEERS]) -> usize {
+    if backend.len() > 0 { return indexed_counts(BY_SERVER, backend, false, totals) }
+    for peer in 0..bus.PEERS { totals[peer] += REMOTE_COUNTS[peer] }
+    count()
+}
+
+pub fn account_online(uuid: &[u8; 16]) -> bool { indexed(BY_UUID, uuid) != 0 }
+
+pub fn remote_count(backend: &[u8]) -> usize {
+    if backend.len() == 0 { count() } else { indexed(BY_SERVER, backend) }
+}
+
+// Anonymous status requests cannot satisfy a visibility restriction.
+// Maintain per-server counts with the directory so public HTTP polls
+// cost one indexed lookup per peer, independent of the roster size.
+pub fn public_count(backend: &[u8]) -> usize {
+    if !access_ready() { return 0 }
+    if backend.len() == 0 { count() - PRIVATE_ROWS } else { indexed(BY_SERVER, backend, true) }
+}
+
+pub fn names(backend: &[u8], out: &mut [u8; >..]) {
+    let rows = take_directory()
+    let locations = take_locations()
+    for peer in 0..mem.count(&locations) {
+        if REMOTE_COUNTS[peer] == 0 { continue }
+        let body = mem.row(&rows, peer)
+        for loc in mem.row(&locations, peer) {
+            let offset = loc.offset as usize
+            if backend.len() != 0 && !wire.equal(row_key(body, offset, BY_SERVER), backend) { continue }
+            if out.len() > 0 { out.extend(", ") }
+            out.extend(row_key(body, offset, BY_NAME))
+        }
+    }
+    LOCATIONS = Some(locations)
+    DIRECTORY = Some(rows)
+}
+
+pub fn remote_connection(id: u64) -> Option<usize> {
+    if id == 0 { return None }
+    var key: [u8; 8] = [0; 8]
+    bytes.set_u64be(&mut key, 0, id)
+    let link = indexed(BY_CONNECTION, &key)
+    if link == 0 { None } else { Some(link - 1) }
+}
+
+pub fn remote_index(target: &[u8]) -> Option<usize> {
+    let link = if let Some(uuid) = wire.uuid(target) {
+        indexed(BY_UUID, &uuid)
+    } else if target.len() > 0 && target.len() <= 16 { indexed(BY_NAME, target) } else { 0 }
+    if link == 0 { None } else { Some(link - 1) }
+}
+
+pub fn find_remote(name: &[u8]) -> Option<Remote> {
+    match remote_index(name) { Some(i) => remote(i), None => None }
+}
+
+pub fn has(name_or_uuid: &[u8]) -> bool { remote_index(name_or_uuid).is_some() }
+
+fn encode_players(out: &mut mem.Buffer<u8>) -> bool {
+    var buf: [u8; >..] = []
+    put_number(&mut buf, PLAYER_EPOCH)
+    for i in 0..players.limit() {
+        let p = &players.SLOTS[i]
+        if !p.joined || p.backend >= config.NBACKENDS { continue }
+        var fields: [u8; 14] = [0; 14]
+        bytes.set_u64be(&mut fields, 0, p.id)
+        bytes.set_i32be(&mut fields, 8, p.protocol)
+        bytes.set_u16be(&mut fields, 12, p.port)
+        buf.extend(&fields)
+        buf.extend(&p.uuid)
+        bus.put_string(&mut buf, &p.name)
+        bus.put_string(&mut buf, config.instance(p.backend))
+        bus.put_string(&mut buf, &p.peer)
+        bus.put_string(&mut buf, &p.locale)
+        bus.write_listing(i, &mut buf)
+        buf.push((i >> 8) as u8)
+        buf.push(i as u8)
+        put_number(&mut buf, p.since)
+        bus.put_string(&mut buf, &p.preferred)
+        bus.put_string(&mut buf, &p.host)
+        bus.put_string(&mut buf, if p.listener < config.NLISTENERS { &config.LISTENERS[p.listener].name } else { "" })
+        bus.write_rank(i, &mut buf)
+    }
+    mem.try_extend(out, &buf).is_ok()
+}
+
+// Mapping and indexing are completed before replacing either live row.
+// The executor does not yield here. On any failure both old rows remain
+// readable and the rejected buffers are released by the caller.
+fn install_directory(peer: usize, body: &mut mem.Buffer<u8>, index: &mut mem.Buffer<Location>) -> bool {
+    let n = mem.len(index)
+    var rows = take_directory()
+    var locations = take_locations()
+    var ok = true
+    if n > 0 {
+        while mem.count(&rows) <= peer {
+            if mem.add_row(&mut rows).is_err() { ok = false; break }
+        }
+        while mem.count(&locations) <= peer {
+            if mem.add_row(&mut locations).is_err() { ok = false; break }
+        }
+    }
+    if ok {
+        if peer < mem.count(&rows) { mem.swap_row(&mut rows, peer, body) }
+        if peer < mem.count(&locations) { mem.swap_row(&mut locations, peer, index) }
+    }
+    DIRECTORY = Some(rows)
+    LOCATIONS = Some(locations)
+    ok
+}
+
+fn publish_directory(peer: usize, epoch: u64, n: usize, private_rows: usize) {
+    PRIVATE_ROWS = PRIVATE_ROWS - PRIVATE_BY_PEER[peer] + private_rows
+    PRIVATE_BY_PEER[peer] = private_rows
+    REMOTE_REVISION[peer] +%= 1
+    REMOTE_EPOCH[peer] = epoch
+    if n != REMOTE_COUNTS[peer] {
+        REMOTE_COUNTS[peer] = n
+        for p in peer..bus.PEERS { REMOTE_BASE[p + 1] = REMOTE_BASE[p] + REMOTE_COUNTS[p] }
+    }
+}
+
+fn clear_players(peer: usize) {
+    presentation.peer_left(peer)
+    forget_profiles(peer)
+    if REMOTE_COUNTS[peer] > 0 {
+        var old = mem.empty<u8>()
+        var index = mem.empty<Location>()
+        let _ = install_directory(peer, &mut old, &mut index)
+        let _ = mem.release(old)
+        let _ = mem.release(index)
+    }
+    publish_directory(peer, 0, 0, 0)
+}
+
+fn decode_player(peer: usize, size: usize, r: &mut bytes.Reader) -> Result<Remote, bytes.Error> {
+    var row = EMPTY
+    row.peer = peer
+    row.revision = REMOTE_REVISION[peer]
+    row.id = r.read_u64be()?
+    row.protocol = r.read_i32be()?
+    row.port = r.read_u16be()?
+    r.read_into(&mut row.uuid)?
+    let name = bus.read_string(r)?
+    let backend = bus.read_string(r)?
+    let ip = bus.read_string(r)?
+    let locale = bus.read_string(r)?
+    if row.id == 0 || name.len() == 0 || name.len() > 16 || backend.len() == 0 || backend.len() > 32 ||
+        ip.len() > 47 || locale.len() > 32 || !utf8.valid(locale) { return Err(bytes.Error.Length) }
+    row.name.extend(name)
+    row.backend.extend(backend)
+    row.ip.extend(ip)
+    row.locale.extend(locale)
+    let flags = r.read_u8()?
+    if flags > bus.LIST_FLAGS || flags & bus.LIST_DETAILS == 0 && flags & (bus.LIST_ONLINE | bus.LIST_RANK) != 0 {
+        return Err(bytes.Error.Tag)
+    }
+    if flags & bus.LIST_PRIVATE != 0 {
+        row.restriction = size - r.remaining()
+        let rule = bus.read_string(r)?
+        if rule.len() > 256 || !utf8.valid(rule) { return Err(bytes.Error.Length) }
+    }
+    if flags & bus.LIST_DETAILS != 0 {
+        if r.read_u16be()? as usize >= players.MAX || r.read_u64be()? > 9223372036854775807 { return Err(bytes.Error.Length) }
+        let preferred = bus.read_string(r)?
+        let host = bus.read_string(r)?
+        let listener = bus.read_string(r)?
+        if preferred.len() > 32 || host.len() > 255 || listener.len() > 32 ||
+            !utf8.valid(preferred) || !utf8.valid(host) || !utf8.valid(listener) { return Err(bytes.Error.Length) }
+        if flags & bus.LIST_RANK != 0 {
+            let _ = r.read_i32be()?
+            for _i in 0..3 {
+                let field = bus.read_string(r)?
+                if field.len() > 256 || !utf8.valid(field) { return Err(bytes.Error.Length) }
+            }
+        }
+    }
+    Ok(row)
+}
+
+// Include the maximum hostname, visibility rule and all three rank
+// strings. Authenticated properties travel in separately versioned pages.
+const ROSTER_LIMIT: usize = players.MAX * 1600 + 8
+
+fn replace_players(peer: usize, body: &[u8]) -> Result<(), bytes.Error> {
+    if peer >= bus.PEERS || body.len() > ROSTER_LIMIT { return Err(bytes.Error.Length) }
+    var entries: [Location; >..] = []
+    var r = bytes.reader(body)
+    let epoch = r.read_u64be()?
+    if epoch == 0 { return Err(bytes.Error.Tag) }
+    var hidden: usize = 0
+    while !r.is_done() {
+        if entries.len() == players.MAX { return Err(bytes.Error.Length) }
+        var loc = OUTSIDE
+        loc.offset = (body.len() - r.remaining()) as u32
+        let row = decode_player(peer, body.len(), &mut r)?
+        if row.restriction != 0 { hidden += 1 } else { loc.visible = 1 }
+        entries.push(loc)
+    }
+    index_players(body, &mut entries)
+    var data = mem.empty<u8>()
+    var index = mem.empty<Location>()
+    let written = (entries.len() == 0 || mem.try_extend(&mut data, body).is_ok()) &&
+        mem.try_extend(&mut index, &entries).is_ok() && install_directory(peer, &mut data, &mut index)
+    let _ = mem.release(data)
+    let _ = mem.release(index)
+    if !written { return Err(bytes.Error.Length) }
+    publish_directory(peer, epoch, entries.len(), hidden)
+    service_epoch(peer, epoch)
+    players.refresh()
+    Ok(())
+}
+
+pub fn action(verb: &[u8], target: &[u8], argument: &[u8]) -> bool {
+    if is_witness() { return false }
+    if equal_bytes(verb, "message") && equal_bytes(target, "ALL") && argument.len() <= 2048 {
+        var sent = false
+        for i in 0..LIVE.members.len() {
+            if !witness(LIVE.members[i].id) && bus.send_action(i, "broadcast", "", argument) { sent = true }
+        }
+        return sent
+    }
+    if equal_bytes(verb, "packet") || equal_bytes(verb, "backend") || equal_bytes(verb, "disconnect") {
+        if argument.len() == 0 || argument.len() > 32800 { return false }
+    } else if equal_bytes(verb, "message") || equal_bytes(verb, "kick") {
+        if argument.len() > 2048 { return false }
+    } else if (!equal_bytes(verb, "transfer") && !equal_bytes(verb, "transfer.force") &&
+        !equal_bytes(verb, "transfer.bungee") && !equal_bytes(verb, "transfer.extension")) || argument.len() > 32 || argument.len() == 0 { return false }
+    let i = match remote_index(target) { Some(x) => x, None => return false }
+    action_at(i, verb, argument)
+}
+
+// The caller has already selected a roster row. Avoid a second name
+// lookup and bind the action to the original connection and process.
+pub fn action_at(i: usize, verb: &[u8], argument: &[u8], receipt: usize = 0) -> bool {
+    let row = match remote(i) { Some(p) => p, None => return false }
+    if equal_bytes(verb, "player.transfer") && !peer_supports(row.peer, TRANSFER_FEATURE) { return false }
+    // Connection IDs restart at one after a process restart. Matching
+    // both the process epoch and session prevents late actions on a relog.
+    var key: [u8; 32] = [0; 32]
+    bytes.set_u64be(&mut key, 0, REMOTE_EPOCH[row.peer])
+    bytes.set_u64be(&mut key, 8, row.id)
+    for j in 0..16 { key[j + 16] = row.uuid[j] }
+    bus.send_action(row.peer, verb, &key, argument, receipt)
+}
+
+fn deliver_action(peer: usize, body: &[u8]) -> Result<bool, bytes.Error> {
+    var r = bytes.reader(body)
+    let verb = bus.read_string(&mut r)?
+    let key = bus.read_string(&mut r)?
+    if bus.read_string(&mut r)?.len() != 0 { return Err(bytes.Error.Tag) }
+    let data = r.rest()
+    if equal_bytes(verb, "fleet.move") { return Ok(queue_relocation(&LIVE.members[peer].name, data)) }
+    if equal_bytes(verb, "fleet.progress") { return Ok(receive_progress(peer, data)) }
+    if equal_bytes(verb, "registry.poll") { return Ok(poll_registry(peer, key)) }
+    if equal_bytes(verb, "registry.ack") { return Ok(ack_registry(peer, key, data)) }
+    if equal_bytes(verb, "backup.barrier") { return Ok(accept_barrier(LIVE.members[peer].id, data)) }
+    if equal_bytes(verb, "drain") { return Ok(receive_drain(peer, data)) }
+    if equal_bytes(verb, "membership") { return Ok(receive_membership(peer, key, data)) }
+    if equal_bytes(verb, "campaign") { return Ok(receive_handoff(peer, data)) }
+    if equal_bytes(verb, "admission") { return Ok(stage_batch(LIVE.members[peer].id, data)) }
+    if equal_bytes(verb, "queue.layout") { return Ok(layout_vote(LIVE.members[peer].id, data)) }
+    if str.starts_with(verb, "config.") { return Ok(deployment_action(peer, verb, key, data)) }
+    if equal_bytes(verb, "template.sync") { return Ok(sync_template(peer, key, data)) }
+    if equal_bytes(verb, "template.result") { return Ok(template_result(peer, key, data)) }
+    if equal_bytes(verb, "state.write") { return Ok(stage_shared(LIVE.members[peer].id, key, data)) }
+    if str.starts_with(verb, "permission.") { return Ok(permission_action(peer, verb, key, data)) }
+    if equal_bytes(verb, "propose") { return Ok(enqueue(key, data)) }
+    if equal_bytes(verb, "lua.lease") { return Ok(stage_lease(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "server.state") { return Ok(accept_report(peer, key, data)) }
+    if equal_bytes(verb, "server.report") { return Ok(serving_peer(peer) && bus.relayed_report(key, data)) }
+    if equal_bytes(verb, "stream") { return Ok(forwarded_stream(LIVE.members[peer].id, key, data)) }
+    if equal_bytes(verb, "player.proof") { return Ok(bus.actor_reply(peer, key, data)) }
+    if equal_bytes(verb, "stream.reply") { return Ok(bus.stream_response(LIVE.members[peer].id, key, data)) }
+    // Witnesses exchange consensus and control frames above, but never
+    // issue commands to players or receive their UI callbacks.
+    if is_witness() || witness(LIVE.members[peer].id) { return Ok(false) }
+    if equal_bytes(verb, "ui.event") { return Ok(presentation.remote_event(peer, key, data)) }
+    if equal_bytes(verb, "ui.retire") { return Ok(presentation.remote_retire(peer, key)) }
+    if equal_bytes(verb, "player.result") { return Ok(bus.transfer_result(peer, key, data)) }
+    if equal_bytes(verb, "player.broadcast") { return Ok(bus.receive_broadcast(key, data)) }
+    if equal_bytes(verb, "broadcast") && key.len() == 0 && data.len() <= 2048 {
+        let _ = players.broadcast(data)
+        return Ok(true)
+    }
+    if key.len() != 32 { return Err(bytes.Error.Length) }
+    if bytes.get_u64be(key, 0) != PLAYER_EPOCH { return Ok(false) }
+    var uuid: [u8; 16] = [0; 16]
+    for i in 0..16 { uuid[i] = key[16 + i] }
+    let slot = match players.find(&auth.dashed(&uuid)) { Some(x) => x, None => return Ok(false) }
+    if !players.SLOTS[slot].joined || players.SLOTS[slot].id != bytes.get_u64be(key, 8) { return Ok(false) }
+    if equal_bytes(verb, "player.actor") { return bus.confirm_actor(peer, slot, data) }
+    if equal_bytes(verb, "player.ui") { return Ok(presentation.accept_draw(peer, slot, data)) }
+    if equal_bytes(verb, "player.present") { return bus.receive_text(slot, data) }
+    if equal_bytes(verb, "player.transfer") { return bus.receive_transfer(peer, slot, data) }
+    if equal_bytes(verb, "player.move") { return bus.receive_move(slot, data) }
+    if equal_bytes(verb, "message") { return Ok(players.send(slot, data)) }
+    if equal_bytes(verb, "kick") { return Ok(players.kick(slot, data)) }
+    if equal_bytes(verb, "disconnect") { return Ok(players.kick_packet(slot, data)) }
+    if equal_bytes(verb, "packet") { return Ok(players.packet(slot, false, data)) }
+    if equal_bytes(verb, "backend") { return Ok(players.packet(slot, true, data)) }
+    if equal_bytes(verb, "transfer.force") {
+        let back = match managed.destination(data) { Some(x) => x, None => return Ok(false) }
+        return Ok(control.available(back) && players.command_transfer(slot, back, data))
+    }
+    if equal_bytes(verb, "transfer") || equal_bytes(verb, "transfer.bungee") || equal_bytes(verb, "transfer.extension") {
+        let back = match managed.destination(data) { Some(x) => x, None => return Ok(false) }
+        let reason: &[u8] = match verb { "transfer.bungee" => "bungeecord", "transfer.extension" => "extension", _ => "admin" }
+        return Ok(control.available(back) && players.transfer_from(slot, back, reason, data))
+    }
+    Err(bytes.Error.Tag)
+}

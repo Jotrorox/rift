@@ -1,0 +1,43 @@
+// Missing tags only. Existing names retain the backend's membership.
+// Biome entries refer to names resolved when the registry arrives.
+static TAG_BIOMES: [&[u8]; 31] = [
+    "minecraft:swamp", "minecraft:mangrove_swamp", "minecraft:deep_frozen_ocean", "minecraft:deep_cold_ocean",
+    "minecraft:deep_ocean", "minecraft:deep_lukewarm_ocean", "minecraft:frozen_ocean", "minecraft:ocean",
+    "minecraft:cold_ocean", "minecraft:lukewarm_ocean", "minecraft:warm_ocean", "minecraft:river",
+    "minecraft:frozen_river", "minecraft:mushroom_fields", "minecraft:bamboo_jungle", "minecraft:snowy_slopes",
+    "minecraft:frozen_peaks", "minecraft:jagged_peaks", "minecraft:jungle", "minecraft:badlands",
+    "minecraft:basalt_deltas", "minecraft:crimson_forest", "minecraft:desert", "minecraft:eroded_badlands",
+    "minecraft:nether_wastes", "minecraft:savanna", "minecraft:savanna_plateau", "minecraft:soul_sand_valley",
+    "minecraft:warped_forest", "minecraft:windswept_savanna", "minecraft:wooded_badlands",
+]
+
+static TAGS_773: [Tag; 6] = [
+    Tag { registry: "minecraft:item", key: "minecraft:enchantable/sword", entries: &[936, 921, 926, 941, 911, 931, 916] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:has_closer_water_fog", entries: &[0, 1] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:plays_underwater_music", entries: &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:without_patrol_spawns", entries: &[13] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:increased_fire_burnout", entries: &[14, 13, 1, 15, 16, 17, 0, 18] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:snow_golem_melts", entries: &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] },
+]
+
+static TAGS_774: [Tag; 19] = [
+    Tag { registry: "minecraft:block", key: "minecraft:can_glide_through", entries: &[365, 878, 879, 876, 877, 1106, 1105] },
+    Tag { registry: "minecraft:item", key: "minecraft:camel_husk_food", entries: &[1252] },
+    Tag { registry: "minecraft:item", key: "minecraft:enchantable/lunge", entries: &[1301, 1297, 1300, 1302, 1296, 1299, 1298] },
+    Tag { registry: "minecraft:item", key: "minecraft:enchantable/melee_weapon", entries: &[936, 921, 926, 941, 911, 931, 916, 1301, 1297, 1300, 1302, 1296, 1299, 1298] },
+    Tag { registry: "minecraft:item", key: "minecraft:enchantable/sweeping", entries: &[936, 921, 926, 941, 911, 931, 916] },
+    Tag { registry: "minecraft:item", key: "minecraft:nautilus_bucket_food", entries: &[1019, 1021, 1020, 1022] },
+    Tag { registry: "minecraft:item", key: "minecraft:nautilus_food", entries: &[1057, 1061, 1058, 1062, 1060, 1059, 1019, 1021, 1020, 1022] },
+    Tag { registry: "minecraft:item", key: "minecraft:nautilus_taming_items", entries: &[1019, 1060] },
+    Tag { registry: "minecraft:item", key: "minecraft:spears", entries: &[1301, 1297, 1300, 1302, 1296, 1299, 1298] },
+    Tag { registry: "minecraft:item", key: "minecraft:zombie_horse_food", entries: &[248] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:burn_in_daylight", entries: &[115, 128, 146, 16, 150, 151, 153, 38, 152, 99] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:can_float_while_ridden", entries: &[66, 151, 87, 36, 19, 20] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:can_wear_nautilus_armor", entries: &[88, 152] },
+    Tag { registry: "minecraft:entity_type", key: "minecraft:nautilus_hostiles", entries: &[107] },
+    Tag { registry: "minecraft:worldgen/biome", key: "minecraft:spawns_coral_variant_zombie_nautilus", entries: &[10] },
+    Tag { registry: "minecraft:timeline", key: "minecraft:in_end", entries: &[3] },
+    Tag { registry: "minecraft:timeline", key: "minecraft:in_nether", entries: &[3] },
+    Tag { registry: "minecraft:timeline", key: "minecraft:in_overworld", entries: &[3, 0, 2, 1] },
+    Tag { registry: "minecraft:timeline", key: "minecraft:universal", entries: &[3] },
+]

@@ -1,0 +1,132 @@
+// Only track classes whose private metadata differs from the common
+// layout. World changes, removals and entity-ID reuse discard the class.
+use link.Fault
+use wire
+
+fn caves_class(source: i32, id: i32) -> u8 {
+    if source == 754 {
+        if id >= 45 && id <= 51 { return 1 } // minecart
+        if id == 70 { return 2 } // shulker
+    } else if source == 755 {
+        if id >= 50 && id <= 56 { return 1 }
+        if id == 75 { return 2 }
+        if id == 3 || id == 33 || id == 78 { return 3 } // axolotl, glow squid, skeleton
+        if id == 34 { return 4 } // goat
+    } else if source == 578 {
+        if id >= 42 && id <= 48 { return 1 }
+        if id == 2 || id == 72 || id == 83 { return 5 } // arrow or trident
+    } else if source == 735 {
+        if id >= 45 && id <= 51 { return 1 }
+        if id == 2 || id == 78 || id == 87 { return 5 }
+        if id == 32 || id == 82 { return 3 } // hoglin or strider
+        if id == 60 || id == 100 { return 6 } // piglin or zoglin
+        if id == 99 { return 7 } // wolf
+        if id == 106 { return 8 } // fishing hook
+    }
+    0
+}
+
+fn caves_spawn(t: &mut State, r: &mut Reader, kind: i32) {
+    let entity = vint(r)
+    skip(r, 16)
+    let id = registry_id(r, Registry.Entity)
+    skip(r, 24)
+    if kind == 2 {
+        skip(r, 3)
+    } else {
+        skip(r, 2)
+        let pos = r.at
+        let data = int32(r)
+        if id == (if r.source == 755 { 27 } else { 26 }) {
+            number(r, pos, caves_block_state_id(r.source, data))
+        }
+    }
+    skip(r, 6)
+    if !done(r) { r.bad = true; return }
+    untrack(t, entity)
+    let class = caves_class(r.source, id)
+    if class != 0 && !track(t, entity, class) { r.bad = true }
+}
+
+fn caves_index(source: i32, index: u8, class: u8) -> i32 {
+    let n = index as i32
+    if class == 3 && n >= 16 || class == 4 && n >= 17 || class == 6 && n >= 15 ||
+        class == 7 && n >= 20 || class == 8 && n >= 8 { return -1 }
+    if source == 754 {
+        if class == 2 && n >= 16 { return if n == 16 { -1 } else { n } }
+        if n >= 7 { return n + 1 }
+    } else if source == 755 {
+        if n == 7 { return -1 } // frozen ticks
+        if class == 2 && n >= 17 { return n }
+        if n > 7 { return n - 1 }
+    } else if class == 5 && n >= 8 {
+        if source == 578 { return if n == 8 { -1 } else { n - 1 } }
+        return n + 1
+    }
+    n
+}
+
+fn caves_metadata(t: &State, r: &mut Reader) {
+    let entity = vint(r)
+    let class = if r.source >= 756 { 0 } else { metadata_class(t, entity) }
+    while !r.bad {
+        let start = r.at
+        let original = byte(r)
+        if original == 255 { return }
+        let index = caves_index(r.source, original, class)
+        let kind = vint(r)
+        if r.bad { return }
+        var keep = index >= 0 && index < 255
+        if keep { r.bytes[start] = index as u8 } else { r.suppress = true }
+        if kind == 15 {
+            keep = caves_particle(r, false) && keep
+        } else if r.source < 754 && kind == 4 {
+            caves_text(r)
+        } else if r.source < 754 && kind == 5 {
+            caves_maybe_text(r)
+        } else if class == 1 && kind == 1 && original == (if r.source == 755 { 11 } else { 10 }) {
+            let _ = registry_id(r, Registry.BlockState)
+        } else if kind == 18 && (r.source == 754 || r.source == 755) {
+            let pos = r.at
+            let pose = vint(r)
+            if r.source == 754 && pose == 6 { replace_id(r, pos, 7) }
+            if r.source == 755 && pose == 7 { replace_id(r, pos, 6) }
+            if r.source == 755 && pose == 6 { replace_id(r, pos, 0) }
+        } else { classic_value(r, kind) }
+        r.suppress = false
+        if !keep { replace(r, start, &[]) }
+    }
+}
+
+fn caves_attributes(r: &mut Reader) {
+    let _ = vint(r)
+    for _i in 0..caves_length(r, 10) {
+        let _ = string(r)
+        skip(r, 8)
+        let modifiers = count(r)
+        skip(r, modifiers * 25)
+        if r.bad { return }
+    }
+}
+
+fn caves_block(r: &mut Reader, kind: i32) {
+    skip(r, 8)
+    if kind == 11 {
+        skip(r, 2)
+        let _ = registry_id(r, Registry.Block)
+    } else {
+        let _ = registry_id(r, Registry.BlockState)
+        if kind == 8 { let _ = vint(r); let _ = flag(r) }
+    }
+}
+
+fn caves_effect(r: &mut Reader, dest: i32) -> Result<(), Fault> {
+    let id = int32(r)
+    r.at = 0
+    // Light and vibration have no 1.16 equivalent.
+    if r.source == 755 && (id == 3 || id == 37) {
+        r.suppress = true
+    } else { wire.put_varint(r.out, dest) }
+    let _ = caves_particle(r, true)
+    caves_finish(r)
+}

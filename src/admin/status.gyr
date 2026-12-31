@@ -1,0 +1,262 @@
+// The public HTTP listener never reuses a full operator document. Each
+// additional field is opt-in. Badge and JSON share the same anonymous view.
+use cluster
+use config
+use control
+use fmt
+use http
+use managed
+use mem
+use os.socket
+use permissions
+use players
+use policy
+use stats
+use str
+use str.utf8
+use translate
+
+const RIFT_VERSION: [u8] = comptime io.read_bytes("VERSION")
+struct PublicCounts { online: usize, local: [usize; config.MAX_BACKENDS] }
+
+fn public_counts() -> PublicCounts {
+    var counts = PublicCounts { online: cluster.public_count(""), local: [0; config.MAX_BACKENDS] }
+    if !permissions.has_visibility() {
+        counts.online += players.count(config.NONE)
+        for i in 0..config.NBACKENDS { counts.local[i] = players.count(i) }
+    } else {
+        for i in 0..players.limit() {
+            let p = &players.SLOTS[i]
+            if !p.joined || p.backend >= config.NBACKENDS { continue }
+            if permissions.visible("", "", &p.name, config.instance(p.backend)) {
+                counts.online += 1
+                counts.local[p.backend] += 1
+            }
+        }
+    }
+    counts
+}
+
+fn public_rows(i: usize) -> bool {
+    managed.registered(i) && !PAGE.backends[managed.group_base(i)].hidden
+}
+
+fn public_summary(out: &mut [u8; >..], online: usize) {
+    var total: usize = 0
+    var accepting: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !public_rows(i) { continue }
+        total += 1
+        if available(i) { accepting += 1 }
+    }
+    let (_, admitted) = counts()
+    let now = timestamp()
+    let line = fmt.text(n = 320, "{{\"ready\":{},\"players_online\":{},\"max_players\":{},\"backends_available\":{},\"backends_total\":{},\"maintenance\":{},\"draining\":{},\"uptime_seconds\":{}",
+        ready(admitted), online, policy.maximum(), accepting, total, control.MAINTENANCE, control.DRAINING, now - now.min(control.STARTED))
+    out.extend(line.bytes())
+    fmt.push(out, ",\"health_checks_enabled\":{}", policy.CURRENT.health_ms > 0)
+}
+
+// Routing starts optimistically so a disabled probe must not look like
+// a successful check. Availability still includes on-demand admission.
+fn reported_health(i: usize) -> &[u8] {
+    if policy.CURRENT.health_ms == 0 { "null" } else if control.HEALTHY[i] { "true" } else { "false" }
+}
+
+fn page_json(out: &mut [u8; >..]) {
+    out.extend(",\"page\":{\"title\":")
+    quote(out, &PAGE.title)
+    out.extend(",\"notice\":")
+    if PAGE.notice.len() > 0 { quote(out, &PAGE.notice) } else { out.extend("null") }
+    out.extend(",\"accent\":")
+    if PAGE.accent.len() > 0 { quote(out, &PAGE.accent) } else { out.extend("null") }
+    let options = fmt.text(n = 64, ",\"refresh_ms\":{},\"panels\":{{", PAGE.interval)
+    out.extend(options.bytes())
+    for i in 0..PANELS.len() {
+        if i > 0 { out.push(b',') }
+        quote(out, PANELS[i])
+        if PAGE.panels[i] && (i < 2 || PAGE.operator) { out.extend(":true") } else { out.extend(":false") }
+    }
+    out.extend("},\"links\":[")
+    for i in 0..PAGE.links.len() {
+        if i > 0 { out.push(b',') }
+        out.extend("{\"label\":")
+        quote(out, &PAGE.links[i].label)
+        out.extend(",\"href\":")
+        quote(out, &PAGE.links[i].href)
+        out.push(b'}')
+    }
+    out.extend("]}")
+}
+
+fn display_name(i: usize) -> [u8; ..276] {
+    var name: [u8; ..276] = []
+    let base = managed.group_base(i)
+    let label = &PAGE.backends[base].display
+    if label.len() == 0 {
+        name.extend(config.instance(i))
+    } else {
+        name.extend(label)
+        if managed.group_name(i).len() != 0 {
+            let number = fmt.text(n = 16, " {}", i - base + 1)
+            name.extend(number.bytes())
+        }
+    }
+    name
+}
+
+fn operator_status(out: &mut [u8; >..]) {
+    out.extend(",\"version\":")
+    quote(out, str.trim(&RIFT_VERSION))
+    let detail = fmt.text(n = 340, ",\"revision\":{},\"metrics\":{{\"accepted\":{},\"active\":{},\"switches\":{},\"bytes_up\":{},\"bytes_down\":{},\"players\":{}}},\"listeners\":[",
+        config.REVISION, stats.CONNECTIONS, stats.ACTIVE, stats.SWITCHES, stats.UP, stats.DOWN, players.count(config.NONE) + cluster.count())
+    out.extend(detail.bytes())
+    for i in 0..config.NLISTENERS {
+        if i != 0 { out.push(b',') }
+        let l = &config.LISTENERS[i]
+        out.extend("{\"name\":")
+        quote(out, &l.name)
+        let addr = fmt.text(n = 100, ",\"address\":\"{}\"}}", config.BOUND[i].unwrap_or(l.addr))
+        out.extend(addr.bytes())
+    }
+    out.push(b']')
+}
+
+fn status_services(out: &mut [u8; >..]) {
+    out.extend(",\"services\":{\"status\":{\"metrics\":")
+    out.extend(if LIVE.services[STATUS].metrics { "true" } else { "false" })
+    if !PAGE.operator { out.extend("}}"); return }
+    let status = &LIVE.services[STATUS]
+    let detail = fmt.text(n = 144, ",\"listen\":\"{}\",\"ui\":{},\"exposure\":\"operator\"}},\"web\":",
+        ACTIVE[STATUS].bound.unwrap_or(status.addr.unwrap()), status.ui)
+    out.extend(detail.bytes())
+    if let Some(addr) = ACTIVE[WEB].bound {
+        let web = fmt.text(n = 128, "{{\"listen\":\"{}\",\"ui\":{},\"api\":{}}}", addr, LIVE.services[WEB].ui, LIVE.services[WEB].api)
+        out.extend(web.bytes())
+    } else { out.extend("null") }
+    out.extend(",\"metrics\":")
+    if let Some(addr) = ACTIVE[METRICS_SERVICE].bound { quote(out, socket.display_socket_addr(&addr).bytes()) } else { out.extend("null") }
+    out.extend("},\"http_hook\":")
+    out.extend(if web_enabled() { "true" } else { "false" })
+}
+
+fn status_backend(out: &mut [u8; >..], i: usize, operator: bool, online: usize) {
+    out.extend("{\"name\":")
+    quote(out, config.instance(i))
+    out.extend(",\"display\":")
+    quote(out, &display_name(i))
+    if operator {
+        out.extend(",\"address\":")
+        quote(out, &config.backend_label(i))
+    }
+    out.extend(",\"version\":")
+    let label = translate.release_label(policy.CURRENT.versions[i])
+    if label.len() == 0 { out.extend("null") } else { quote(out, &label) }
+    let row = fmt.text(n = 144, ",\"healthy\":{},\"available\":{},\"players\":{}}}",
+        reported_health(i), available(i), online)
+    out.extend(row.bytes())
+}
+
+fn status_document(out: &mut [u8; >..]) {
+    let count = public_counts()
+    public_summary(out, count.online)
+    if !PAGE.details { out.push(b'}'); return }
+    out.extend(",\"exposure\":")
+    quote(out, if PAGE.operator { "operator" } else { "public" })
+    let head = fmt.text(n = 64, ",\"players\":{},\"backends\":[", count.online)
+    out.extend(head.bytes())
+    var first = true
+    for i in 0..config.NBACKENDS {
+        if !public_rows(i) { continue }
+        if !first { out.push(b',') }
+        first = false
+        status_backend(out, i, PAGE.operator, count.local[i] + cluster.public_count(config.instance(i)))
+    }
+    out.push(b']')
+    if PAGE.operator { operator_status(out) }
+    status_services(out)
+    page_json(out)
+    out.push(b'}')
+}
+
+fn escape_markup(out: &mut [u8; >..], raw: &[u8]) {
+    for c in raw {
+        match c {
+            b'&' => out.extend("&amp;"),
+            b'<' => out.extend("&lt;"),
+            b'>' => out.extend("&gt;"),
+            b'"' => out.extend("&quot;"),
+            b'\'' => out.extend("&#39;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn status_page(template: &[u8], reply: &mut mem.Buffer<u8>) -> bool {
+    var page: [u8; >..] = []
+    let out = &mut page
+    var at: usize = 0
+    while at < template.len() {
+        if template[at] == b'{' && str.starts_with(&template[at..template.len()], "{{title}}") {
+            escape_markup(out, &PAGE.title)
+            at += 9
+        } else if template[at] == b'{' && str.starts_with(&template[at..template.len()], "{{notice}}") {
+            escape_markup(out, &PAGE.notice)
+            at += 10
+        } else {
+            out.push(template[at])
+            at += 1
+        }
+    }
+    mem.try_extend(reply, &page).is_ok()
+}
+
+fn status_badge(out: &mut [u8; >..]) {
+    let online = public_counts().online
+    var visible: usize = 0
+    var healthy: usize = 0
+    for i in 0..config.NBACKENDS {
+        if !public_rows(i) { continue }
+        visible += 1
+        if control.HEALTHY[i] { healthy += 1 }
+    }
+    let (_, accepting) = counts()
+    let offline = !ready(accepting) || (visible > 0 && healthy == 0)
+    let paused = control.MAINTENANCE || control.DRAINING
+    let color: &[u8] = if paused || offline { "#923d26" } else if policy.CURRENT.health_ms == 0 { "#23638b" } else if visible == healthy { "#006c69" } else { "#935514" }
+    let unknown = policy.CURRENT.health_ms == 0
+    let state: &[u8] = if paused { "Maintenance" } else if offline { "Unavailable" } else if unknown { "Health unknown" } else { "Online" }
+    let width = 232 + 9 * utf8.count(&PAGE.title).unwrap_or(4)
+    let svg = fmt.text(n = 200, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"24\" role=\"img\" aria-label=\"", width)
+    out.extend(svg.bytes())
+    escape_markup(out, &PAGE.title)
+    let background = fmt.text(n = 300, ": {} online ({})\"><rect width=\"100%\" height=\"24\" rx=\"4\" fill=\"{}\"/><text x=\"50%\" y=\"16\" font-family=\"sans-serif\" font-size=\"13\" text-anchor=\"middle\" fill=\"white\">", online, state, color)
+    out.extend(background.bytes())
+    escape_markup(out, &PAGE.title)
+    let text = fmt.text(n = 96, " · {} {} · {}</text></svg>", online, if online == 1 { "player" } else { "players" }, state)
+    out.extend(text.bytes())
+}
+
+// CORS applies only to the status JSON, never to authenticated endpoints.
+// Reflect only configured literals, including when a client supplies two
+// conflicting Origin headers. No credentialed cross-origin requests.
+fn cors_headers(req: &http.MessageHead, extra: &mut [u8; ..512]) {
+    extra.extend("Vary: Origin\r\n")
+    var at: usize = 0
+    var seen = false
+    var allowed: usize = PAGE.cors.len()
+    while let Some(field) = http.at(&req.headers, at) {
+        at = field.next
+        if !str.eq_ignore_case(field.name, "origin") { continue }
+        if seen { return }
+        seen = true
+        for i in 0..PAGE.cors.len() {
+            if str.eq_ignore_case(field.value, &PAGE.cors[i]) || str.eq(&PAGE.cors[i], "*") { allowed = i }
+        }
+    }
+    if allowed == PAGE.cors.len() { return }
+    extra.extend("Access-Control-Allow-Origin: ")
+    extra.extend(&PAGE.cors[allowed])
+    extra.extend("\r\n")
+    if req.method == http.Options { extra.extend("Access-Control-Allow-Methods: GET, HEAD\r\n") }
+}

@@ -1,14 +1,16 @@
 package io.github.jotrorox.rift.permissions.client;
 
+import io.github.jotrorox.rift.messaging.Json;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.github.jotrorox.rift.permissions.CompiledSubject;
 import io.github.jotrorox.rift.permissions.Node;
 import io.github.jotrorox.rift.permissions.SubjectRef;
 import io.github.jotrorox.rift.permissions.Uuids;
-import io.github.jotrorox.rift.permissions.client.Json.Num;
-import io.github.jotrorox.rift.permissions.client.Json.Obj;
-import io.github.jotrorox.rift.permissions.client.Json.Str;
+import io.github.jotrorox.rift.messaging.Json.Num;
+import io.github.jotrorox.rift.messaging.Json.Obj;
+import io.github.jotrorox.rift.messaging.Json.Str;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

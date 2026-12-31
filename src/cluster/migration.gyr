@@ -1,0 +1,430 @@
+use bus
+use bytes
+use config
+use control
+use fmt
+use managed
+use os.clock
+use os.socket
+use os.sys
+use str
+
+struct CopyState {
+    ticket: u64, game: usize, spare: usize, prepared: bool, result: u8,
+    next: u64, started: u64, progress: u64, files: u64, copied: u64, reused: u64,
+    retiring: bool, reported: bool, matched: u64, total_bytes: u64, total_files: u64,
+}
+const NO_COPY_STATE: CopyState = CopyState {
+    ticket: 0, game: config.NONE, spare: config.NONE, prepared: false, result: 0,
+    next: 0, started: 0, progress: 0, files: 0, copied: 0, reused: 0, retiring: false, reported: false, matched: 0, total_bytes: 0, total_files: 0,
+}
+static var COPY_STATE: CopyState = NO_COPY_STATE
+static var TRANSFERRING: u64 = 0
+static var FINISHED_MOVE: u64 = 0
+
+const MOVE_FORBIDDEN: u8 = 1
+const SOURCE_BUSY: u8 = 2
+const MOVE_TARGET_REJECTED: u8 = 3
+const DAMAGED_COPY: u8 = 4
+const LOST_LINK: u8 = 5
+
+fn failure_text(reason: u8, options: u8) -> &[u8] {
+    match reason {
+        MOVE_FORBIDDEN => "Both hosts must agree on the topology and authorize the controller.",
+        SOURCE_BUSY => "The source could not stop safely. Check active players, keepers and backups.",
+        MOVE_TARGET_REJECTED => "The destination lost its spare slot, free port or host capacity.",
+        DAMAGED_COPY => "The destination could not verify the installed world and port.",
+        LOST_LINK => "A required peer disconnected before the transfer finished.",
+        _ => if options & NO_COPY != 0 { "The destination world is missing or belongs to another game." } else if options & FROM_BACKUP != 0 { "The snapshot could not be verified and restored." } else { "World copy failed. Check source ownership, file types and destination disk space." },
+    }
+}
+
+fn move_json(out: &mut [u8; >..]) {
+    let m = &JOB_MOVE
+    if m.phase == 0 { out.extend("null"); return }
+    let phase = match m.phase {
+        COMMITTED => "completed",
+        ABORTED => "cancelled",
+        COPY_FAILED => "failed",
+        COPIED => "committing",
+        _ => if m.ready == 3 { "copying" } else { "stopping" },
+    }
+    fmt.push(out, "{{\"name\":\"{}\",\"phase\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",\"port\":{},",
+        &m.instance, phase, &m.source, &m.target, m.port)
+    fmt.push(out, "\"total_bytes\":{},\"total_files\":{},\"reused_files\":{},",
+        COPY_STATE.total_bytes.max(m.copied + m.reused), COPY_STATE.total_files.max(m.files), COPY_STATE.matched.max(m.matched))
+    if m.phase == COMMITTED && COPY_STATE.game < config.NBACKENDS {
+        let addr = socket.display_socket_addr(&config.BACKENDS[COPY_STATE.game].addr)
+        fmt.push(out, "\"address\":\"{}\",\"configured_node\":\"{}\",", addr.bytes(), managed.configured_owner(COPY_STATE.game))
+        let group = managed.group_name(COPY_STATE.game)
+        if group.len() == 0 { out.extend("\"group\":null,\"storage\":null,") } else { fmt.push(out, "\"group\":\"{}\",\"storage\":\"persistent\",", &group) }
+        let status: &[u8] = if m.options & KEEP_OLD != 0 { "kept" } else if m.cleanup == 1 { "removed" } else if m.cleanup == 2 { "retained" } else { "unconfirmed" }
+        fmt.push(out, "\"source_cleanup\":\"{}\",", status)
+        if m.cleanup == 2 { out.extend("\"cleanup_error\":\"Old world retained. Inspect the source directory.\",") }
+    }
+    if m.phase == COPY_FAILED { fmt.push(out, "\"error\":\"{}\",", failure_text(m.failure, m.options)) }
+    fmt.push(out, "\"files\":{},\"copied\":{},\"reused_bytes\":{},\"keep_source\":{}}}",
+        m.files.max(COPY_STATE.files), m.copied.max(COPY_STATE.copied), m.reused.max(COPY_STATE.reused), m.options & KEEP_OLD != 0)
+}
+
+fn update_progress() {
+    if COPY_STATE.game >= GAMES { return }
+    var out: [u8; >..] = []
+    move_json(&mut out)
+    managed.move_status(COPY_STATE.game, &out)
+}
+
+fn new_ticket() -> u64 {
+    var random: [u8; 8] = [0; 8]
+    sys.random(&mut random)
+    bytes.get_u64be(&random, 0)
+}
+
+fn move_game(line: &[u8], out: &mut [u8; >..]) -> bool {
+    if LIVE.store.len() == 0 || !recent_quorum() { return fleet_error(out, "World moves require cluster.storage_path and a live majority.") }
+    var words = str.fields(line)
+    let restore = equal_bytes(words.next().unwrap_or(""), "restore")
+    let name = words.next().unwrap_or("")
+    let i = managed.resolve_instance(name).unwrap_or(config.NONE)
+    if i == config.NONE || !managed.distributed(i) { return fleet_error(out, "Select a service group member or named game with hosts.") }
+    if !restore && equal_bytes(words.rest(), "--cancel") {
+        if !in_progress() || JOB_MOVE.phase == COPIED || !equal_bytes(&JOB_MOVE.instance, name) || !equal_bytes(&JOB_MOVE.controller, &LIVE.name) {
+            return fleet_error(out, "No cancellable move initiated here for that game.")
+        }
+        var cancel = JOB_MOVE
+        cancel.phase = ABORTED
+        if !propose_relocation(&cancel) { return fleet_error(out, "Cannot queue cancellation.") }
+        out.extend("Cancellation requested.")
+        return true
+    }
+    if in_progress() { return fleet_error(out, "Another move is in progress.") }
+    var job = NO_RELOCATION
+    job.name = config.BACKENDS[i].name
+    job.instance.extend(name)
+    job.serial = managed.instance_id(i)
+    job.controller = LIVE.name
+    job.source.extend(managed.service_owner(i))
+    job.old_port = config.BACKENDS[i].addr.port
+    job.ticket = new_ticket()
+    job.base = LAYOUT
+    job.phase = PREPARE
+    if restore {
+        job.options = FROM_BACKUP | KEEP_OLD
+        while let Some(arg) = words.next() {
+            if equal_bytes(arg, "--node") {
+                let target = words.next().unwrap_or("")
+                if target.len() == 0 || target.len() > 64 || job.target.len() != 0 { return fleet_error(out, "Invalid destination.") }
+                job.target.extend(target)
+            } else if equal_bytes(arg, "--from-here") {
+                if job.options & PUSH_BACKUP != 0 { return fleet_error(out, "Duplicate --from-here.") }
+                job.options |= PUSH_BACKUP
+            } else {
+                let valid = equal_bytes(arg, "latest") || equal_bytes(arg, "s3") && job.backup.len() == 0 || str.parse_u64(arg).unwrap_or(0) != 0
+                if !valid || arg.len() + job.backup.len() + 1 > 128 ||
+                    job.backup.len() != 0 && !equal_bytes(&job.backup, "s3") { return fleet_error(out, "Use restore NAME [s3] [latest|ID] [--from-here] --node DEST.") }
+                if job.backup.len() != 0 { job.backup.push(b' ') }
+                job.backup.extend(arg)
+            }
+        }
+        if job.backup.len() == 0 { job.backup.extend("latest") }
+        if equal_bytes(&job.backup, "s3") { job.backup.extend(" latest") }
+    } else {
+        let target = words.next().unwrap_or("")
+        if target.len() == 0 || target.len() > 64 { return fleet_error(out, "Use move NAME PEER [--keep-source|--no-copy].") }
+        job.target.extend(target)
+        while let Some(arg) = words.next() {
+            if job.options != 0 { return fleet_error(out, "Use only one of --keep-source and --no-copy.") }
+            if equal_bytes(arg, "--keep-source") { job.options |= KEEP_OLD } else if equal_bytes(arg, "--no-copy") { job.options |= NO_COPY | KEEP_OLD } else { return fleet_error(out, "Use move NAME PEER [--keep-source|--no-copy].") }
+        }
+    }
+    let source = match host_id(&job.source) { Some(p) => p, None => return fleet_error(out, "Unknown source host.") }
+    let target = match host_id(&job.target) { Some(p) => p, None => return fleet_error(out, "Unknown destination host.") }
+    if source >= bus.PEERS && source < HERE || target >= bus.PEERS && target < HERE {
+        return fleet_error(out, "World moves require cluster members as both game hosts.")
+    }
+    if source != HERE && !serving_peer(source) && job.options & (NO_COPY | FROM_BACKUP) != 0 {
+        job.options |= LOST_OWNER
+    } else if !movable_slot(i, source) {
+        return fleet_error(out, "Source unavailable, not controlled, not registered or not persistent.")
+    }
+    if managed.total_demand(i).reservations != 0 { return fleet_error(out, "Drain players and pending connections before moving.") }
+    let usage = match MACHINES[target].report {
+        Some(u) => u,
+        None => return fleet_error(out, "No host report from the destination."),
+    }
+    let spare = match destination(i, target, usage, &[false; GAMES]) {
+        Some(j) => j,
+        None => return fleet_error(out, "Destination unavailable, incompatible, cordoned, lacks control or has no spare capacity."),
+    }
+    job.spare = config.BACKENDS[spare].name
+    job.spare_serial = managed.instance_id(spare)
+    job.port = config.BACKENDS[spare].addr.port
+    for k, b in managed.service_contract(i) { job.contract[k] = b }
+    if !propose_relocation(&job) { return fleet_error(out, "Could not propose a placement change.") }
+    fmt.push(out, "Move of {} to {} requested. See nodes for progress.", name, &job.target)
+    true
+}
+
+pub fn receiving_world(i: usize, peer: usize, ticket: u64) -> bool {
+    let job = &JOB_MOVE
+    in_progress() && job.phase != COPIED && ticket == job.ticket && i == COPY_STATE.game && peer < LIVE.members.len() &&
+        equal_bytes(&LIVE.name, &job.target) && equal_bytes(sender_name(job), &LIVE.members[peer].name) &&
+        COPY_STATE.prepared && managed.moving(i) && !control.DRAINING
+}
+
+pub fn world_cancelled(i: usize, ticket: u64) -> bool {
+    !in_progress() || JOB_MOVE.ticket != ticket || COPY_STATE.game != i || !managed.moving(i) || control.DRAINING
+}
+
+fn world_progress(source: &TreeSource) {
+    if world_cancelled(source.game, source.ticket) { return }
+    COPY_STATE.files = source.files
+    COPY_STATE.copied = source.sent
+    COPY_STATE.reused = source.reused
+    COPY_STATE.matched = source.matched
+    COPY_STATE.total_bytes = source.total_bytes
+    COPY_STATE.total_files = source.total_files
+    let now = clock.monotonic_us()
+    if now < COPY_STATE.progress + 250000 { return }
+    COPY_STATE.progress = now
+    update_progress()
+    if !equal_bytes(sender_name(&JOB_MOVE), &LIVE.name) { return }
+    var packet: [u8; 56] = [0; 56]
+    bytes.set_u64be(&mut packet, 0, source.ticket)
+    bytes.set_u64be(&mut packet, 8, source.files)
+    bytes.set_u64be(&mut packet, 16, source.sent)
+    bytes.set_u64be(&mut packet, 24, source.reused)
+    bytes.set_u64be(&mut packet, 32, source.matched)
+    bytes.set_u64be(&mut packet, 40, source.total_bytes)
+    bytes.set_u64be(&mut packet, 48, source.total_files)
+    for p in 0..LIVE.members.len() {
+        if serving_peer(p) && (equal_bytes(&LIVE.members[p].name, &JOB_MOVE.controller) || equal_bytes(&LIVE.members[p].name, &JOB_MOVE.target)) {
+            let _ = bus.send_action(p, "fleet.progress", "", &packet)
+        }
+    }
+}
+
+fn receive_progress(peer: usize, data: &[u8]) -> bool {
+    if data.len() != 56 || !equal_bytes(sender_name(&JOB_MOVE), &LIVE.members[peer].name) { return false }
+    let source = TreeSource {
+        game: COPY_STATE.game, peer: peer, ticket: bytes.get_u64be(data, 0), files: bytes.get_u64be(data, 8),
+        sent: bytes.get_u64be(data, 16), reused: bytes.get_u64be(data, 24), matched: bytes.get_u64be(data, 32),
+        total_bytes: bytes.get_u64be(data, 40), total_files: bytes.get_u64be(data, 48),
+    }
+    world_progress(&source)
+    true
+}
+
+fn authorized_relocation(i: usize) -> bool {
+    if equal_bytes(&JOB_MOVE.controller, &LIVE.name) { return true }
+    let peer = match member(&JOB_MOVE.controller) { Some(p) => p, None => return false }
+    !retired(LIVE.members[peer].id) && controlled_by(i, peer)
+}
+
+async fn copy_world(i: usize, ticket: u64) {
+    let options = JOB_MOVE.options
+    let which = JOB_MOVE.backup
+    let destination_ = host_id(&JOB_MOVE.target).unwrap_or(HOST_COUNT)
+    let ok = if destination_ >= HOST_COUNT { false } else if options & NO_COPY != 0 {
+        managed.accept_existing(i)
+    } else if options & FROM_BACKUP != 0 {
+        if destination_ == HERE { await managed.restore_world(i, &which) } else { await send_backup(i, destination_, ticket, &which) }
+    } else {
+        destination_ != HERE && await send_world(i, destination_, ticket)
+    }
+    if !world_cancelled(i, ticket) {
+        COPY_STATE.result = if ok { COPIED } else { COPY_FAILED }
+        COPY_STATE.next = 0
+    }
+    TRANSFERRING = 0
+}
+
+fn acknowledge_move(phase: u8, mode: u8) {
+    var request = JOB_MOVE
+    request.phase = phase
+    if phase == COPY_FAILED { request.failure = mode } else { request.mode = mode }
+    request.files = COPY_STATE.files
+    request.copied = COPY_STATE.copied
+    request.reused = COPY_STATE.reused
+    request.matched = COPY_STATE.matched
+    let _ = propose_relocation(&request)
+    COPY_STATE.next = clock.monotonic_us() + 350000
+}
+
+fn move_step() {
+    let job = &JOB_MOVE
+    let source = equal_bytes(&job.source, &LIVE.name)
+    let target = equal_bytes(&job.target, &LIVE.name)
+    let sender = equal_bytes(sender_name(job), &LIVE.name)
+    let i = COPY_STATE.game
+    let spare = COPY_STATE.spare
+    if !source && !target && !sender { return }
+    if i >= GAMES || spare >= GAMES || !equal_bytes(&job.contract, managed.service_contract(i)) ||
+        !equal_bytes(&job.source, managed.service_owner(i)) || !authorized_relocation(i) {
+        acknowledge_move(COPY_FAILED, MOVE_FORBIDDEN)
+        return
+    }
+    // A delayed command must never move a replacement occupant. Standbys
+    // learn the exact source identity before inspecting or copying files.
+    if !managed.observe_instance(i, job.serial) || !managed.observe_instance(spare, job.spare_serial) ||
+        !equal_bytes(&job.instance, managed.instance_name(i)) {
+        acknowledge_move(COPY_FAILED, MOVE_FORBIDDEN)
+        return
+    }
+    if source && job.options & LOST_OWNER == 0 && !COPY_STATE.prepared {
+        let state = managed.stop_for_move(i)
+        if state == managed.MOVE_REJECTED { acknowledge_move(COPY_FAILED, SOURCE_BUSY); return }
+        if state == managed.MOVE_WAIT { return }
+        COPY_STATE.prepared = true
+        if job.ready & 1 == 0 { acknowledge_move(SOURCE_READY, state); return }
+    }
+    if source && job.ready & 1 == 0 { acknowledge_move(SOURCE_READY, managed.stop_for_move(i)); return }
+    if target && !COPY_STATE.prepared {
+        if !managed.stage_move(i, spare, &job.target, job.port) { acknowledge_move(COPY_FAILED, MOVE_TARGET_REJECTED); return }
+        COPY_STATE.prepared = true
+    }
+    if target && job.ready & 2 == 0 { acknowledge_move(TARGET_READY, 0); return }
+    if job.phase == COPIED {
+        if target {
+            if managed.verify_move(i) { acknowledge_move(COMMITTED, 0) } else { acknowledge_move(COPY_FAILED, DAMAGED_COPY) }
+        }
+        return
+    }
+    if job.ready != 3 || !sender { return }
+    if COPY_STATE.result != 0 { acknowledge_move(COPY_STATE.result, 0); return }
+    if TRANSFERRING == 0 {
+        TRANSFERRING = job.ticket
+        match spawn copy_world(i, job.ticket) {
+            Ok(_) => {}
+            Err(_) => { TRANSFERRING = 0; acknowledge_move(COPY_FAILED, 0) }
+        }
+    }
+}
+
+fn moved_event(i: usize) {
+    let m = &JOB_MOVE
+    let addr = socket.display_socket_addr(&config.BACKENDS[i].addr)
+    var event: [u8; >..] = []
+    fmt.push(&mut event, "{{\"event\":\"moved\",\"name\":\"{}\",\"node\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",", &m.instance, &m.target, &m.source, &m.target)
+    let group = managed.group_name(i)
+    if group.len() == 0 { event.extend("\"group\":null,\"storage\":null,") } else { fmt.push(&mut event, "\"group\":\"{}\",\"storage\":\"persistent\",", &group) }
+    fmt.push(&mut event, "\"address\":\"{}\",\"configured_node\":\"{}\",\"port\":{},\"copied\":{}}}", addr.bytes(), managed.configured_owner(i), m.port, m.copied)
+    config.emit_event("instances", &event)
+}
+
+fn apply_assignments() {
+    // Configurations of witnesses and ingress peers may intentionally
+    // omit these games. Never deserialize executable data from the log.
+    for a in &ASSIGNMENTS {
+        let i = config.backend_slot(&a.name).unwrap_or(config.NONE)
+        if i >= GAMES || !managed.distributed(i) || a.revision <= managed.placement_version(i) { continue }
+        let host = match host_id(&a.owner) {
+            Some(p) => p,
+            None => fatal("the committed game host is missing from this peer's topology"),
+        }
+        let route = if host == HERE { 0 } else { host + 1 }
+        // A fenced offline owner can have stale demand from before the
+        // partition. Its old holds cannot migrate with a world image.
+        for p in 0..LIVE.members.len() {
+            if LEASES[p].holds[i].reservations != 0 {
+                let _ = managed.renew_service(i, LEASES[p].holds[i], managed.NO_DEMAND)
+                LEASES[p].holds[i] = managed.NO_DEMAND
+            }
+        }
+        if !managed.install_identity(i, a.serial) ||
+            !managed.install_placement(i, &a.owner, a.port, route, a.revision, a.active, a.mode) {
+            fatal("cannot reconcile committed game placement with local host endpoints")
+        }
+        if route != 0 { managed.delegate(i, host, LIVE.services.wait_ms) }
+    }
+}
+
+fn release_move(aborted: bool) {
+    if COPY_STATE.game < GAMES { managed.release_slot(COPY_STATE.game, aborted) }
+    if COPY_STATE.spare < GAMES { managed.release_slot(COPY_STATE.spare, aborted) }
+}
+
+// Cleanup cannot roll back a committed placement. Only the original
+// owner can attest that its marked directory was removed successfully.
+fn finish_move_report(i: usize) {
+    let m = &JOB_MOVE
+    if m.phase != COMMITTED || m.options & KEEP_OLD != 0 || COPY_STATE.reported { return }
+    if m.cleanup != 0 { COPY_STATE.reported = true; update_progress(); return }
+    if i >= GAMES || !equal_bytes(&m.source, &LIVE.name) || !control.READY || clock.monotonic_us() < COPY_STATE.next { return }
+    let removed = if COPY_STATE.retiring {
+        match managed.retirement_result(i) { Some(ok) => ok, None => return }
+    } else { false }
+    var report = JOB_MOVE
+    report.phase = SOURCE_REPORT
+    report.cleanup = if removed { 1 } else { 2 }
+    let _ = propose_relocation(&report)
+    COPY_STATE.next = clock.monotonic_us() + 350000
+}
+
+fn relocation_tick() {
+    if is_witness() { return }
+    let job = &JOB_MOVE
+    if COPY_STATE.ticket != job.ticket {
+        if COPY_STATE.ticket != 0 {
+            release_move(true)
+            if COPY_STATE.game < GAMES { managed.move_status(COPY_STATE.game, "") }
+        }
+        COPY_STATE = NO_COPY_STATE
+        if job.ticket != 0 {
+            COPY_STATE.ticket = job.ticket
+            COPY_STATE.game = config.backend_slot(&job.name).unwrap_or(config.NONE)
+            COPY_STATE.spare = config.backend_slot(&job.spare).unwrap_or(config.NONE)
+            COPY_STATE.started = clock.monotonic_us()
+            if in_progress() {
+                if COPY_STATE.game < GAMES { managed.lock_slot(COPY_STATE.game) }
+                if COPY_STATE.spare < GAMES { managed.lock_slot(COPY_STATE.spare) }
+            }
+            update_progress()
+        }
+    }
+    let i = COPY_STATE.game
+    if MAP_CHANGED {
+        if job.phase == COMMITTED && i < GAMES && managed.moving(i) && equal_bytes(&job.source, &LIVE.name) && job.options & KEEP_OLD == 0 {
+            COPY_STATE.retiring = managed.retire_source(i, LAYOUT)
+        }
+        apply_assignments()
+    }
+    // Both live checkpoints and moves install committed placements. A
+    // deferred SQL write must never rerun retirement or installation.
+    if !managed.save_placements(MAP_CHANGED) { fatal("cannot save committed game registrations") }
+    MAP_CHANGED = false
+    if job.ticket == 0 { return }
+    if FINISHED_MOVE == job.ticket { finish_move_report(i); return }
+    if !in_progress() {
+        release_move(job.phase != COMMITTED)
+        FINISHED_MOVE = job.ticket
+        update_progress()
+        if job.phase == COMMITTED && i < GAMES && control.READY && equal_bytes(&LIVE.name, &job.target) { moved_event(i) }
+        return
+    }
+    if !control.READY || control.DRAINING || !recent_quorum() { return }
+    let now = clock.monotonic_us()
+    if now < COPY_STATE.next { return }
+    COPY_STATE.next = now + 100000
+    update_progress()
+    // A disconnected source cannot make a partial copy authoritative.
+    // Timeouts are proposed through Raft and never unlock one node alone.
+    if equal_bytes(&job.controller, &LIVE.name) && now > COPY_STATE.started + 30000000 {
+        let origin = host_id(&job.source).unwrap_or(HOST_COUNT)
+        let target = host_id(&job.target).unwrap_or(HOST_COUNT)
+        if target >= HOST_COUNT || !host_online(target) || job.options & LOST_OWNER == 0 && (origin >= HOST_COUNT || !host_online(origin)) {
+            acknowledge_move(COPY_FAILED, LOST_LINK)
+            return
+        }
+    }
+    if now > COPY_STATE.started + 30000000 && equal_bytes(&job.target, &LIVE.name) && job.phase != COPIED {
+        // The controller can itself fail while streaming a mirrored
+        // backup. Let the authorized receiver release the global fence.
+        let sender = host_id(sender_name(job)).unwrap_or(HOST_COUNT)
+        if sender != HERE && !serving_peer(sender) {
+            acknowledge_move(COPY_FAILED, LOST_LINK)
+            return
+        }
+    }
+    move_step()
+}

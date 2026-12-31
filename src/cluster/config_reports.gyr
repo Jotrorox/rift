@@ -1,0 +1,77 @@
+// Configuration observations are per running proxy. They never enter
+// consensus or affect votes, and a retired allocation cannot speak for
+// its successor. Report the installed revision separately from the latest
+// committed one so an ordinary rollout is distinguishable from drift.
+use bus
+use bytes
+use config
+use fmt
+use os.clock
+use permissions
+
+struct ConfigReport {
+    id: usize, received: u64, index: u64, installed: u64, failed: bool, fingerprint: [u8; 32],
+}
+const NOT_REPORTED: ConfigReport = ConfigReport {
+    id: 0, received: 0, index: 0, installed: 0, failed: false, fingerprint: [0; 32],
+}
+static var REPORTS: [ConfigReport; bus.PEERS] = [NOT_REPORTED; bus.PEERS]
+static var REPORT_AFTER: u64 = 0
+
+fn reload_failed() -> bool {
+    (policy_installed() && LIVE.permissions && permissions.rules_conflict()) ||
+        (ATTEMPTED == REVISION && REVISION != INSTALLED && !config.PENDING && !pending_restart())
+}
+
+fn send_config_report() {
+    if !LIVE.configuration || is_witness() || !allocated(LIVE.id) { return }
+    let now = clock.monotonic_us()
+    if now < REPORT_AFTER { return }
+    REPORT_AFTER = now + 1000000
+    var report: [u8; 49] = [0; 49]
+    bytes.set_u64be(&mut report, 0, REVISION)
+    bytes.set_u64be(&mut report, 8, INSTALLED)
+    report[16] = if reload_failed() { 1 } else { 0 }
+    for i in 0..32 { report[17 + i] = HASHES.active[i] }
+    for peer in 0..LIVE.members.len() {
+        if serving_peer(peer) && peer_supports(peer, CONFIG_REPORT_FEATURE) {
+            let _ = bus.send_action(peer, "config.report", "", &report)
+        }
+    }
+}
+
+fn accept_config_report(peer: usize, data: &[u8]) -> bool {
+    if !LIVE.configuration || !serving_peer(peer) || data.len() != 49 || data[16] > 1 { return false }
+    let r = &mut REPORTS[peer]
+    r.id = LIVE.members[peer].id
+    r.received = clock.monotonic_us()
+    r.index = bytes.get_u64be(data, 0)
+    r.installed = bytes.get_u64be(data, 8)
+    r.failed = data[16] == 1
+    for i in 0..32 { r.fingerprint[i] = data[17 + i] }
+    true
+}
+
+fn print_report(out: &mut [u8; >..], peer: &[u8], r: &ConfigReport, now: u64) {
+    let current = REVISION != 0 && r.index == REVISION && r.installed == REVISION
+    let mismatch = current && !equal_bytes(&r.fingerprint, &HASHES.committed)
+    fmt.push(out, "rift_cluster_config_in_sync{{peer=\"{}\"}} {}\n", peer, if current { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_config_reload_failed{{peer=\"{}\"}} {}\n", peer, if r.failed { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_config_shared_mismatch{{peer=\"{}\"}} {}\n", peer, if mismatch { 1 } else { 0 })
+    fmt.push(out, "rift_cluster_config_report_age_seconds{{peer=\"{}\"}} {}\n", peer, (now - r.received) / 1000000)
+}
+
+fn config_reports(out: &mut [u8; >..]) {
+    let now = clock.monotonic_us()
+    if !is_witness() && allocated(LIVE.id) {
+        let own = ConfigReport { id: LIVE.id, received: now, index: REVISION,
+            installed: INSTALLED, failed: reload_failed(), fingerprint: HASHES.active }
+        print_report(out, &LIVE.name, &own, now)
+    }
+    for peer in 0..LIVE.members.len() {
+        let r = &REPORTS[peer]
+        if r.id != 0 && r.id == LIVE.members[peer].id && allocated(r.id) && !witness(r.id) {
+            print_report(out, &LIVE.members[peer].name, r, now)
+        }
+    }
+}

@@ -1,0 +1,101 @@
+// End-user notices have known parameters. Check overrides with sample
+// values at configuration time. Custom keys get their arguments at use.
+use str
+
+struct NoticeText { name: &flash [u8], text: &flash [u8], args: &flash [u8] }
+static NOTICE_TEXT: [NoticeText; 66] = [
+    NoticeText { name: "login.maintenance", text: "The network is under maintenance. Please try again later.", args: "" },
+    NoticeText { name: "login.rate_limited", text: "Too many login attempts. Please wait before reconnecting.", args: "" },
+    NoticeText { name: "login.unknown_host", text: "No server is configured for this hostname.", args: "" },
+    NoticeText { name: "login.forwarding_version", text: "This server requires Minecraft 1.13 or newer.", args: "" },
+    NoticeText { name: "login.invalid_start", text: "Invalid or missing login start.", args: "" },
+    NoticeText { name: "login.auth_denied", text: "Unable to verify your Minecraft account. Please sign in again.", args: "" },
+    NoticeText { name: "login.auth_invalid", text: "Invalid authentication response. Please reconnect.", args: "" },
+    NoticeText { name: "login.auth_unavailable", text: "Minecraft authentication is unavailable or timed out. Please try again later.", args: "" },
+    NoticeText { name: "login.extensions_version", text: "Player hooks are unavailable for this Minecraft version.", args: "" },
+    NoticeText { name: "login.extension_failed", text: "Login extension failed. Please try again later.", args: "" },
+    NoticeText { name: "login.no_access", text: "You do not have access to this server.", args: "" },
+    NoticeText { name: "login.dev_mode", text: "This server is in development mode.", args: "" },
+    NoticeText { name: "login.duplicate_name", text: "That player is already connected to this network.", args: "" },
+    NoticeText { name: "login.invalid_name", text: "Invalid player name.", args: "" },
+    NoticeText { name: "login.unavailable", text: "The server is currently unavailable. Please try again later.", args: "" },
+    NoticeText { name: "login.already_connected", text: "This player is already connected.", args: "" },
+    NoticeText { name: "login.unsupported_version", text: "Unsupported Minecraft version. Rift supports Java 1.8.9–26.4.1.", args: "" },
+    NoticeText { name: "login.transfer_version", text: "Transfer requires Minecraft 1.20.5 or newer.", args: "" },
+    NoticeText { name: "login.version", text: "This server does not accept your Minecraft version.", args: "" },
+    NoticeText { name: "login.no_version", text: "No server on this network supports your Minecraft version.", args: "" },
+    NoticeText { name: "decision.unavailable", text: "Unable to check your access, please try again later.", args: "" },
+    NoticeText { name: "cluster.max_players", text: "The network is full. Please try again later.", args: "" },
+    NoticeText { name: "cluster.partition_message", text: "This proxy lost contact with the rest of the network. Please reconnect.", args: "" },
+    NoticeText { name: "cluster.leaving", text: "This proxy is restarting. Please reconnect.", args: "" },
+    NoticeText { name: "connection.lost_no_fallback", text: "The server connection was lost and no fallback was available.", args: "" },
+    NoticeText { name: "connection.lost", text: "The server connection was lost. Please reconnect.", args: "" },
+    NoticeText { name: "connection.failed", text: "The server connection failed. Please reconnect.", args: "" },
+    NoticeText { name: "connection.backend_closed", text: "The current backend disconnected the player.", args: "" },
+    NoticeText { name: "connection.denied", text: "The destination server denied access.", args: "" },
+    NoticeText { name: "connection.kicked", text: "You were kicked from <server>: <reason>", args: "server\0x\0reason\0x" },
+    NoticeText { name: "switch.incomplete", text: "The server switch could not be completed.", args: "" },
+    NoticeText { name: "switch.starting", text: "A server is starting. Please wait for the current transfer.", args: "" },
+    NoticeText { name: "switch.failed", text: "Unable to switch servers: <reason>", args: "reason\0x" },
+    NoticeText { name: "switch.busy", text: "The current server is busy. Please retry the switch.", args: "" },
+    NoticeText { name: "switch.no_server", text: "No available server could be reached.", args: "" },
+    NoticeText { name: "server.list", text: "Current server: <current>. Available servers: <servers>", args: "current\0x\0servers\0x" },
+    NoticeText { name: "server.already_on", text: "You are already on <current>.", args: "current\0x" },
+    NoticeText { name: "server.unavailable", text: "Server unavailable or you do not have access to it.", args: "" },
+    NoticeText { name: "server.usage", text: "Usage: /server [name] or /hub", args: "" },
+    NoticeText { name: "server.transfer_sent", text: "Sending <player> to <server>.", args: "player\0x\0server\0x" },
+    NoticeText { name: "server.player_not_found", text: "Player <player> is not online.", args: "player\0x" },
+    NoticeText { name: "server.player_already_on", text: "<player> is already on <server>.", args: "player\0x\0server\0x" },
+    NoticeText { name: "server.player_unavailable", text: "<server> cannot take <player> right now.", args: "player\0x\0server\0x" },
+    NoticeText { name: "server.transfer_failed", text: "Unable to send <player> to <server>.", args: "player\0x\0server\0x" },
+    NoticeText { name: "hub.already", text: "You are already in a hub.", args: "" },
+    NoticeText { name: "command.failed", text: "Extension command failed.", args: "" },
+    NoticeText { name: "command.no_permission", text: "You do not have permission to use this command.", args: "" },
+    NoticeText { name: "chat.failed", text: "Your message could not be checked and was not sent.", args: "" },
+    NoticeText { name: "queue.joined", text: "Queued for <server>. Position: <position>.", args: "server\0x\0position\0x" },
+    NoticeText { name: "queue.left", text: "Left the queue.", args: "" },
+    NoticeText { name: "queue.no_access", text: "You do not have access to that server.", args: "" },
+    NoticeText { name: "queue.transfer_failed", text: "Queue transfer failed: <reason>", args: "reason\0x" },
+    NoticeText { name: "queue.expired", text: "Queue expired after five minutes.", args: "" },
+    NoticeText { name: "queue.not_configured", text: "No queue is configured for that server.", args: "" },
+    NoticeText { name: "queue.already_on", text: "You are already on that server.", args: "" },
+    NoticeText { name: "queue.full", text: "Queue is full.", args: "" },
+    NoticeText { name: "queue.server_full", text: "Server is full; use the queue command.", args: "" },
+    NoticeText { name: "status.motd", text: "Rift", args: "" },
+    NoticeText { name: "status.version", text: "Rift", args: "" },
+    NoticeText { name: "status.maintenance", text: "The network is under maintenance.", args: "" },
+    NoticeText { name: "status.unknown_host", text: "No server is configured for this hostname.", args: "" },
+    NoticeText { name: "status.unavailable", text: "The server is currently unavailable. Please try again later.", args: "" },
+    NoticeText { name: "queue.absent", text: "You are not in a queue.", args: "" },
+    NoticeText { name: "queue.help", text: "Use /queue <server> or /queue leave.", args: "" },
+    NoticeText { name: "login.full", text: "The network is full.", args: "" },
+    NoticeText { name: "login.duplicate", text: "You are already connected.", args: "" },
+]
+
+fn valid_template(cfg: &Settings, key: &[u8], template: &[u8]) -> bool {
+    if let Some(colon) = str.find(key, b':') {
+        for namespace in cfg.catalogs {
+            if !equal(view(cfg, namespace), &key[0..colon]) { continue }
+            var sample: [u8; >..] = []
+            var base: [u8; >..] = []
+            if !lookup(cfg, key, "", &mut base, &mut sample, true) || sample.len() == 0 { return false }
+            var out: [u8; >..] = []
+            return styled(&mut out, cfg, template, 777, true, false, &sample[1..sample.len()])
+        }
+        return true
+    }
+    for notice in &NOTICE_TEXT {
+        if equal(notice.name, key) {
+            var out: [u8; >..] = []
+            return styled(&mut out, cfg, template, 777, true, false, notice.args)
+        }
+    }
+    true
+}
+
+fn builtin_template(key: &[u8], out: &mut [u8; >..]) -> bool {
+    for notice in &NOTICE_TEXT {
+        if equal(notice.name, key) { out.extend(notice.text); return true }
+    }
+    false
+}

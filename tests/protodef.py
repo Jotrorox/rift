@@ -1,37 +1,27 @@
-#!/usr/bin/env python3
-"""Decode and encode Minecraft packets with PrismarineJS minecraft-data
-protocol schemas, for every protocol from 1.12 (335) to 26.1 (775).
+"""Independent Minecraft packet decoder for the wire and world tests.
 
-This is an independent oracle for protocol translation tests: it shares no
-code with Rift's hand-written layouts. Schemas are pinned by commit and
-SHA-256 in tests/minecraft_data.json; a local minecraft-data checkout at
-RIFT_VIA_CACHE/ref/minecraft-data that has the pinned commit is used before
-GitHub. Where a pinned schema disagrees with the official server's stream
-codecs, CORRECTIONS replaces the wrong type for the protocols it affects and
-records why; nothing is skipped silently. 26.2 and 26.3, which minecraft-data
-does not cover yet, are derived from 26.1 in schema_patches.py.
-
-The encoder writes serverbound packets from the same schemas. Fields a caller
-leaves out take zero values (0, false, "", absent options, empty arrays,
-zeroed fixed buffers), which is what an offline client without chat signing
-sends anyway.
+The decoder uses pinned PrismarineJS schemas from the local test fixture.
+CORRECTIONS records layouts that differ from the official stream codecs.
+The last two revisions use the packet and registry reports in schema_patches.
+Unknown layouts, incomplete packets and trailing bytes all fail the check.
 """
 
 import copy
+from functools import cache
 import hashlib
 import json
-import os
+import lzma
 from pathlib import Path
 import struct
-import subprocess
-import tempfile
-import urllib.request
 
-ROOT = Path(__file__).resolve().parents[1]
-PINS = json.loads((ROOT / "tests" / "minecraft_data.json").read_text())
-HOME = Path(os.environ.get("RIFT_VIA_CACHE") or Path.home() / ".cache" / "rift-via")
-CACHE = HOME / "minecraft-data"
-REFERENCE = HOME / "ref" / "minecraft-data"
+FIXTURES = Path(__file__).resolve().parent
+PINS = json.loads((FIXTURES / "minecraft_data.json").read_text())
+
+
+@cache
+def tables():
+    with lzma.open(FIXTURES / "fixtures/protocols.xz", "rt", encoding="utf-8") as source:
+        return json.load(source)
 
 
 # Hand-written decoders for types protodef cannot express, by type name:
@@ -71,48 +61,21 @@ def versions():
 def raw_schema(version):
     """The pinned, checksum-verified protocol.json for `version`, uncorrected."""
     pin = PINS["protocols"][version]
-    commit = pin.get("commit", PINS["commit"])
-    path = CACHE / f"{commit}-{pin['path']}-protocol.json"
-    if not path.exists():
-        data = None
-        if (REFERENCE / ".git").exists():
-            result = subprocess.run(
-                ["git", "-C", str(REFERENCE), "show", f"{commit}:data/pc/{pin['path']}/protocol.json"],
-                capture_output=True)
-            data = result.stdout if result.returncode == 0 else None
-        if data is None:
-            url = (f"https://raw.githubusercontent.com/PrismarineJS/minecraft-data/"
-                   f"{commit}/data/pc/{pin['path']}/protocol.json")
-            with urllib.request.urlopen(url, timeout=60) as response:
-                data = response.read()
-        if hashlib.sha256(data).hexdigest() != pin["sha256"]:
-            raise ValueError(f"minecraft-data checksum mismatch for {version}")
-        CACHE.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as pending:
-            pending.write(data)
-        Path(pending.name).replace(path)
-    data = path.read_bytes()
+    data = tables()["schemas"][version].encode("utf-8")
     if hashlib.sha256(data).hexdigest() != pin["sha256"]:
-        raise ValueError(f"cached minecraft-data checksum mismatch for {version}")
+        raise ValueError(f"minecraft-data checksum mismatch for {version}")
     return json.loads(data)
 
 
-_schemas = {}
-
-
+@cache
 def schema(version):
-    """The corrected schema for a pinned version name, or a derived one
-    (26.2, 26.3)."""
-    if version not in _schemas:
-        if version in PINS["protocols"]:
-            protocol = PINS["protocols"][version]["protocol"]
-            _schemas[version] = corrected(raw_schema(version), protocol)
-        else:
-            import schema_patches
-            _schemas[version] = schema_patches.derive(version)
-    return _schemas[version]
+    if version in PINS["protocols"]:
+        return corrected(raw_schema(version), PINS["protocols"][version]["protocol"])
+    import schema_patches
+    return schema_patches.derive(version)
 
 
+@cache
 def schema_for(protocol):
     import schema_patches
     names = versions()
@@ -121,6 +84,22 @@ def schema_for(protocol):
     if protocol in schema_patches.DERIVED:
         return schema(schema_patches.DERIVED[protocol])
     raise KeyError(f"no schema for protocol {protocol}")
+
+
+@cache
+def decoder(protocol, phase, direction):
+    return Decoder(schema_for(protocol), phase, direction)
+
+
+def validate(protocol, phase, direction, packet_id, body):
+    """Reject missing layouts and bodies the decoder cannot consume exactly."""
+    codec = decoder(protocol, phase, direction)
+    try:
+        codec.packet(packet_id, body)
+    except Exception as error:
+        name = codec.names.get(packet_id, "unknown")
+        raise AssertionError(f"protocol {protocol} {phase} {direction} {name} "
+                             f"({packet_id:#x}, {len(body)} bytes): {error}") from error
 
 
 def _container(*fields):
@@ -406,8 +385,8 @@ def substitute(kind, args):
     return kind
 
 
-class Codec:
-    """Shared schema lookups for one protocol state and direction."""
+class Decoder:
+    """Decode packets of one protocol state and direction."""
 
     def __init__(self, protocol, state, direction):
         section = protocol[state]["toClient" if direction == "clientbound" else "toServer"]
@@ -415,7 +394,6 @@ class Codec:
         self.locals = section["types"]
         packet = self.locals["packet"][1]
         self.names = {int(key, 0): value for key, value in packet[0]["type"][1]["mappings"].items()}
-        self.ids = {name: packet_id for packet_id, name in self.names.items()}
         self.packets = packet[1]["type"][1]["fields"]
         self.parameterised = {}
 
@@ -447,15 +425,6 @@ class Codec:
             value = value[part]
         return value
 
-
-class Decoder(Codec):
-    """Decode packets of one protocol state and direction."""
-
-    def __init__(self, protocol, state, direction):
-        super().__init__(protocol, state, direction)
-        # Hooks see each value of a named type after it decodes: name -> fn(value).
-        self.hooks = {}
-
     def packet(self, packet_id, body):
         name = self.names.get(packet_id)
         if name is None:
@@ -477,10 +446,7 @@ class Decoder(Codec):
 
     def read(self, reader, kind, scopes):
         if isinstance(kind, str):
-            value = self.named(reader, kind, scopes)
-            if kind in self.hooks:
-                self.hooks[kind](value)
-            return value
+            return self.named(reader, kind, scopes)
         name, args = kind
         if name == "unverified":
             raise Unverified(f"unverified layout: {args}")
@@ -553,8 +519,14 @@ class Decoder(Codec):
         return reader.take(self.count(reader, args, scopes))
 
     def read_array(self, reader, args, scopes):
+        count = self.count(reader, args, scopes)
+        # Light arrays contain thousands of individual bytes per section.
+        if args["type"] == "u8":
+            return list(reader.take(count))
+        if args["type"] == "i8":
+            return list(memoryview(reader.take(count)).cast("b"))
         result = []
-        for index in range(self.count(reader, args, scopes)):
+        for index in range(count):
             try:
                 result.append(self.read(reader, args["type"], scopes))
             except DecodeError as error:
@@ -652,199 +624,3 @@ class Decoder(Codec):
             raise DecodeError("invalid holder set size")
         return {args["otherwise"]["name"]: [self.read(reader, args["otherwise"]["type"], scopes)
                                              for _ in range(size - 1)]}
-
-
-def write_varint(value, width=5):
-    value &= (1 << (7 * width if width > 5 else 32)) - 1
-    out = bytearray()
-    while True:
-        byte = value & 127
-        value >>= 7
-        if value:
-            out.append(byte | 128)
-        else:
-            out.append(byte)
-            return bytes(out)
-
-
-class Raw(bytes):
-    """Pre-encoded bytes the encoder writes verbatim (NBT, nested data)."""
-
-
-class Encoder(Codec):
-    """Encode packets of one protocol state and direction from dict values."""
-
-    def packet(self, name, value=None):
-        if name not in self.ids:
-            raise KeyError(f"no {name} packet in this protocol state")
-        out = bytearray()
-        self.write(out, self.packets[name], value if value is not None else {}, [])
-        return self.ids[name], bytes(out)
-
-    def write(self, out, kind, value, scopes):
-        if isinstance(kind, str):
-            return self.named(out, kind, value, scopes)
-        name, args = kind
-        method = getattr(self, "write_" + name, None)
-        if method is None:
-            return self.write(out, self.instantiate(name, args), value, scopes)
-        return method(out, args, value, scopes)
-
-    def named(self, out, name, value, scopes):
-        if isinstance(value, Raw):
-            out += value
-            return value
-        if name in NUMBERS:
-            value = value or 0
-            if name in ("f32", "f64"):
-                value = float(value)
-            out += struct.pack(NUMBERS[name], value)
-            return value
-        if name == "varint":
-            out += write_varint(value or 0)
-            return value or 0
-        if name == "varlong":
-            out += write_varint(value or 0, 10)
-            return value or 0
-        if name == "bool":
-            out.append(1 if value else 0)
-            return bool(value)
-        if name == "UUID":
-            out += bytes.fromhex(value) if value else bytes(16)
-            return value
-        if name == "void":
-            return None
-        if name == "restBuffer":
-            out += value or b""
-            return value
-        if name in ("anonOptionalNbt", "optionalNbt", "anonymousNbt", "nbt"):
-            if value is not None:
-                raise ValueError(f"pass {name} values as Raw bytes")
-            out.append(0)  # TAG_End: no NBT.
-            return None
-        if name == "lpVec3":
-            if value and any(value):
-                raise ValueError("only the zero lpVec3 is supported")
-            out.append(0)
-            return value
-        if name == "string":
-            return self.write_pstring(out, {"countType": "varint"}, value, scopes)
-        definition = self.resolve(name)
-        if definition == "native":
-            raise ValueError(f"unsupported native {name}")
-        if isinstance(definition, list) and definition and definition[0] == "unverified":
-            raise ValueError(f"cannot encode unverified layout {name}: {definition[1]}")
-        return self.write(out, definition, value, scopes)
-
-    def write_count(self, out, args, count, scopes):
-        if "countType" in args:
-            self.write(out, args["countType"], count, scopes)
-        elif isinstance(args["count"], int) and args["count"] != count:
-            raise ValueError(f"fixed count {args['count']}, got {count}")
-
-    def write_pstring(self, out, args, value, scopes):
-        data = (value or "").encode()
-        self.write_count(out, args, len(data), scopes)
-        out += data
-        return value or ""
-
-    def write_buffer(self, out, args, value, scopes):
-        if value is None and isinstance(args.get("count"), int):
-            value = bytes(args["count"])
-        value = value or b""
-        self.write_count(out, args, len(value), scopes)
-        out += value
-        return value
-
-    def write_array(self, out, args, value, scopes):
-        value = value or []
-        self.write_count(out, args, len(value), scopes)
-        return [self.write(out, args["type"], entry, scopes) for entry in value]
-
-    def write_option(self, out, args, value, scopes):
-        out.append(0 if value is None else 1)
-        return None if value is None else self.write(out, args, value, scopes)
-
-    def write_container(self, out, args, value, scopes):
-        value = dict(value or {})
-        written = {}
-        scopes = scopes + [written]
-        # Counts named by a later array default to that array's length.
-        for field in args:
-            kind = field["type"]
-            if isinstance(kind, list) and kind[0] in ("array", "buffer") and \
-                    isinstance(kind[1].get("count"), str) and "/" not in kind[1]["count"]:
-                value.setdefault(kind[1]["count"], len(value.get(field["name"]) or []))
-        for field in args:
-            if field.get("anon"):
-                result = self.write(out, field["type"], value, scopes)
-                if isinstance(result, dict):
-                    written.update(result)
-            else:
-                written[field["name"]] = self.write(out, field["type"], value.get(field["name"]), scopes)
-        return written
-
-    def write_switch(self, out, args, value, scopes):
-        key = self.lookup(args["compareTo"], scopes)
-        if isinstance(key, bool):
-            key = "true" if key else "false"
-        key = str(key)
-        if key in args["fields"]:
-            kind = args["fields"][key]
-        elif "default" in args:
-            kind = args["default"]
-        else:
-            return None
-        return self.write(out, kind, value, scopes)
-
-    def write_mapper(self, out, args, value, scopes):
-        mappings = {name: int(key, 0) for key, name in args["mappings"].items()}
-        if value is None:
-            raw = 0 if 0 in mappings.values() else min(mappings.values())
-            value = next(name for name, key in mappings.items() if key == raw)
-        elif isinstance(value, int) and not isinstance(value, bool):
-            raw = value
-        else:
-            raw = mappings[value]
-        self.write(out, args["type"], raw, scopes)
-        return value
-
-    def write_bitfield(self, out, args, value, scopes):
-        value = value or {}
-        bits = sum(field["size"] for field in args)
-        raw = 0
-        for field in args:
-            part = value.get(field["name"], 0) & ((1 << field["size"]) - 1)
-            raw = raw << field["size"] | part
-        out += raw.to_bytes(bits // 8, "big")
-        return value
-
-    def write_bitflags(self, out, args, value, scopes):
-        value = value or {}
-        flags = args["flags"]
-        if isinstance(flags, list):
-            flags = {name: 1 << index for index, name in enumerate(flags)}
-        raw = sum(mask for name, mask in flags.items() if value.get(name))
-        self.write(out, args["type"], raw, scopes)
-        return value
-
-    def write_registryEntryHolder(self, out, args, value, scopes):
-        value = value or {args["baseName"]: 0}
-        if args["baseName"] in value:
-            out += write_varint(value[args["baseName"]] + 1)
-        else:
-            out += write_varint(0)
-            self.write(out, args["otherwise"]["type"], value[args["otherwise"]["name"]], scopes)
-        return value
-
-    def write_registryEntryHolderSet(self, out, args, value, scopes):
-        value = value or {args["otherwise"]["name"]: []}
-        if args["base"]["name"] in value:
-            out += write_varint(0)
-            self.write(out, args["base"]["type"], value[args["base"]["name"]], scopes)
-        else:
-            entries = value[args["otherwise"]["name"]]
-            out += write_varint(len(entries) + 1)
-            for entry in entries:
-                self.write(out, args["otherwise"]["type"], entry, scopes)
-        return value

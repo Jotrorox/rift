@@ -1,0 +1,211 @@
+// A physical port is never transferred by the scaler. For groups with
+// more ports than allowed instances, lease a numbered place in the group
+// before exposing a vacancy, registering a game or starting a saved one.
+// Each voter promises a place to a single (owner, slot) pair. Two majorities
+// for the same place intersect even if the owners see different live hosts.
+use bus
+use cluster
+use config
+use control
+
+const PERMIT_MS: u64 = 1300
+const PROMISE_MS: u64 = 3000
+const OPEN_OFFER: usize = 1
+const RECOVERING_OFFER: usize = 2
+const ACTIVE_OFFER: usize = 3
+
+struct Offer { rank: usize, seat: usize, until: u64 }
+struct Promise { slot: usize, peer: usize, until: u64 }
+const NO_OFFER: Offer = Offer { rank: 0, seat: 0, until: 0 }
+const UNPROMISED: Promise = Promise { slot: 0, peer: 0, until: 0 }
+static var OFFERS: [Offer; MAX] = [NO_OFFER; MAX]
+static var PROMISES: [Promise; MAX] = [UNPROMISED; MAX]
+static var APPROVALS: [[u64; bus.PEERS]; MAX] = [[0; bus.PEERS]; MAX]
+static var RESIZED: [u64; MAX] = [0; MAX]
+
+// Single-host and full-width groups need no distributed coordination.
+pub fn elastic(i: usize) -> bool {
+    let g = LIVE[i].group
+    g.limit < g.slots && ENDPOINTS[g.first].hosts.len() > 1
+}
+
+fn forget_offer(i: usize) {
+    OFFERS[i] = NO_OFFER
+    APPROVALS[i] = [0; bus.PEERS]
+    // Never forget the vote for the previous owner early, even on a
+    // committed placement change or a live change of scaling policy.
+}
+
+fn resize_permits(i: usize, g: Group) {
+    if g.slots == 0 || !distributed(i) { return }
+    // Give all owners at least one full exchange under the new contract
+    // before picking spare ports. Keep valid places of running games.
+    if i == g.first { RESIZED[i] = now_ms() + 1000 }
+    if !owns(i) || !charged(i) || OFFERS[i].seat > g.limit || g.limit == g.slots { forget_offer(i) }
+}
+
+fn approve(i: usize, peer: usize, seat: usize, now: u64) -> bool {
+    let g = LIVE[i].group
+    if seat == 0 || seat > g.limit { return false }
+    // A restarted voter has forgotten its promises. Wait out any permit
+    // the previous process could have issued before granting a new one.
+    if DISCOVERY_UNTIL == 0 || now < DISCOVERY_UNTIL + 500 { return false }
+    let p = &mut PROMISES[g.first + seat - 1]
+    if p.until > now && (p.slot != i || p.peer != peer) { return false }
+    p.slot = i
+    p.peer = peer
+    p.until = now + PROMISE_MS
+    true
+}
+
+// Only the owner sends an offer, using the otherwise idle operation
+// serial of a standby row. A zero seat announces willingness during
+// discovery. A reply is useful only for the currently requested seat.
+pub fn capacity_offer(i: usize) -> u64 {
+    let o = OFFERS[i]
+    (o.rank * (MAX + 1) + o.seat) as u64
+}
+
+pub fn observe_offer(i: usize, peer: usize, value: u64) -> usize {
+    if !elastic(i) || !on_peer(i, peer) || value >= ((ACTIVE_OFFER + 1) * (MAX + 1)) as u64 { return 0 }
+    let rank = value as usize / (MAX + 1)
+    let seat = value as usize % (MAX + 1)
+    if seat > LIVE[i].group.limit || rank == 0 && seat != 0 { return 0 }
+    let now = now_ms()
+    OFFERS[i] = Offer { rank: rank, seat: seat, until: now + FRESH_MS }
+    seat
+}
+
+pub fn vote_capacity(i: usize, peer: usize, value: u64) -> u64 {
+    let seat = observe_offer(i, peer, value)
+    if approve(i, peer, seat, now_ms()) { seat as u64 } else { 0 }
+}
+
+pub fn capacity_reply(i: usize, peer: usize, sent: u64, seat: u64) {
+    if seat != 0 && seat == OFFERS[i].seat as u64 {
+        // Count from send time. An arbitrarily delayed reply can neither
+        // prolong an expired permit nor revive a superseded request.
+        APPROVALS[i][peer] = sent + PERMIT_MS
+    }
+}
+
+fn permitted(i: usize, now: u64) -> bool {
+    let g = LIVE[i].group
+    let seat = OFFERS[i].seat
+    if seat == 0 || seat > g.limit { return false }
+    let p = &PROMISES[g.first + seat - 1]
+    if p.slot != i || p.peer != config.SERVICE_ROUTES || p.until <= now { return false }
+    cluster.capacity_approved(&APPROVALS[i], now)
+}
+
+fn can_serve(i: usize) -> bool { !elastic(i) || permitted(i, now_ms()) }
+
+fn can_allocate(g: Group, i: usize) -> bool {
+    if g.limit == g.slots { return true }
+    if elastic(i) { return can_serve(i) }
+    charged(i) || local_registrations(g) < g.limit
+}
+
+// Preserve confirmed registrations first. A recovered registration can
+// claim an unused place before an empty endpoint but never preempts the
+// replacement already serving players on another host.
+fn offer_rank(i: usize, now: u64) -> usize {
+    if !owns(i) { return if OFFERS[i].until > now { OFFERS[i].rank } else { 0 } }
+    if charged(i) { return if permitted(i, now) { ACTIVE_OFFER } else { RECOVERING_OFFER } }
+    if CLOSING || !control.READY || control.DRAINING || control.MAINTENANCE || !control.available(group_base(i)) ||
+        !control.available(i) || paused(i) || OWNER == i || !usable_slot(i) { return 0 }
+    OPEN_OFFER
+}
+
+// Retire an obsolete disposable registration only after rediscovering
+// a full group and allowing previous proxies time to renew their holds.
+// Persistent worlds stay registered locally, ready to resume in place.
+fn reconcile_surplus(i: usize, now: u64) {
+    let s = &SERVERS[i]
+    if !s.active || !disposable(i) || s.reservations != 0 || s.players != 0 || s.stopping ||
+        now < RECOVER_UNTIL[i] || now < DISCOVERY_UNTIL + SERVICE_LEASE_MS ||
+        now < s.empty_since + SERVICE_LEASE_MS || OWNER == i || moving_group(i) || paused(i) ||
+        s.state == State.Starting || members(LIVE[i].group) < LIVE[i].group.limit || !may_remove(i) { return }
+    if s.pid == 0 && !world_offline(i) { return }
+    if persist(i, Change.Remove) { retire(i) }
+}
+
+// Choose willing standby endpoints with the same placement policy as
+// choose_open. Account for each provisional placement so spread and pack
+// still work when several places become available at once.
+fn standby_candidates(g: Group, ranks: &mut [usize; MAX], candidates: &mut [usize; ..MAX]) {
+    if candidates.len() >= g.limit { return }
+    var counts: [usize; config.SERVICE_ROUTES + 1] = [0; config.SERVICE_ROUTES + 1]
+    var headroom: [usize; config.SERVICE_ROUTES + 1] = [0; config.SERVICE_ROUTES + 1]
+    var seen: [bool; config.SERVICE_ROUTES + 1] = [false; config.SERVICE_ROUTES + 1]
+    for i in g.first..g.first + g.slots {
+        let route = REMOTE[i].route
+        if ranks[i] != OPEN_OFFER || seen[route] { continue }
+        let u = owner_usage(i)
+        counts[route] = u.instances
+        headroom[route] = memory_headroom(u)
+        seen[route] = true
+    }
+    while candidates.len() < g.limit {
+        var selected = config.NONE
+        for i in g.first..g.first + g.slots {
+            if ranks[i] != OPEN_OFFER { continue }
+            if selected == config.NONE { selected = i; continue }
+            let route = REMOTE[i].route
+            let old = REMOTE[selected].route
+            if better_host(g.placement, counts[route], counts[old], headroom[route], headroom[old]) { selected = i }
+        }
+        if selected == config.NONE { return }
+        candidates.push(selected)
+        counts[REMOTE[selected].route] += 1
+        ranks[selected] = 0
+    }
+}
+
+fn refresh_capacity(g: Group, now: u64) {
+    var ranks: [usize; MAX] = [0; MAX]
+    var seats: [usize; MAX] = [0; MAX]
+    var used: [bool; MAX] = [false; MAX]
+    var confirmed: usize = 0
+    var candidates: [usize; ..MAX] = []
+    for i in g.first..g.first + g.slots {
+        ranks[i] = offer_rank(i, now)
+        if owns(i) { OFFERS[i].rank = ranks[i] }
+        if ranks[i] == ACTIVE_OFFER { confirmed += 1 }
+    }
+    if now < DISCOVERY_UNTIL || now < RESIZED[g.first] { return }
+    for rank in [ACTIVE_OFFER, RECOVERING_OFFER] {
+        for i in g.first..g.first + g.slots {
+            if ranks[i] == rank && candidates.len() < g.limit { candidates.push(i) }
+        }
+    }
+    standby_candidates(g, &mut ranks, &mut candidates)
+    // Keep the seat of a higher-priority candidate before considering
+    // spare ports. Do not renumber other live games on every scale-down.
+    for i in &candidates {
+        let seat = OFFERS[i].seat
+        if seat != 0 && seat <= g.limit && !used[seat - 1] {
+            used[seat - 1] = true
+            seats[i] = seat
+        }
+    }
+    var next: usize = 0
+    for i in &candidates {
+        if seats[i] != 0 { continue }
+        while used[next] { next += 1 }
+        seats[i] = next + 1
+        used[next] = true
+    }
+    for i in g.first..g.first + g.slots {
+        if !owns(i) { continue }
+        if OFFERS[i].seat != seats[i] {
+            APPROVALS[i] = [0; bus.PEERS]
+            OFFERS[i].seat = seats[i]
+        }
+        if seats[i] != 0 {
+            let _ = approve(i, config.SERVICE_ROUTES, seats[i], now)
+        } else if confirmed >= g.limit && ranks[i] == RECOVERING_OFFER {
+            reconcile_surplus(i, now)
+        }
+    }
+}

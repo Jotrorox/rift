@@ -1,0 +1,61 @@
+use hal.host.Errno
+use os.file
+use os.process
+use os.sys
+
+// Windows checks reparse points via lstat before opening a file.
+const NOFOLLOW: i32 = 0
+// An append-only handle lacks FILE_WRITE_ATTRIBUTES for SetFileTime.
+// The receiver checks the exact end position before every write.
+const WORLD_APPEND: i32 = 0
+
+const SUPPORTS_KEEP: bool = false
+const CGROUPS: bool = false
+
+// Windows has no Unix mode. Never export synthesized group or public
+// permissions to a Unix destination. FILETIME counts 100 ns from 1601.
+pub fn world_mode(mode: u32) -> u32 { if mode & 0x49 != 0 { 0x1c0 } else { 0x180 } }
+
+extern "C" {
+    fn SetFileTime(handle: i64, created: usize, accessed: usize, modified: &u64) -> i32
+}
+
+fn restore_file_metadata(f: &file.File, mode: u32, mtime: u64) -> Result<(), Errno> {
+    let modified = 116_444_736_000_000_000 + mtime / 100
+    if SetFileTime(file.raw(f) as i64, 0, 0, &modified) == 0 { return Err(Errno { code: sys.EIO }) }
+    Ok(())
+}
+
+fn protect_child(i: usize, cmd: &mut process.Command) -> Result<(), Errno> { Ok(()) }
+async fn finish_limits(i: usize) {}
+
+// Use the authenticated process account’s available bytes, respecting quotas.
+extern "C" {
+    fn MultiByteToWideChar(code: u32, flags: u32, bytes: &u8, n: i32, wide: &mut u16, count: i32) -> i32
+    fn GetDiskFreeSpaceExW(folder: &u16, available: &mut u64, total: &mut u64, free: &mut u64) -> i32
+}
+
+fn disk_space(folder: &[u8]) -> (u64, u64) {
+    let cpath = match sys.cpath(folder) { Ok(v) => v, Err(_) => return (0, 0) }
+    var wide: [u16; 1024] = [0; 1024]
+    if MultiByteToWideChar(65001, 8, sys.first(&cpath), -1, &mut wide[0], 1024) <= 0 { return (0, 0) }
+    var available: u64 = 0
+    var total: u64 = 0
+    var free: u64 = 0
+    if GetDiskFreeSpaceExW(&wide[0], &mut available, &mut total, &mut free) == 0 { return (0, 0) }
+    (total, available)
+}
+
+// MEMORYSTATUSEX starts with two DWORDs followed by seven ULONGLONGs.
+extern "C" {
+    fn GlobalMemoryStatusEx(status: &mut [u64; 8]) -> i32
+}
+
+fn read_machine(r: &mut Resources) {
+    var status: [u64; 8] = [0; 8]
+    status[0] = 64
+    if GlobalMemoryStatusEx(&mut status) != 0 {
+        r.memory_total_mb = (status[1] / MIB) as usize
+        r.memory_available_mb = (status[2] / MIB) as usize
+    }
+}

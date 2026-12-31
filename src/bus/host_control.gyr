@@ -1,0 +1,95 @@
+// Trusted host entry points. Neither bus.publish nor bus.request acquires
+// control rights. Callers must check the plugin and operator grants first.
+use admin
+use encoding.json
+use fmt
+use managed
+use str
+
+pub fn record_control(actor: &[u8], op: &[u8], target: &[u8], ok: bool) {
+    let action = fmt.text(n = 64, "control.{}", op)
+    admin.record_service(actor, action.bytes(), target, if ok { 200 } else { 400 })
+    control_event(op, ok)
+}
+
+// Use the same nonblocking handlers as the local broker. In particular,
+// waiting for a transfer hook, restart or reload could wait for the plugin
+// that made this very call. A true receipt means the request was accepted.
+pub fn component_control(actor: &[u8], op: &[u8], req: json.Value, directory: bool, limit: usize, out: &mut [u8; >..]) -> bool {
+    let valid = match op {
+        "status" => return status_page(req, out, limit, directory),
+        "nodes" | "reload" => req.len() == 0,
+        "maintenance" => req.len() == 1 && req.has("enabled"),
+        "drain" => req.len() == 2 && req.has("backend") && req.has("enabled"),
+        "transfer" => req.len() == 2 && req.has("backend") && (req.has("target") || req.has("connection_id")),
+        "cluster" => known(req, &["command", "args"]),
+        "plugins" => {
+            let list = !req.has("action") || str.eq(req.get("action").as_str().unwrap_or(""), "list")
+            known(req, &["action", "name"]) && req.has("name") != list
+        }
+        _ => false,
+    }
+    if !valid || actor.len() > NAME { return false }
+    let subject = fmt.text(n = 64, "rift.control.{}", op)
+    var p = ANONYMOUS
+    p.name.extend(actor)
+    var action = IMMEDIATE
+    let ok = operate(&p, subject.bytes(), req, out, &mut action) && !str.eq(out, "false")
+    control_result(&p, subject.bytes(), req, ok, actor)
+    ok
+}
+
+// Only these verbs can reach the command parser. Target and optional
+// peer are single identifiers, never user-supplied command fragments.
+pub fn managed_action(actor: &[u8], op: &[u8], target: &[u8], peer: &[u8], refresh: bool, out: &mut [u8; >..]) -> bool {
+    let verb = match op {
+        "create" | "remove" | "start" | "stop" | "restart" | "download" | "sync" => op,
+        "group-start" => "group start",
+        "group-stop" => "group stop",
+        _ => return false,
+    }
+    if !managed.valid_name(target) {
+        out.extend("invalid managed server, group or template name")
+        return false
+    }
+    var line: [u8; ..128] = []
+    line.extend(verb)
+    line.push(b' ')
+    line.extend(target)
+    if peer.len() > 0 {
+        if !valid_name(peer) { out.extend("invalid group peer"); return false }
+        line.push(b' ')
+        line.extend(peer)
+    }
+    if refresh { line.extend(" refresh") }
+    let ok = managed.command(&line, out)
+    record_control(actor, op, target, ok)
+    ok
+}
+
+pub fn lua_control_inbox(requested: &[u8]) -> Result<[u8; ..256], &[u8]> {
+    var address: [u8; ..256] = []
+    if requested.len() == 0 {
+        let random = inbox()
+        address.extend("_INBOX.rift.lua.")
+        address.extend(&random[7..random.len()])
+    } else {
+        if requested.len() > 256 || !valid_subject(requested, false) || !str.starts_with(requested, "_INBOX.") ||
+            str.starts_with(requested, DECISION_PREFIX) {
+            return Err("expected a literal _INBOX. reply subject of up to 256 bytes")
+        }
+        address.extend(requested)
+    }
+    if address.len() > LIVE.subjects || LIVE.payload < 64 { return Err("server reply exceeds messaging limits") }
+    Ok(address)
+}
+
+pub fn lua_control_result(address: &[u8], ok: bool, message: &[u8]) {
+    var out: [u8; >..] = []
+    out.extend(if ok { "{\"ok\":true,\"data\":" } else { "{\"ok\":false,\"error\":" })
+    quote(&mut out, message)
+    out.push(b'}')
+    let fallback = if ok { "{\"ok\":true,\"data\":true}" } else { "{\"ok\":false,\"error\":\"server request refused\"}" }
+    let payload: &[u8] = if out.len() <= LIVE.payload { &out } else { fallback }
+    let _ = publish_as(address, payload, "", "")
+}

@@ -1,0 +1,95 @@
+// Map fixed-size pages only as new accounts appear. The mapped form uses
+// plain fields with explicit string lengths. No borrowed view can survive
+// a page allocation or a snapshot replacement.
+use mem
+
+const PAGE: usize = 1024
+struct Stored {
+    uuid: [u8; 16], first: u64, last: u64,
+    name: [u8; 16], ip: [u8; 47], server: [u8; 63], lang: [u8; 32],
+    name_len: u8, ip_len: u8, server_len: u8, lang_len: u8,
+}
+
+static var PAGES: Option<mem.Rows<Stored>> = None
+
+fn take_pages() -> mem.Rows<Stored> {
+    let owned = PAGES
+    PAGES = None
+    match owned { Some(rows) => rows, None => mem.rows<Stored>() }
+}
+
+fn reserve(i: usize) -> bool {
+    if i >= CAPACITY { return false }
+    if i < COUNT || i % PAGE != 0 { return true }
+    // Reserve both parts before persistently assigning this SQL slot.
+    // If either mapping fails, COUNT and the committed indexes stay put.
+    var links = take_links()
+    let indexed = mem.try_reserve(&mut links, PAGE).is_ok()
+    LINKS = Some(links)
+    if !indexed { return false }
+    var rows = take_pages()
+    let k = i / PAGE
+    var ok = true
+    if mem.count(&rows) <= k { ok = mem.add_row(&mut rows).is_ok() }
+    if ok {
+        var page = mem.empty<Stored>()
+        mem.swap_row(&mut rows, k, &mut page)
+        ok = mem.try_reserve(&mut page, PAGE).is_ok()
+        mem.swap_row(&mut rows, k, &mut page)
+        let _ = mem.release(page)
+    }
+    PAGES = Some(rows)
+    ok
+}
+
+fn write_record(i: usize, r: &Record) {
+    var row = Stored {
+        uuid: r.uuid, first: r.first_seen, last: r.last_seen,
+        name: [0; 16], ip: [0; 47], server: [0; 63], lang: [0; 32],
+        name_len: r.name.len() as u8, ip_len: r.last_ip.len() as u8,
+        server_len: r.last_server.len() as u8, lang_len: r.language.len() as u8,
+    }
+    for j in 0..r.name.len() { row.name[j] = r.name[j] }
+    for j in 0..r.last_ip.len() { row.ip[j] = r.last_ip[j] }
+    for j in 0..r.last_server.len() { row.server[j] = r.last_server[j] }
+    for j in 0..r.language.len() { row.lang[j] = r.language[j] }
+    var rows = take_pages()
+    var page = mem.empty<Stored>()
+    mem.swap_row(&mut rows, i / PAGE, &mut page)
+    // reserve() already secured the whole page, before any SQL commit.
+    if i % PAGE == mem.len(&page) {
+        mem.try_push(&mut page, row).unwrap()
+    } else {
+        mem.values_mut(&mut page)[i % PAGE] = row
+    }
+    mem.swap_row(&mut rows, i / PAGE, &mut page)
+    let _ = mem.release(page)
+    PAGES = Some(rows)
+}
+
+pub fn record_at(i: usize) -> Record {
+    let rows = take_pages()
+    let row = mem.row(&rows, i / PAGE)[i % PAGE]
+    PAGES = Some(rows)
+    var r = EMPTY
+    r.uuid = row.uuid
+    r.first_seen = row.first
+    r.last_seen = row.last
+    r.stamp = index_at(i).stamp
+    r.name.extend(&row.name[0..row.name_len as usize])
+    r.last_ip.extend(&row.ip[0..row.ip_len as usize])
+    r.last_server.extend(&row.server[0..row.server_len as usize])
+    r.language.extend(&row.lang[0..row.lang_len as usize])
+    r
+}
+
+fn clear_directory() {
+    let _ = mem.release_rows(take_pages())
+    let _ = mem.release(take_links())
+    HEADS = [0; BUCKETS]
+    NAMES = [0; BUCKETS]
+    COUNT = 0
+    FIRST = 0
+    LAST = 0
+    LATEST = 0
+}

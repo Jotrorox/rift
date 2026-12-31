@@ -1,0 +1,131 @@
+// In 1.18 an update carries the numeric block-entity type and a chunk
+// carries packed local coordinates. Earlier clients use update actions
+// and also expect the name and absolute coordinates inside the tag.
+use link.Fault
+use str
+use wire
+
+static CAVES_TILES: [&[u8]; 34] = [
+    "minecraft:furnace", "minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
+    "minecraft:jukebox", "minecraft:dispenser", "minecraft:dropper", "minecraft:sign",
+    "minecraft:mob_spawner", "minecraft:piston", "minecraft:brewing_stand", "minecraft:enchanting_table",
+    "minecraft:end_portal", "minecraft:beacon", "minecraft:skull", "minecraft:daylight_detector",
+    "minecraft:hopper", "minecraft:comparator", "minecraft:banner", "minecraft:structure_block",
+    "minecraft:end_gateway", "minecraft:command_block", "minecraft:shulker_box", "minecraft:bed",
+    "minecraft:conduit", "minecraft:barrel", "minecraft:smoker", "minecraft:blast_furnace",
+    "minecraft:lectern", "minecraft:bell", "minecraft:jigsaw", "minecraft:campfire",
+    "minecraft:beehive", "minecraft:sculk_sensor",
+]
+static CAVES_ACTION: [i32; 15] = [-1, 8, 21, 13, 14, 24, 18, 19, 20, 7, 22, 23, 30, 31, 32]
+
+fn caves_tile_kind(name: &[u8]) -> i32 {
+    for i in 0..CAVES_TILES.len() {
+        let v = CAVES_TILES[i]
+        if str.eq(v, name) || str.eq(&v[10..v.len()], name) { return i as i32 }
+    }
+    -1
+}
+
+fn caves_spawner(r: &mut Reader, out: &mut [u8; >..], f: Field) {
+    if r.target == 757 {
+        tag_name(out, 10, "SpawnData")
+        tag_name(out, 10, "entity")
+        out.extend(&r.bytes[f.value..f.stop])
+        out.push(0)
+    } else {
+        var data: Fields = []
+        children(r, f, &mut data)
+        let entity = field(r, &data, "entity")
+        if entity.kind == 10 {
+            tag_name(out, 10, "SpawnData")
+            out.extend(&r.bytes[entity.value..entity.stop])
+        } else { out.extend(&r.bytes[f.start..f.stop]) }
+    }
+}
+
+// dest >= 0 selects a standalone block_entity_data packet. Otherwise
+// the enclosing chunk supplies the high bits of the x and z positions.
+fn caves_tile(r: &mut Reader, out: &mut [u8; >..], cx: i32, cz: i32, dest: i32) -> bool {
+    let pos = r.at
+    var x: i32 = 0
+    var y: i32 = 0
+    var z: i32 = 0
+    var kind: i32 = -1
+    if dest >= 0 {
+        let p = caves_long(r)
+        x = ((p as i64) >> 38) as i32
+        y = (((p << 52) as i64) >> 52) as i32
+        z = (((p << 26) as i64) >> 38) as i32
+        if r.source == 757 { kind = vint(r) } else {
+            let code = byte(r) as usize
+            if code < CAVES_ACTION.len() { kind = CAVES_ACTION[code] }
+        }
+    } else if r.source == 757 {
+        let local = byte(r)
+        x = ((cx as u32) << 4) as i32 | ((local >> 4) as i32)
+        z = ((cz as u32) << 4) as i32 | ((local & 15) as i32)
+        y = (int16(r) as i16) as i32
+        kind = vint(r)
+    }
+    let ty = byte(r)
+    var list: Fields = []
+    if ty == 10 {
+        let _ = nbt_string(r)
+        fields(r, &mut list)
+    } else if ty != 0 || dest < 0 && r.source < 757 { r.bad = true }
+    if r.bad { return false }
+    if r.source < 757 {
+        let id = field(r, &list, "id")
+        if id.kind == 8 { kind = caves_tile_kind(field_text(r, id)) }
+        if dest < 0 {
+            let fx = field(r, &list, "x")
+            let fy = field(r, &list, "y")
+            let fz = field(r, &list, "z")
+            if fx.kind != 3 || fy.kind != 3 || fz.kind != 3 { r.bad = true; return false }
+            x = field_bits(r, fx) as i32
+            y = field_bits(r, fy) as i32
+            z = field_bits(r, fz) as i32
+            if (x >> 4) != cx || (z >> 4) != cz || y < -32768 || y > 32767 { r.bad = true; return false }
+        }
+    }
+    if kind < 0 || kind as usize >= CAVES_TILES.len() { return false }
+    if dest >= 0 {
+        var action: usize = 0
+        if r.target < 757 {
+            action = id_index(&CAVES_ACTION, kind)
+            if action == CAVES_ACTION.len() { return false }
+        }
+        wire.put_varint(out, dest)
+        out.extend(&r.bytes[pos..pos + 8])
+        if r.target == 757 { wire.put_varint(out, kind) } else { out.push(action as u8) }
+    } else if r.target == 757 {
+        out.push((((x & 15) << 4) | (z & 15)) as u8)
+        out.push((y >> 8) as u8)
+        out.push(y as u8)
+        wire.put_varint(out, kind)
+    }
+    if r.target == 757 && ty == 0 { out.push(0); return true }
+    out.extend(&[10, 0, 0])
+    if r.target < 757 {
+        name_field(out, "id", CAVES_TILES[kind as usize])
+        caves_integer(out, "x", x)
+        caves_integer(out, "y", y)
+        caves_integer(out, "z", z)
+    }
+    for i in 0..list.len() {
+        let f = list[i]
+        let name = field_key(r, f)
+        if str.eq(name, "x") || str.eq(name, "y") || str.eq(name, "z") || str.eq(name, "id") { continue }
+        if kind == 8 && str.eq(name, "SpawnPotentials") { continue }
+        if kind == 8 && f.kind == 10 && str.eq(name, "SpawnData") {
+            caves_spawner(r, out, f)
+        } else { out.extend(&r.bytes[f.start..f.stop]) }
+    }
+    out.push(0)
+    true
+}
+
+fn caves_tile_update(r: &mut Reader, dest: i32) -> Result<(), Fault> {
+    let _ = caves_tile(r, r.out, 0, 0, dest)
+    if done(r) { Ok(()) } else { Err(Fault.Invalid) }
+}

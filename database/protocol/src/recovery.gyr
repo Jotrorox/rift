@@ -1,0 +1,4 @@
+// Only live server databases send these zero-length status frames. The
+// first keeps the request in flight. The second rejects it without a commit.
+pub const RECONNECTING: [u8; 5] = [2, 0, 0, 0, 0]
+pub const UNAVAILABLE: [u8; 5] = [3, 0, 0, 0, 0]

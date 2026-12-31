@@ -1,0 +1,342 @@
+// Bulk changes select slots in the original image, then resolve collisions
+// in the staged image. A move can never select its new destination twice.
+use encoding.json
+use fmt
+use str
+
+fn source_code(name: &[u8]) -> Option<u8> {
+    if equal(name, "config") { return Some(CONFIG) }
+    if equal(name, "store") { return Some(STORE) }
+    if equal(name, "import") { return Some(IMPORT) }
+    if str.starts_with(name, "plugin:") && valid_name(&name[7..name.len()]) { return Some(PLUGIN) }
+    None
+}
+
+fn same_value(a: &Node, b: &Node) -> bool {
+    a.allow == b.allow && a.exp == b.exp && a.source == b.source && same_bytes(a.plugin, b.plugin) && same_bytes(a.text, b.text)
+}
+
+fn storage_key(n: &Node) -> Text {
+    if n.kind != PREFIX && n.kind != SUFFIX { return blob_text(n.key) }
+    var key: Text = []
+    key.extend(fmt.text(n = 12, "{}", n.priority).bytes())
+    key
+}
+
+fn next_character(text: &[u8], at: usize) -> usize {
+    var i = at + 1
+    while i < text.len() && text[i] & 192 == 128 { i += 1 }
+    i
+}
+
+// SQL LIKE. Backtracking needs only the most recent percent wildcard.
+// A single underscore consumes one Unicode code point, even in a meta key.
+fn like(pattern: &[u8], key: &[u8]) -> bool {
+    var p: usize = 0
+    var i: usize = 0
+    var repeat = NO
+    var start: usize = 0
+    while i < key.len() {
+        if p < pattern.len() {
+            if pattern[p] == b'%' { p += 1; repeat = p; start = i; continue }
+            if pattern[p] == b'_' { p += 1; i = next_character(key, i); continue }
+            if pattern[p] == b'\\' { p += 1 }
+            if p < pattern.len() && str.lower(key[i]) == str.lower(pattern[p]) { p += 1; i += 1; continue }
+        }
+        if repeat == NO { return false }
+        start = next_character(key, start)
+        i = start
+        p = repeat
+    }
+    while p < pattern.len() && pattern[p] == b'%' { p += 1 }
+    p == pattern.len()
+}
+
+// The same temporary index supports diffing whole stores after an import.
+// No entry survives a synchronous edit or holds a reference to a bank.
+const SLOT_BUCKETS: usize = NODES * 2
+static var SLOTS: [u32; SLOT_BUCKETS] = [0; SLOT_BUCKETS]
+
+fn build_slots(s: &State) {
+    SLOTS = [0; SLOT_BUCKETS]
+    for i in 0..s.nodes.len() {
+        let n = &s.nodes[i]
+        SLOTS[slot_bucket(s, n, n.owner)] = (i + 1) as u32
+    }
+}
+
+fn slot_bucket(s: &State, n: &Node, owner: usize) -> usize {
+    let h = hash_bytes(n.key) ^ hash_bytes(n.ctx.data) ^ (n.priority as u32 as u64)
+    var at = ((h as usize) ^ owner ^ ((n.kind as usize) << 10)) & (SLOT_BUCKETS - 1)
+    while SLOTS[at] != 0 {
+        let cur = &s.nodes[SLOTS[at] as usize - 1]
+        if cur.owner == owner && cur.kind == n.kind && cur.priority == n.priority &&
+            same_bytes(cur.key, n.key) && same_bytes(cur.ctx.data, n.ctx.data) { break }
+        at = (at + 1) & (SLOT_BUCKETS - 1)
+    }
+    at
+}
+
+struct Selection {
+    users: bool, groups: bool, subject: bool, owner: usize,
+    kind: u8, pattern: Text, by_value: bool, value: MetaValue,
+    scoped: bool, ctx: Context, source: Text,
+}
+
+const ANY_NODE: Selection = Selection {
+    users: true, groups: true, subject: false, owner: NO, kind: 255, pattern: [],
+    by_value: false, value: [], scoped: false, ctx: Context { data: Blob { pool: FILTER_POOL as u32, ..EMPTY_BLOB }, count: 0 }, source: [],
+}
+
+struct Patch {
+    delete: bool, value: Option<bool>, scoped: bool, ctx: Context,
+    exp: Option<u64>, source: Text,
+}
+const UNCHANGED: Patch = Patch { delete: false, value: None, scoped: false, ctx: GLOBAL, exp: None, source: [] }
+
+fn has_action(p: &Patch) -> bool {
+    p.delete || p.value.is_some() || p.scoped || p.exp.is_some() || p.source.len() != 0
+}
+
+fn select_scope(f: &mut Selection, v: &[u8]) -> bool {
+    f.users = !equal(v, "groups")
+    f.groups = !equal(v, "users")
+    equal(v, "any") || equal(v, "all") || !f.users || !f.groups
+}
+
+fn select_owner(s: &State, f: &mut Selection, who: &[u8], name: &[u8]) -> bool {
+    if f.subject { return false }
+    if equal(who, "group") && valid_name(name) { f.owner = group(s, name) } else if equal(who, "user") &&
+        (valid_username(name) || uuid(name).is_some()) { f.owner = user(s, name) } else { return false }
+    f.subject = true
+    true
+}
+
+fn matches_node(f: &Selection, n: &Node) -> bool {
+    if f.subject && f.owner != n.owner { return false }
+    if (n.owner < GROUPS && !f.groups) || (n.owner >= GROUPS && !f.users) { return false }
+    if f.kind != 255 && f.kind != n.kind { return false }
+    if f.scoped && !same_bytes(n.ctx.data, f.ctx.data) { return false }
+    if f.source.len() > 0 && !equal(&node_source(n), &f.source) { return false }
+    if f.by_value {
+        if n.kind == PERM || n.kind == PARENT {
+            if !equal(&f.value, if n.allow { "true" } else { "false" }) { return false }
+        } else if !equal(&node_text(n), &f.value) { return false }
+    }
+    f.pattern.len() == 0 || like(&f.pattern, &storage_key(n))
+}
+
+fn bulk_edit(s: &mut State, actor: &[u8], f: &Selection, patch: &Patch) -> Edit {
+    if !has_action(patch) { return Err(Issue.Syntax) }
+    var keep: [bool; >..] = []
+    var moved: [bool; >..] = []
+    var changed = false
+    for i in 0..s.nodes.len() {
+        keep.push(true)
+        moved.push(false)
+        let n = &s.nodes[i]
+        if !matches_node(f, n) { continue }
+        if n.source == CONFIG { return Err(Issue.Configured) }
+        if patch.delete {
+            keep[i] = false
+            changed = true
+            continue
+        }
+        var update = s.nodes[i]
+        if let Some(value) = patch.value {
+            if n.kind != PERM && n.kind != PARENT { return Err(Issue.Syntax) }
+            update.allow = value
+        }
+        if let Some(exp) = patch.exp { update.exp = exp }
+        if patch.source.len() > 0 {
+            update.source = match source_code(&patch.source) { Some(code) => code, None => return Err(Issue.Syntax) }
+            if update.source == CONFIG { return Err(Issue.Configured) }
+            update.plugin = EMPTY_BLOB
+            if update.source == PLUGIN {
+                update.plugin = match save_bytes(PLUGIN_POOL, &patch.source[7..patch.source.len()]) {
+                    Some(b) => b, None => return Err(Issue.Limit),
+                }
+            }
+        }
+        if patch.scoped {
+            update.ctx = patch.ctx
+            moved[i] = !same_bytes(update.ctx.data, n.ctx.data)
+        }
+        if !moved[i] && same_value(&update, n) { continue }
+        if !allowed_grant(actor, &update) { return Err(Issue.Denied) }
+        changed = true
+        if !retain_node(s, &mut update) { return Err(Issue.Limit) }
+        s.nodes[i] = update
+    }
+    if !changed { return Ok(false) }
+    if patch.scoped && !patch.delete {
+        SLOTS = [0; SLOT_BUCKETS]
+        for i in 0..s.nodes.len() {
+            let at = slot_bucket(s, &s.nodes[i], s.nodes[i].owner)
+            if SLOTS[at] != 0 {
+                let j = SLOTS[at] as usize - 1
+                if s.nodes[j].source == CONFIG || s.nodes[i].source == CONFIG { return Err(Issue.Configured) }
+                if !moved[i] { keep[i] = false; continue }
+                keep[j] = false
+            }
+            SLOTS[at] = (i + 1) as u32
+        }
+    }
+    var count: usize = 0
+    for i in 0..s.nodes.len() {
+        if !keep[i] { continue }
+        if count != i { s.nodes[count] = s.nodes[i] }
+        count += 1
+    }
+    while s.nodes.len() > count { let _ = s.nodes.pop() }
+    Ok(true)
+}
+
+// Reject misspelled filters instead of broadening a destructive operation.
+fn json_fields(v: json.Value, allowed: &[u8], allow_unknown: bool = false) -> bool {
+    if !json.is_object(v) { return false }
+    var it = json.iter(v)
+    var seen: u64 = 0
+    while let Some(item) = json.next(&mut it) {
+        let key = json.key(item)
+        var words = str.fields(allowed)
+        var bit: u64 = 1
+        var found = false
+        while let Some(name) = words.next() {
+            if json.eq(key, name) {
+                if seen & bit != 0 { return false }
+                seen |= bit
+                found = true
+                break
+            }
+            bit <<= 1
+        }
+        if !found && !allow_unknown { return false }
+    }
+    true
+}
+
+fn filter_text(v: json.Value, dest: &mut Text, empty: bool) -> bool {
+    if !json.exists(v) { return true }
+    let text = match json_text(v) { Some(value) => value, None => return false }
+    if !empty && text.len() == 0 { return false }
+    dest = text
+    true
+}
+
+fn select_json(s: &State, value: json.Value, f: &mut Selection) -> bool {
+    if !json_fields(value, "subjects subject kind key_like value contexts source") { return false }
+    if json.has(value, "subjects") && !select_scope(f, value.get("subjects").as_str().unwrap_or("")) { return false }
+    let who = value.get("subject")
+    if json.exists(who) {
+        if !json_fields(who, "user group") || json.len(who) != 1 { return false }
+        let kind: &[u8] = if json.has(who, "group") { "group" } else { "user" }
+        if !select_owner(s, f, kind, who.get(kind).as_str().unwrap_or("")) { return false }
+    }
+    if json.has(value, "kind") {
+        f.kind = match kind_of(value.get("kind").as_str().unwrap_or("")) { Some(k) => k, None => return false }
+    }
+    if !filter_text(value.get("key_like"), &mut f.pattern, false) ||
+        !filter_text(value.get("source"), &mut f.source, false) { return false }
+    if json.has(value, "value") { f.value = match json_meta(value.get("value")) { Some(t) => t, None => return false } }
+    if f.source.len() > 0 && source_code(&f.source).is_none() { return false }
+    f.by_value = json.has(value, "value")
+    f.scoped = json.has(value, "contexts")
+    read_contexts(value.get("contexts"), &mut f.ctx)
+}
+
+fn patch_json(v: json.Value, p: &mut Patch) -> bool {
+    if !json_fields(v, "delete value contexts expires_at permanent source") { return false }
+    if json.has(v, "value") {
+        p.value = v.get("value").as_bool()
+        if p.value.is_none() { return false }
+    }
+    if json.has(v, "delete") { p.delete = match v.get("delete").as_bool() { Some(b) => b, None => return false } }
+    if json.has(v, "expires_at") {
+        let expiry_time = v.get("expires_at").as_u64().unwrap_or(0)
+        if expiry_time <= now() { return false }
+        p.exp = Some(expiry_time)
+    }
+    if json.has(v, "permanent") {
+        if v.get("permanent").as_bool().is_none() { return false }
+        if v.get("permanent").as_bool().unwrap_or(false) {
+            if p.exp.is_some() { return false }
+            p.exp = Some(0)
+        }
+    }
+    if !filter_text(v.get("source"), &mut p.source, false) ||
+        (p.source.len() > 0 && (source_code(&p.source).is_none() || equal(&p.source, "config"))) { return false }
+    p.scoped = json.has(v, "contexts")
+    read_contexts(v.get("contexts"), &mut p.ctx) && has_action(p)
+}
+
+fn bulk_args(s: &State, a: &Args, f: &mut Selection, p: &mut Patch, dry: &mut bool) -> bool {
+    var i: usize = 1
+    if is(a, i, "groups") || is(a, i, "users") || is(a, i, "all") {
+        if !select_scope(f, &lower_text(arg(a, i))) { return false }
+        i += 1
+    }
+    while i < a.spans.len() {
+        let v = arg(a, i + 1)
+        if is(a, i, "--dry-run") { dry = true; i += 1; continue }
+        if is(a, i, "delete") { p.delete = true; i += 1; continue }
+        if is(a, i, "permanent") {
+            if p.exp.is_some() { return false }
+            p.exp = Some(0)
+            i += 1
+            continue
+        }
+        if i + 1 >= a.spans.len() || (v.len() > MAX_TEXT && !is(a, i, "value") && !is(a, i, "context") && !is(a, i, "set-context")) { return false }
+        if is(a, i, "kind") && f.kind == 255 {
+            f.kind = match kind_of(v) { Some(k) => k, None => return false }
+        } else if is(a, i, "key") && v.len() > 0 && f.pattern.len() == 0 {
+            f.pattern.extend(v)
+        } else if is(a, i, "value") && !f.by_value {
+            f.by_value = true
+            f.value.extend(v)
+        } else if is(a, i, "source") && f.source.len() == 0 && source_code(v).is_some() {
+            f.source.extend(v)
+        } else if is(a, i, "subject") {
+            let (who, owner) = match str.split_once(v, b':') { Some(parts) => parts, None => return false }
+            if !select_owner(s, f, who, owner) { return false }
+        } else if is(a, i, "context") {
+            if !add_pair(&mut f.ctx, v) { return false }
+            f.scoped = true
+        } else if is(a, i, "set-context") {
+            if !add_pair(&mut p.ctx, v) { return false }
+            p.scoped = true
+        } else if is(a, i, "set-value") && p.value.is_none() && (is(a, i + 1, "true") || is(a, i + 1, "false")) {
+            p.value = Some(is(a, i + 1, "true"))
+        } else if is(a, i, "set-expiry") && p.exp.is_none() {
+            p.exp = expiry(v, now())
+            if p.exp.is_none() { return false }
+        } else if is(a, i, "set-source") && p.source.len() == 0 && source_code(v).is_some() && !equal(v, "config") {
+            p.source.extend(v)
+        } else { return false }
+        i += 2
+    }
+    has_action(p)
+}
+
+fn bulk_command(actor: &[u8], server: &[u8], audit: &[u8], line: &[u8], a: &Args, out: &mut [u8; >..]) -> bool {
+    let s = &mut STATES[1 - LIVE]
+    if !copy_state(s, current()) { return fail(out, reason(Issue.Limit)) }
+    var f = ANY_NODE
+    var patch = UNCHANGED
+    var dry = false
+    if !bulk_args(s, a, &mut f, &mut patch, &mut dry) { return fail(out, reason(Issue.Syntax)) }
+    let trusted = actor.len() == 0 || has(actor, "rift.perms.escalate", server)
+    if !trusted && patch.source.len() > 0 { return fail(out, reason(Issue.Denied)) }
+    let changed = match bulk_edit(s, if trusted { "" } else { actor }, &f, &patch) {
+        Ok(b) => b,
+        Err(e) => return fail(out, reason(e)),
+    }
+    if dry {
+        if !within_limits(s) { return fail(out, reason(Issue.Limit)) }
+        collect_effects(current(), s)
+        preview(current(), s, out)
+        return true
+    }
+    if !changed { out.extend("No changes."); return true }
+    publish(s, audit, line, out)
+}

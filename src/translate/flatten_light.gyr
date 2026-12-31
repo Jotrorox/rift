@@ -1,0 +1,155 @@
+// 1.14 moves the two nibble arrays per section to Update Light. A
+// column may be preceded by several partial updates, and updates for
+// different columns can interleave. Retain the newest value of each
+// mask bit, capped to 64 packets and one MiB per active connection.
+use link.Fault
+use wire
+
+struct FlattenLight {
+    arrays: [usize; 36],
+    keep: [usize; ..128],
+}
+
+static FLATTEN_LIT: [u8; 2048] = [255; 2048]
+static FLATTEN_DARK: [u8; 2048] = [0; 2048]
+
+fn flatten_light_record(r: &mut Reader, arrays: &mut [usize; 36], keep: bool) {
+    var masks: [i32; 4] = [0; 4]
+    for i in 0..4 {
+        let mask = vint(r)
+        if mask < 0 || mask > 262143 { r.bad = true; return }
+        masks[i] = mask
+    }
+    for kind in 0..2 {
+        if masks[kind] & masks[kind + 2] != 0 { r.bad = true; return }
+        for i in 0..18 {
+            let at = kind * 18 + i
+            let bit: i32 = 1 << i
+            if masks[kind] & bit != 0 {
+                if vint(r) != 2048 { r.bad = true; return }
+                if keep && arrays[at] == 0 { arrays[at] = r.at }
+                skip(r, 2048)
+            } else if keep && arrays[at] == 0 && masks[kind + 2] & bit != 0 { arrays[at] = 1 }
+            if r.bad { return }
+        }
+    }
+}
+
+fn flatten_hold(t: &mut State, r: &mut Reader) -> Result<(), Fault> {
+    let _ = vint(r)
+    let _ = vint(r)
+    var arrays: [usize; 36] = [0; 36]
+    flatten_light_record(r, &mut arrays, false)
+    if !done(r) { return Err(Fault.Invalid) }
+    // The scratch buffer starts with the new packet and then the old
+    // packets from newest to oldest. Only retain complete records.
+    let stop = r.end
+    r.end = r.bytes.len()
+    var end = stop
+    for _i in 1..64 {
+        if r.at >= r.end { break }
+        let _ = vint(r)
+        let _ = vint(r)
+        flatten_light_record(r, &mut arrays, false)
+        if r.bad { return Err(Fault.Invalid) }
+        if r.at > 1048576 { break }
+        end = r.at
+    }
+    store(t, &r.bytes[0..end])?
+    r.end = stop
+    r.at = stop
+    r.mark = stop
+    Ok(())
+}
+
+fn flatten_collect_lights(r: &mut Reader, x: i32, z: i32, lights: &mut FlattenLight) {
+    let at = r.at
+    let stop = r.end
+    r.at = stop
+    r.end = r.bytes.len()
+    while r.at < r.end && !r.bad {
+        let start = r.at
+        let cx = vint(r)
+        let cz = vint(r)
+        let wanted = cx == x && cz == z
+        flatten_light_record(r, &mut lights.arrays, wanted)
+        if !wanted {
+            if lights.keep.len() >= 128 { r.bad = true; break }
+            lights.keep.push(start)
+            lights.keep.push(r.at)
+        }
+    }
+    r.at = at
+    r.end = stop
+}
+
+fn flatten_retire_lights(t: &mut State, r: &mut Reader, lights: &FlattenLight) -> Result<(), Fault> {
+    if t.cached == 0 { return Ok(()) }
+    if lights.keep.len() == 0 { discard(t); return Ok(()) }
+    let base = r.end
+    var dest = base
+    for i in 0..lights.keep.len() / 2 {
+        let start = lights.keep[2 * i]
+        let end = lights.keep[2 * i + 1]
+        if dest == start { dest = end; continue }
+        for j in start..end {
+            r.bytes[dest] = r.bytes[j]
+            dest += 1
+        }
+    }
+    if dest != r.bytes.len() { store(t, &r.bytes[base..dest])? }
+    Ok(())
+}
+
+// The first 18 offsets are sky, the next 18 block. Index 0 is the
+// extra section below Y=0, index 17 the extra section above Y=255.
+fn flatten_light_array(r: &mut Reader, offset: usize, sky: bool) {
+    if offset >= 2 { r.out.extend(&r.bytes[offset..offset + 2048]) } else if sky && offset == 0 {
+        r.out.extend(&FLATTEN_LIT)
+    } else { r.out.extend(&FLATTEN_DARK) }
+}
+
+// Index the inline arrays without decoding the section twice. The caller
+// later validates and transcodes the indices and global palette entries.
+fn flatten_scan_lights(r: &mut Reader, mask: i32, sky: bool, lights: &mut FlattenLight) {
+    let begin = r.at
+    for i in 0..16 {
+        if mask & (1 << i) == 0 { continue }
+        let width = byte(r) as usize
+        if width <= 8 {
+            for _j in 0..count(r, 256) { let _ = vint(r) }
+        } else if width != 14 { r.bad = true }
+        let words = count(r, 896)
+        skip(r, words * 8)
+        lights.arrays[19 + i] = r.at
+        skip(r, 2048)
+        if sky {
+            lights.arrays[1 + i] = r.at
+            skip(r, 2048)
+        }
+        if r.bad { return }
+    }
+    r.at = begin
+}
+
+fn flatten_emit_lights(r: &mut Reader, lights: &FlattenLight, mask: i32, full: bool, sky: bool, x: i32, z: i32, start: usize, cuts: &mut [usize; >..]) {
+    let blocks = mask << 1
+    let sky_mask: i32 = if sky { if full { 262142 } else { blocks } } else { 0 }
+    r.out[start] = 36
+    wire.put_varint(r.out, x)
+    wire.put_varint(r.out, z)
+    wire.put_varint(r.out, sky_mask)
+    wire.put_varint(r.out, blocks)
+    wire.put_varint(r.out, if full && sky { 1 } else { 0 })
+    wire.put_varint(r.out, if full { 262143 ^ blocks } else { 0 })
+    for i in 0..36 {
+        let lit = i < 18
+        let present = if lit { sky_mask } else { blocks }
+        if present & (1 << (i % 18)) != 0 {
+            wire.put_varint(r.out, 2048)
+            flatten_light_array(r, lights.arrays[i], lit)
+        }
+    }
+    cuts.push(r.out.len())
+    r.out.push(33)
+}
