@@ -2,7 +2,7 @@ import { search } from './search.js'
 
 const root = document.documentElement
 const theme = document.querySelector('[data-theme-button]')
-theme.addEventListener('click', () => {
+theme?.addEventListener('click', () => {
   const dark = root.dataset.theme === 'dark' ||
     (!root.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches)
   root.dataset.theme = dark ? 'light' : 'dark'

@@ -21,14 +21,7 @@ export function build({
   guides(site)
   if (out === join(source, 'dist')) rmSync(out, { recursive: true, force: true })
   cpSync(join(source, 'assets'), join(out, 'assets'), { recursive: true })
-  for (const [name, pkg, font] of [
-    ['sans', '@fontsource-variable/ibm-plex-sans', 'ibm-plex-sans-latin-wght-normal.woff2'],
-    ['mono', '@fontsource/ibm-plex-mono', 'ibm-plex-mono-latin-400-normal.woff2'],
-  ]) {
-    const dir = join(source, 'node_modules', pkg)
-    cpSync(join(dir, 'files', font), join(out, 'assets', name + '.woff2'))
-    cpSync(join(dir, 'LICENSE'), join(out, 'assets', name + '-LICENSE.txt'))
-  }
+  cpSync(join(root, 'src/web/rift.svg'), join(out, 'assets/rift.svg'))
   const write = (file, content) => writeFileSync(join(out, file), content)
   write('assets/search.json', JSON.stringify(site.index))
   write('index.html', home(site))

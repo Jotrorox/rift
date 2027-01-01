@@ -1,6 +1,11 @@
-# Rift documentation site
+# Rift website and documentation
 
-The website builds from the root [README](../README.md), the Markdown files in
+Edit [home.mjs](home.mjs) for the Starwell homepage, [home.css](assets/home.css)
+for layout and [home.js](assets/home.js) for interactions, motion and optional
+sound. The build copies the [Rift icon](../src/web/rift.svg) shared with the
+dashboard and status page.
+
+The documentation builds from the root [README](../README.md), the Markdown files in
 `docs/` and [VERSION](../VERSION). Edit those files to change the published
 guides. Each guide has its own static HTML page. Search downloads the section
 index when first opened. All styles, scripts, fonts and illustrations ship

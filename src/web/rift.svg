@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 48">
-  <path fill="#11a39a" d="M22 0 41 10 29 17 10 7Z"/>
-  <path fill="#08716e" d="m3 11 19 10v27L3 37Z"/>
-  <path fill="#55debd" d="m27 22 14-8v22l-14 8Z"/>
-  <path fill="#f3fffd" d="m10 22 5 3v8l-5-3Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Rift Threshold B — Starwell">
+  <title>Rift Threshold B — Starwell</title>
+  <desc>Three widening steps lead to a floating star in the arched opening of the R.</desc>
+  <g fill="#9061FF" fill-rule="evenodd">
+    <path d="M10 116V12H87L113 38V65L91 87L117 116H84L67 94V65H85V35H49A20 20 0 0 0 29 55V94Z"/>
+    <path d="M48 43Q46 57 34 59Q46 61 48 75Q50 61 62 59Q50 57 48 43Z M41 83H55L59 90H37ZM33 96H63L68 103H28ZM23 109H73L79 116H17Z"/>
+  </g>
 </svg>

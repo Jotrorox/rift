@@ -148,7 +148,7 @@ sha256 = "d684c3e8df98399c8ccb26d9fc47b336a3cbcc585179e854a2820156d9f97edb"
 [[read]]
 path = "src/web/index.html"
 size = 2835
-sha256 = "76b8944f1ca0fee59089b251fdb9557b21d616153258e1fbe4abff1ed5c98ece"
+sha256 = "f7df948de7ff7339ec1485d9e14d2ea7486bc1728680fd67f9bb7b0eae804a72"
 
 [[read]]
 path = "src/web/portal.svg"
@@ -157,13 +157,13 @@ sha256 = "3e3b2b7bd60eb3ac7724e754d9654f8d9a504fa770b6690bf7f2c01309f7e12b"
 
 [[read]]
 path = "src/web/rift.svg"
-size = 270
-sha256 = "b8e760fcc331333012abf92123d868b1b277e96f26a3c85aed18b418c0faab81"
+size = 566
+sha256 = "9aa788555e0847d3ce8dcfeebe60dc493db4b85be34b9b86b1cbc2068da380e1"
 
 [[read]]
 path = "src/web/status.html"
 size = 1973
-sha256 = "a8fece5494f048604fdb4951b54ef1d0f5d6547daa2f837a6e2be45b6eced4c1"
+sha256 = "c781e5063561ce69daa21c5156475d5d4d9ed7f648b4768ae72f32ceb3e6970a"
 
 [[read]]
 path = "src/web/status.js"
