@@ -34,8 +34,10 @@ function verify(out, site) {
   }
   assert.equal(anchors.size, site.pages.length + 3)
   for (const { href } of site.index) links.push(['assets/search.json', href])
-  const css = readFileSync(join(out, 'assets/style.css'), 'utf8')
-  for (const [, href] of css.matchAll(/url\(([^)]+)\)/g)) links.push(['assets/style.css', href])
+  for (const file of files.filter(f => f.endsWith('.css'))) {
+    const css = readFileSync(join(out, file), 'utf8')
+    for (const [, href] of css.matchAll(/url\(["']?([^)"']+)["']?\)/g)) links.push([file, href])
+  }
   const base = 'https://docs.example' + site.base
   for (const [file, link] of links) {
     const url = new URL(link, base + file)
@@ -60,6 +62,12 @@ test('reproducible site, every internal link, fragment, search target and static
   const site = build({ base: '/group/rift', out: first })
   assert.equal(site.base, '/group/rift/')
   const files = verify(first, site)
+  const home = readFileSync(join(first, 'index.html'), 'utf8')
+  assert(home.includes(`href="${site.base}docs/"`))
+  assert(home.includes(`src="${site.base}assets/starwell.webp"`))
+  assert(home.includes(`href="${site.base}assets/rift.svg"`))
+  assert.deepEqual(readFileSync(join(first, 'assets/rift.svg')),
+    readFileSync(join(import.meta.dirname, '../src/web/rift.svg')))
   const repeat = build({ base: 'group/rift/', out: second })
   assert.deepEqual(files, verify(second, repeat))
   for (const file of files) {
@@ -86,6 +94,9 @@ test('root deployment and pinned source references', t => {
   const site = build({ ref: 'a1b2c3', repo: 'fork/project', out })
   assert.equal(site.base, '/')
   verify(out, site)
+  const home = readFileSync(join(out, 'index.html'), 'utf8')
+  assert(home.includes('href="https://github.com/fork/project/releases/latest"'))
+  assert(home.includes('href="https://github.com/fork/project/blob/a1b2c3/LICENSE"'))
   const overview = readFileSync(join(out, 'docs/overview/index.html'), 'utf8')
   assert.match(overview, /href="https:\/\/github\.com\/fork\/project\/blob\/a1b2c3\/README.md"/)
   assert.match(overview, /href="\/docs\/install\/"/)

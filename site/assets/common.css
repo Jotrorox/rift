@@ -1,0 +1,67 @@
+@font-face {
+  font-family: Jakarta;
+  src: url(plus-jakarta-sans.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: Mono;
+  src: url(geist-mono.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  color-scheme: light;
+  --paper: #fff;
+  --wash: #f5f5ff;
+  --ink: #13131a;
+  --text: #343449;
+  --soft: #5b5c75;
+  --line: #dbdbea;
+  --link: #6132c9;
+  --highlight: #eee8ff;
+  --mono: Mono, ui-monospace, monospace;
+  --bar: 72px;
+}
+:root[data-theme=dark], .starwell {
+  color-scheme: dark;
+  --paper: #090c20;
+  --wash: #14172e;
+  --ink: #f5f5ff;
+  --text: #e0e0ef;
+  --soft: #bcbdd6;
+  --line: #ffffff26;
+  --link: #b497ff;
+  --highlight: #342553;
+}
+.skip { position: fixed; top: -100px; left: 20px; z-index: 20; background: var(--paper); padding: 8px }
+.skip:focus { top: 10px }
+
+/* Search */
+dialog {
+  width: min(94vw, 680px);
+  border: 1px solid var(--line);
+  padding: 0;
+  color: var(--text);
+  background: var(--paper);
+  border-radius: 12px;
+  margin: 10dvh auto auto;
+  box-shadow: 0 18px 62px #03192740;
+}
+dialog::backdrop { background: #05172380 }
+dialog button { display: flex; padding: 8px; border-radius: 6px }
+dialog form { display: flex; padding: 14px 18px; align-items: center; gap: 12px; border-bottom: 1px solid var(--line) }
+dialog input { color: inherit; background: none; border: 0; font: inherit; flex: 1; min-width: 0; outline: none; padding: 5px 0 }
+dialog input:focus-visible { outline: none }
+dialog form:focus-within { border-color: var(--link) }
+dialog p { margin: .87em 0; padding: 0 22px; color: var(--soft); font-size: 15px }
+#matches { padding: 0 8px 8px; max-height: 55dvh; overflow-y: auto }
+#matches a { display: block; padding: 10px 14px; border-radius: 7px; color: var(--soft); text-decoration: none }
+#matches a:hover, #matches a[aria-selected=true] { background: var(--highlight) }
+#matches strong { display: block; line-height: 1.4; font-size: 16px }
+#matches span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 14px; overflow: hidden; line-height: 1.5; margin-top: 4px }
+@media (max-width: 720px) {
+  dialog { margin-top: 3dvh }
+  dialog form { padding: 8px 12px }
+  #matches { max-height: 58dvh }
+}

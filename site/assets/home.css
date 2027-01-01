@@ -1,0 +1,231 @@
+* { box-sizing: border-box }
+:root { --copy: #c8c9dd; --gutter: 6%; --height: 104px }
+html { scroll-behavior: smooth; scroll-padding-top: 12px }
+body { margin: 0; color: white; background: var(--paper); font: 500 1rem/1.5 Jakarta, Arial, sans-serif; letter-spacing: -0.02em }
+
+:focus-visible { outline: 3px solid currentColor; outline-offset: 5px }
+::selection { background: #622ee4; color: white }
+a { color: inherit; text-decoration: none }
+button { color: inherit; cursor: pointer; background: none; border: 0; padding: 0; letter-spacing: inherit; font: inherit }
+svg, img { display: block }
+h1, h2, p { margin: 0 }
+h1, h2 { font-weight: 730; line-height: 1.04; letter-spacing: -0.062em }
+h2 { font-size: clamp(2.6rem, 5vw, 5.6rem) }
+p { color: var(--copy); font-size: clamp(1.05rem, 1.35vw, 1.3rem); line-height: 1.62; font-weight: 450 }
+p a, .text-link { color: var(--link); text-decoration: underline; text-underline-offset: 4px }
+p a:hover, .text-link:hover { text-decoration-thickness: 2px }
+code { font: 450 0.96em/1.6 var(--mono); letter-spacing: -0.03em }
+.icon { width: 1.23em; height: 1.23em; flex: none; stroke-width: 1.9 }
+.frame { width: min(calc(100% - 2 * var(--gutter)), 1560px); margin-inline: auto }
+.hero {
+  background: #05081b;
+  --copy: #e0e0ef;
+  min-height: max(690px, 100svh);
+  isolation: isolate;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+}
+.bar, .bar nav, .bar-actions, .brand, .git, .button, .actions, footer, footer > div, .ambience, .platform { display: flex; align-items: center }
+.bar { min-height: var(--height); justify-content: space-between; font-size: 0.95rem; font-weight: 580; position: relative; z-index: 5; gap: 2rem }
+.brand { font-size: 1.87rem; letter-spacing: -0.063em; font-weight: 790; gap: 0.28em; line-height: 1 }
+.mark { width: 1.34em; height: 1.34em }
+.bar nav { gap: clamp(1.5rem, 3vw, 3.8rem) }
+.bar-actions { gap: 1.3rem }
+.bar nav a, footer div :is(a, button) { padding: 0.5rem 0 }
+.bar nav a:hover, footer div :is(a, button):hover, .git:hover { text-decoration: underline; text-underline-offset: 5px }
+.git, .button, .ambience { gap: 0.65em; justify-content: center; line-height: 1; white-space: nowrap }
+.git { padding: 0.75rem 1.15rem; border: 1px solid var(--line); border-radius: 99px }
+.git svg { fill: currentColor; stroke-width: 1.3; width: 1.35em; height: 1.35em }
+.mobile-nav { display: none }
+.intro h1 { font-size: clamp(4rem, 7.3vw, 8.35rem); font-weight: 720; letter-spacing: -0.058em; word-spacing: 0.04em; line-height: 1.065 }
+.intro p { max-width: 25.5em; margin: 1.6em 0 1.8em; font-size: clamp(1.1rem, 1.4vw, 1.4rem) }
+.actions { gap: 0.85rem; flex-wrap: wrap }
+.button {
+  min-height: 3.55rem;
+  font-weight: 660;
+  font-size: 1rem;
+  padding: 0.9em 1.45em;
+  border-radius: 14px;
+  letter-spacing: -0.024em;
+  width: fit-content;
+}
+.button:hover { filter: brightness(0.93) }
+.primary { background: linear-gradient(#8654f9, #7442e5); color: white; box-shadow: inset 0 1px 0 #ffffff60, 0 6px 28px #5a20dc35 }
+.secondary { background: #ffffff10; border: 1px solid #ffffff36; backdrop-filter: blur(16px) }
+.secondary:hover { background: #ffffff20 }
+.chapter, .setup { padding-block: clamp(5.5rem, 10vw, 11rem) }
+.setup { background: #ffffff04 }
+.split { display: grid; grid-template-columns: 42% 50%; justify-content: space-between; align-items: start }
+.split > div { min-width: 0 }
+.split > div:first-child > p { margin-top: 1.4rem; max-width: 24em }
+.split > div:first-child > :is(.button, .text-link) { margin-top: 2rem; display: inline-flex }
+.questions { border-top: 1px solid var(--line) }
+details { border-bottom: 1px solid var(--line) }
+summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: clamp(1.2rem, 1.68vw, 2rem);
+  font-weight: 630;
+  letter-spacing: -0.04em;
+  padding: 1.1em 0;
+  cursor: pointer;
+  line-height: 1.27;
+  gap: 1em;
+}
+summary::-webkit-details-marker { display: none }
+summary .icon { width: 1em; height: 1em }
+details[open] .icon { transform: rotate(45deg) }
+details .text-link { display: inline-block; margin: 1.15rem 0 2rem }
+details p { max-width: 33em }
+footer { padding: 42px 0 100px; border-top: 1px solid var(--line); justify-content: space-between; gap: 2rem; flex-wrap: wrap }
+footer .brand { font-size: 1.45rem }
+footer > div { gap: 1.5rem; font-size: 0.93rem }
+footer small { color: var(--copy); font-size: 0.875rem }
+.terminal-panel { background: #0e1020; border: 1px solid var(--line); border-radius: 20px; overflow: hidden; color: #faf8ff }
+.platform { gap: 0.6em; border-bottom: 1px solid #ffffff26; padding: 1.2rem 1.35rem; font-size: 0.94rem }
+.platform button { color: #c6c3d6; padding: 0.6em 0.9em; border-radius: 9px }
+.platform button[aria-pressed="true"] { background: #342553; color: #efeaff }
+.cmd { display: grid; grid-template-columns: 1fr auto; align-items: center; margin-inline: 2rem; padding: 1.3rem 0 }
+.cmd + .cmd { border-top: 1px solid #ffffff1a }
+.cmd span { font-size: 0.95rem; color: #c6c3d6; margin-bottom: 0.3rem }
+.cmd code { color: #cfbaff; font-size: 1.1rem; grid-column: 1 }
+.clip, .mobile-nav { width: 44px; height: 44px; place-items: center }
+.clip { display: grid; grid-area: 1/2/3/3; border-radius: 9px }
+.clip:hover { background: #ffffff16 }
+.clip .check,
+.clip.copied .copy,
+.ambience[aria-pressed="false"] .sound,
+.ambience[aria-pressed="true"] .mute,
+.mobile-nav[aria-expanded="false"] .close,
+.mobile-nav[aria-expanded="true"] .menu {
+  display: none;
+}
+.clip.copied .check { display: block }
+#status { position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); z-index: 10; font: 500 0.9rem Jakarta, sans-serif }
+#status:not(:empty) {
+  padding: 12px 20px;
+  background: #1a1928;
+  color: white;
+  border: 1px solid #ffffff30;
+  border-radius: 12px;
+  box-shadow: 0 6px 25px #0002;
+}
+/* Starwell */ .landscape, .landscape::after, .landscape img, #sparks { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+.landscape { z-index: -1 }
+.landscape img { object-fit: cover; object-position: 68% 50% }
+.landscape::after {
+  content: "";
+  background:
+    linear-gradient(
+      180deg,
+      #04051970,
+      transparent 23%,
+      transparent 80%,
+      #06061d7a
+    ),
+    linear-gradient(90deg, #03071a59, transparent 63%);
+}
+.hero .bar nav a { color: #eeeeff }
+.hero .git { background: #ffffff0d; border-color: #ffffff40; backdrop-filter: blur(10px) }
+.main-intro { flex: 1; display: grid; align-content: center; padding: 3rem 0 }
+.intro { padding-left: 2.1% }
+.sound-row { height: var(--height); display: flex; align-items: center }
+.ambience { padding: 12px 0; color: #e3defb; font-size: 0.91rem; min-height: 44px }
+.ambience .icon { width: 20px; height: 20px }
+.ambience:hover { color: white }
+.chapter { background: linear-gradient(#06081b, #090c20) }
+/* Adaptive layouts */
+@media (min-aspect-ratio: 2/1) and (min-width: 1200px) {
+  .landscape img { object-fit: fill }
+}
+@media (max-width: 1050px) {
+  :root { --gutter: 5%; --height: 88px }
+  .bar { gap: 1.5rem }
+  .bar nav { gap: 1.5rem }
+  .intro { padding-left: 0 }
+  .intro p { width: 47vw }
+  .button { padding-inline: 1.1em; min-height: 3.25rem }
+  .intro h1 { font-size: 7.7vw }
+  .split { grid-template-columns: 40% 54% }
+}
+@media (max-width: 800px) {
+  :root { --height: 80px; --gutter: 6% }
+  .mobile-nav { display: grid; margin-right: -8px }
+  .mobile-nav svg { width: 24px; height: 24px }
+  .bar-actions { gap: 1rem }
+  .bar nav {
+    display: none;
+    position: absolute;
+    top: calc(100% - 5px);
+    right: 0;
+    border-radius: 16px;
+    background: #19172d;
+    color: white;
+    min-width: 220px;
+    padding: 10px;
+    box-shadow: 0 20px 60px #06022145;
+    border: 1px solid #ffffff24;
+  }
+  .bar nav.open { display: grid; gap: 0; z-index: 3 }
+  .bar nav a { padding: 0.86rem 1.2rem; font-size: 1rem; color: white }
+  .bar .git { border: 0; padding: 10px 0; background: none }
+  .bar .git span { display: none }
+  .bar .git svg { width: 25px; height: 25px }
+  .bar .brand { font-size: 1.65rem }
+  .split { display: flex; flex-direction: column; gap: 2.5rem }
+  .split > div { width: 100% }
+  .split > div:first-child > p { max-width: 32em }
+  .chapter, .setup { padding-block: 4.5rem }
+  footer { flex-direction: column; align-items: flex-start; gap: 1.2rem }
+  footer > div { display: grid; grid-template-columns: auto auto; text-align: left; gap: 0 1.5rem }
+  .intro p { max-width: 360px; width: 50vw; font-size: 1.05rem }
+  .intro h1 { font-size: 8.25vw }
+  .landscape img { object-position: 70% 50% }
+  .button { font-size: 0.93rem; min-height: 49px }
+}
+@media (max-width: 640px) {
+  :root { --height: 72px }
+  .hero { min-height: max(720px, 100svh); background: #060a1d }
+  .bar-actions { gap: 0.7rem }
+  .actions { gap: 0.6rem }
+  .button { font-size: 0.9rem; padding: 0.85rem 1rem; border-radius: 11px }
+  .landscape { height: 65%; inset: 0 0 auto }
+  .landscape img { object-position: 84% 50% }
+  .landscape::after { background: linear-gradient( to bottom, #03031a84, transparent 23%, transparent 54%, #060a1d 98% ) }
+  .main-intro { display: flex; flex-direction: column; justify-content: flex-end; padding: clamp(250px, 33svh, 460px) 0 14px }
+  .intro h1 { font-size: clamp(3.1rem, 13.3vw, 5rem); line-height: 1.02 }
+  .intro p { margin: 1.1rem 0 1.45rem; width: 100%; max-width: 27em; line-height: 1.54; font-size: 1.01rem }
+  .sound-row { height: 74px }
+  .ambience { font-size: 0.83rem }
+  .cmd { margin-inline: 1.3rem }
+  .platform { padding-inline: 0.55rem }
+  .platform button { font-size: 0.87rem }
+}
+@media (max-width: 390px) {
+  .button { font-size: 0.83rem; gap: 0.4rem; padding-inline: 0.85rem }
+  .intro h1 { font-size: 13.6vw }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto }
+  *, *::before, *::after { animation: none !important; transition: none !important }
+}
+
+@media (max-width: 640px) and (max-height: 795px) {
+  .hero { min-height: max(649px, 100svh) }
+  .main-intro { padding: clamp(195px, 31svh, 265px) 0 8px }
+  .landscape { height: 61% }
+  .intro h1 { font-size: min(13.3vw, 7.2svh) }
+  .intro p { font-size: 1rem; line-height: 1.4; margin: 1rem 0 1.15rem }
+  .sound-row { height: 72px }
+}
+@media (max-width: 349px) {
+  .button { gap: 0.4rem; padding-inline: 0.7rem; font-size: 0.81rem }
+  .hero .secondary .icon { display: none }
+  .actions { gap: 0.45rem }
+  .intro h1 { font-size: 13vw }
+  .bar .brand { font-size: 1.45rem }
+}
